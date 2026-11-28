@@ -63,14 +63,28 @@ func TestAllHit(t *testing.T) {
 }
 
 func TestBadProfiles(t *testing.T) {
-	for _, p := range []string{"mode: set\n", "mode: set\nnonsense\n", "mode: set\nm/packfile/p.go:4.1,6.3 1\n", "mode: set\nm/packfile/p.go:99.1,100.3 1 1\n"} {
-		dir, prof := fixture(t, p)
-		if _, err := run(t, "--module", "m", "--dir", dir, prof); err == nil {
-			t.Errorf("accepted %q", p)
+	// Each is refused for its own reason, named in the error.
+	for _, c := range []struct{ profile, want string }{
+		{"mode: set\n", "holds no block"},
+		{"mode: set\nnonsense\n", "malformed profile line"},
+		{"mode: set\nm/packfile/p.go:4.1,6.3 1\n", "malformed profile line"},
+		{"mode: set\nm/packfile/p.go:4.1 1 1\n", "malformed profile line"},
+		{"mode: set\nm/packfile/p.go:x.1,6.3 1 1\n", "malformed profile line"},
+		{"mode: set\nm/packfile/p.go:4.1,y.3 1 1\n", "malformed profile line"},
+		{"mode: set\nm/packfile/p.go:4.1,6.3 1 z\n", "malformed profile line"},
+		{"mode: set\nm/packfile/p.go:99.1,100.3 1 1\n", "outside the file"},
+		{"mode: set\nm/packfile/p.go:0.1,2.3 1 1\n", "outside the file"},
+		{"mode: set\nm/packfile/gone.go:1.1,2.3 1 1\n", "no such file"},
+		{"mode: set\n" + strings.Repeat("x", 100000) + "\n", "too long"},
+	} {
+		dir, prof := fixture(t, c.profile)
+		_, err := run(t, "--module", "m", "--dir", dir, prof)
+		if err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%.40q: got %v, want %q", c.profile, err, c.want)
 		}
 	}
-	if _, err := run(t, "--module", "m", "/nonexistent/profile"); err == nil {
-		t.Error("accepted a missing file")
+	if _, err := run(t, "--module", "m", "/nonexistent/profile"); err == nil || !strings.Contains(err.Error(), "/nonexistent/profile") {
+		t.Errorf("a missing profile: %v", err)
 	}
 	if _, err := run(t); err == nil {
 		t.Error("accepted no argument")

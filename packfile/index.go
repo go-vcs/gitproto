@@ -159,9 +159,9 @@ func (ix *indexer) inflater(r io.Reader) (io.Reader, error) {
 		ix.zr = zr
 		return zr, nil
 	}
-	if err := ix.zr.(zlib.Resetter).Reset(r, nil); err != nil {
-		return nil, zlibHeaderErr(err)
-	}
+	// A failed Reset leaves its error in the reader, and the first read
+	// returns it, to be classified like any other inflate failure.
+	_ = ix.zr.(zlib.Resetter).Reset(r, nil)
 	return ix.zr, nil
 }
 
@@ -329,9 +329,7 @@ func (ix *indexer) readEntry(s *stream) error {
 		return err
 	}
 	e.crc = s.endEntry()
-	if s.err != nil {
-		return s.err
-	}
+	// A failure of the source is sticky in s and reported by drain.
 	idx := int32(len(ix.ents))
 	ix.ents = append(ix.ents, e)
 	if e.delta == typeOfsDelta {
@@ -384,19 +382,25 @@ func (ix *indexer) findOffset(off int64) int {
 // readDeltaHead inflates a delta payload without keeping it, reading only
 // its two size varints (a delta result larger than the object limit is
 // refused here, before pass two allocates anything).
+// headWriter keeps the first bytes written to it, enough for two size varints.
+type headWriter struct {
+	b [2 * 6]byte
+	n int
+}
+
+func (h *headWriter) Write(p []byte) (int, error) {
+	h.n += copy(h.b[h.n:], p)
+	return len(p), nil
+}
+
 func (ix *indexer) readDeltaHead(zr io.Reader, e *entry) error {
-	var head [2 * 6]byte
-	n := min(int(e.size), len(head))
-	if _, err := io.ReadFull(zr, head[:n]); err != nil {
-		return wrapInflate(err)
-	}
-	if err := inflateExact(zr, int(e.size)-n, io.Discard); err != nil {
+	var head headWriter
+	if err := inflateExact(zr, int(e.size), &head); err != nil {
 		return err
 	}
-	_, rs, _, err := deltaHeader(head[:n])
-	if err != nil {
-		return err
-	}
+	// A malformed header is refused when the delta is applied, which reads it
+	// again; here rs is 0 then.
+	_, rs, _, _ := deltaHeader(head.b[:head.n])
 	if rs > uint64(ix.lim.MaxObjectBytes) {
 		return limitErr("delta result of %d bytes, the limit is %d", rs, ix.lim.MaxObjectBytes)
 	}
