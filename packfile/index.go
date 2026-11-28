@@ -454,12 +454,11 @@ func (ix *indexer) payload(i int32) ([]byte, error) {
 	if err := ix.addLive(int64(e.size)); err != nil {
 		return nil, err
 	}
-	zr, err := ix.inflater(bufio.NewReaderSize(io.NewSectionReader(ix.f, e.dataOff, 1<<62), 4096))
-	if err != nil {
-		return nil, err
-	}
+	// The reader exists: the base of this delta was inflated before it, or
+	// pass one inflated the delta itself. A failed Reset is the first read's.
+	ix.zr.(zlib.Resetter).Reset(bufio.NewReaderSize(io.NewSectionReader(ix.f, e.dataOff, 1<<62), 4096), nil)
 	w := &sliceWriter{b: make([]byte, 0, e.size)}
-	if err := inflateExact(zr, int(e.size), w); err != nil {
+	if err := inflateExact(ix.zr, int(e.size), w); err != nil {
 		return nil, err
 	}
 	return w.b, nil

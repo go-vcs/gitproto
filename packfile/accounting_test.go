@@ -114,9 +114,21 @@ func TestThinBaseBuiltByAnotherDeltaIsADuplicate(t *testing.T) {
 	}
 	st.add(Blob, z)
 	d := append(append([]byte(nil), z...), "!"...)
-	pack := buildPack(
-		pobj{typ: typeRefDelta, ref: idX, data: insertDelta(len(x), z)},
-		pobj{typ: typeRefDelta, ref: idZ, data: insertDelta(len(z), d)},
-	)
+	first := pobj{typ: typeRefDelta, ref: idX, data: insertDelta(len(x), z)}
+	pack := buildPack(first, pobj{typ: typeRefDelta, ref: idZ, data: insertDelta(len(z), d)})
+	secondAt := int64(len(buildPack(first)) - 20)
+	reads, _ := spy(t)
 	refused(t, pack, st, Limits{}, ErrCorrupt)
+	// The second delta is resolved once, from the result of the first; the
+	// duplicate is refused when Z is fetched from the store, before it is
+	// resolved a second time.
+	n := 0
+	for _, off := range *reads {
+		if off >= secondAt {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Errorf("the delta on the duplicate was read %d times, want 1", n)
+	}
 }
