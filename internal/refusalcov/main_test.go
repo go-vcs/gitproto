@@ -74,7 +74,7 @@ func TestBadProfiles(t *testing.T) {
 		{"mode: set\nm/packfile/p.go:4.1,6.3 1 z\n", "malformed profile line"},
 		{"mode: set\nm/packfile/p.go:99.1,100.3 1 1\n", "outside the file"},
 		{"mode: set\nm/packfile/p.go:0.1,2.3 1 1\n", "outside the file"},
-		{"mode: set\nm/packfile/gone.go:1.1,2.3 1 1\n", "no such file"},
+		{"mode: set\nm/packfile/gone.go:1.1,2.3 1 1\n", "open "},
 		{"mode: set\n" + strings.Repeat("x", 100000) + "\n", "too long"},
 	} {
 		dir, prof := fixture(t, c.profile)

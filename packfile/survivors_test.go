@@ -74,6 +74,14 @@ func TestStreamReadFailure(t *testing.T) {
 	})
 }
 
+// sleepReader sleeps on its first Read and returns no data.
+type sleepReader time.Duration
+
+func (s sleepReader) Read([]byte) (int, error) {
+	time.Sleep(time.Duration(s))
+	return 0, io.EOF
+}
+
 // A cancelled context and an expired timeout end Index between objects.
 func TestIndexStopsBetweenObjects(t *testing.T) {
 	pack, st := faultPack(t)
@@ -83,7 +91,10 @@ func TestIndexStopsBetweenObjects(t *testing.T) {
 		if _, err := Index(ctx, bytes.NewReader(pack), t.TempDir(), st, Limits{}); !errors.Is(err, context.Canceled) {
 			t.Errorf("cancelled: %v", err)
 		}
-		if _, err := Index(context.Background(), bytes.NewReader(pack), t.TempDir(), st, Limits{Timeout: time.Nanosecond}); !errors.Is(err, ErrLimit) {
+		// The source is slow once, so that the deadline has passed
+		// whatever the resolution of the clock.
+		slow := io.MultiReader(sleepReader(50*time.Millisecond), bytes.NewReader(pack))
+		if _, err := Index(context.Background(), slow, t.TempDir(), st, Limits{Timeout: time.Millisecond}); !errors.Is(err, ErrLimit) {
 			t.Errorf("expired: %v", err)
 		}
 	})

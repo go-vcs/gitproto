@@ -53,11 +53,14 @@ func (f faultFile) Sync() error {
 	}
 	return f.packFile.Sync()
 }
+// Close fails after closing: a failed close still releases the descriptor
+// (Windows cannot remove a file that is open).
 func (f faultFile) Close() error {
+	err := f.packFile.Close()
 	if f.hit() {
 		return errBoom
 	}
-	return f.packFile.Close()
+	return err
 }
 func (f faultFile) Stat() (os.FileInfo, error) {
 	if f.hit() {
