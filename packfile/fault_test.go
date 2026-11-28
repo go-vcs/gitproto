@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"testing"
 	"testing/iotest"
+	"time"
 )
 
 var errBoom = errors.New("injected failure")
@@ -106,53 +107,60 @@ func TestIOFailures(t *testing.T) {
 	restore(t)
 	pack, st := faultPack(t)
 	realTemp, realRename := openTemp, rename
-	for k := 1; ; k++ {
-		n, creates, renames := 0, 0, 0
-		openTemp = func(dir, pat string) (packFile, error) {
-			creates++
-			if creates == k {
-				return nil, errBoom
+	// Each kind of operation is failed on its own, so that the k-th rename
+	// is reached even though the k-th file operation would have failed first.
+	for _, kind := range []string{"file", "create", "rename"} {
+		for k := 1; ; k++ {
+			n, creates, renames := 0, 0, 0
+			at := 0
+			if kind == "file" {
+				at = k
 			}
-			f, err := realTemp(dir, pat)
-			if err != nil {
-				return nil, err
+			openTemp = func(dir, pat string) (packFile, error) {
+				creates++
+				if kind == "create" && creates == k {
+					return nil, errBoom
+				}
+				f, err := realTemp(dir, pat)
+				if err != nil {
+					return nil, err
+				}
+				return faultFile{f, &n, at}, nil
 			}
-			return faultFile{f, &n, k}, nil
-		}
-		rename = func(a, b string) error {
-			renames++
-			if renames == k {
-				return errBoom
+			rename = func(a, b string) error {
+				renames++
+				if kind == "rename" && renames == k {
+					return errBoom
+				}
+				return realRename(a, b)
 			}
-			return realRename(a, b)
-		}
-		dir := t.TempDir()
-		_, err := Index(context.Background(), bytes.NewReader(pack), dir, st, Limits{})
-		if err == nil {
-			if n >= k || creates >= k || renames >= k {
-				// The k-th operation ran and its failure was swallowed.
-				t.Errorf("k=%d: an injected failure was swallowed", k)
-				continue
+			dir := t.TempDir()
+			_, err := Index(context.Background(), bytes.NewReader(pack), dir, st, Limits{})
+			if err == nil {
+				reached := map[string]bool{"file": n >= k, "create": creates >= k, "rename": renames >= k}[kind]
+				if reached {
+					// The k-th operation ran and its failure was swallowed.
+					t.Errorf("%s k=%d: an injected failure was swallowed", kind, k)
+					continue
+				}
+				if k < 2 {
+					t.Fatalf("%s k=%d: no operation failed, the sweep is empty", kind, k)
+				}
+				break
 			}
-			if k < 10 {
-				t.Fatalf("k=%d: no operation failed, the sweep is empty", k)
+			if !errors.Is(err, errBoom) {
+				t.Errorf("%s k=%d: %v", kind, k, err)
 			}
-			break
-		}
-		if !errors.Is(err, errBoom) {
-			t.Errorf("k=%d: %v", k, err)
-		}
-		if ents, _ := os.ReadDir(dir); len(ents) != 0 {
-			// A failed rename of the idx leaves nothing; a failed Close after
-			// the rename of the pack is not reached.
-			names := []string{}
-			for _, e := range ents {
-				names = append(names, e.Name())
+			if ents, _ := os.ReadDir(dir); len(ents) != 0 {
+				names := []string{}
+				for _, e := range ents {
+					names = append(names, e.Name())
+				}
+				t.Errorf("%s k=%d: left %v", kind, k, names)
 			}
-			t.Errorf("k=%d: left %v", k, names)
-		}
-		if k > 400 {
-			t.Fatal("sweep does not end")
+			if k > 400 {
+				t.Fatal("sweep does not end")
+			}
 		}
 	}
 }
@@ -249,7 +257,11 @@ func (b *boomReader) Read(p []byte) (int, error) {
 func TestSourceFailures(t *testing.T) {
 	pack, st := faultPack(t)
 	for k := 1; k <= len(pack); k++ {
-		_, err := Index(context.Background(), &boomReader{r: bytes.NewReader(pack), at: k}, t.TempDir(), st, Limits{})
+		var err error
+		dir := t.TempDir()
+		within(t, 20*time.Second, func() {
+			_, err = Index(context.Background(), &boomReader{r: bytes.NewReader(pack), at: k}, dir, st, Limits{})
+		})
 		if !errors.Is(err, errBoom) {
 			t.Fatalf("source fails at byte %d: %v", k, err)
 		}

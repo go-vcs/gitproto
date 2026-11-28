@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"testing"
 	"time"
 )
@@ -20,6 +21,18 @@ func within(t *testing.T, d time.Duration, f func()) {
 	case <-done:
 	case <-time.After(d):
 		t.Fatal("did not return: a failure was ignored and the loop went on")
+	}
+}
+
+// A file that cannot be opened is an error and a nil interface, never a typed
+// nil a caller would go on to use.
+func TestOpenFailuresAreNil(t *testing.T) {
+	missing := t.TempDir() + "/absent"
+	if f, err := openTemp(missing, "x-*"); err == nil || f != nil {
+		t.Errorf("openTemp in a missing dir: %v, %v", f, err)
+	}
+	if f, err := openPack(missing + "/p.pack"); err == nil || f != nil {
+		t.Errorf("openPack of a missing file: %v, %v", f, err)
 	}
 }
 
@@ -78,8 +91,9 @@ func TestIndexStopsBetweenObjects(t *testing.T) {
 
 func TestIndexRefusesBadLimits(t *testing.T) {
 	pack, st := faultPack(t)
-	if _, err := Index(context.Background(), bytes.NewReader(pack), t.TempDir(), st, Limits{MaxObjects: -1}); err == nil {
-		t.Error("negative limit accepted")
+	_, err := Index(context.Background(), bytes.NewReader(pack), t.TempDir(), st, Limits{MaxObjects: -1})
+	if err == nil || errors.Is(err, ErrLimit) || !strings.Contains(err.Error(), "negative limit") {
+		t.Errorf("negative limit: %v", err)
 	}
 }
 

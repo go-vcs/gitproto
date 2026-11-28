@@ -206,13 +206,22 @@ func TestBombTimeout(t *testing.T) {
 	// A client that trickles a valid-looking header, then entries, forever.
 	r := &trickle{}
 	start := time.Now()
-	_, err := Index(t.Context(), r, t.TempDir(), nil, Limits{Timeout: 150 * time.Millisecond})
+	dir1, dir2 := t.TempDir(), t.TempDir()
+	var err, err2 error
+	// Bounded: a removed deadline check would loop for ever, and a loop is a
+	// failure to report, not a hang.
+	within(t, 30*time.Second, func() {
+		_, err = Index(t.Context(), r, dir1, nil, Limits{Timeout: 150 * time.Millisecond})
+	})
 	if !errors.Is(err, ErrLimit) || time.Since(start) > 5*time.Second {
 		t.Fatalf("err = %v after %v, want ErrLimit well before 5s", err, time.Since(start))
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if _, err := Index(ctx, &trickle{}, t.TempDir(), nil, Limits{}); err == nil {
+	within(t, 30*time.Second, func() {
+		_, err2 = Index(ctx, &trickle{}, dir2, nil, Limits{})
+	})
+	if err2 == nil {
 		t.Fatal("a cancelled context was not honoured")
 	}
 }
