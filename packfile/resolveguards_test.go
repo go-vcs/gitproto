@@ -62,9 +62,23 @@ func TestResolveStopsWhenCancelled(t *testing.T) {
 	tb := []byte("a base only the store has, long enough to be worth a delta")
 	id := st.add(Blob, tb)
 	thin := buildPack(pobj{typ: typeRefDelta, ref: id, data: insertDelta(len(tb), append(append([]byte(nil), tb...), "!"...))})
-	if err := indexCancelledAtTrailer(t, thin, st); !errors.Is(err, context.Canceled) {
+	cs := &countStore{Store: st}
+	if err := indexCancelledAtTrailer(t, thin, cs); !errors.Is(err, context.Canceled) {
 		t.Errorf("thin base: %v", err)
 	}
+	if cs.reads != 0 {
+		t.Errorf("the store was read %d times after the context was cancelled", cs.reads)
+	}
+}
+
+type countStore struct {
+	Store
+	reads int
+}
+
+func (c *countStore) Read(id ID, max int) (Type, []byte, error) {
+	c.reads++
+	return c.Store.Read(id, max)
 }
 
 func refused(t *testing.T, pack []byte, st Store, lim Limits, want error) {

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"math/rand"
 	"os"
 	"path/filepath"
 	"testing"
@@ -106,6 +107,22 @@ func restore(t *testing.T) {
 func TestIOFailures(t *testing.T) {
 	restore(t)
 	pack, st := faultPack(t)
+	ioSweep(t, pack, st)
+	// Entries longer than the 4 KiB read buffer are read back in several
+	// steps, so a failure after the first one is not the inflater's to see.
+	rnd := rand.New(rand.NewSource(7))
+	big := make([]byte, 20000)
+	rnd.Read(big)
+	edit := make([]byte, 20000)
+	rnd.Read(edit)
+	ioSweep(t, buildPack(
+		pobj{typ: 3, data: big},
+		pobj{typ: typeOfsDelta, base: 0, data: insertDelta(len(big), edit)},
+	), mapStore{})
+}
+
+func ioSweep(t *testing.T, pack []byte, st Store) {
+	t.Helper()
 	realTemp, realRename := openTemp, rename
 	// Each kind of operation is failed on its own, so that the k-th rename
 	// is reached even though the k-th file operation would have failed first.
@@ -227,8 +244,9 @@ func TestIOFailuresWalk(t *testing.T) {
 	// A cancelled context stops the walk.
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if err := res.Walk(ctx, func(ID, Type, []byte) error { return nil }); !errors.Is(err, context.Canceled) {
-		t.Errorf("cancelled: %v", err)
+	called := 0
+	if err := res.Walk(ctx, func(ID, Type, []byte) error { called++; return nil }); !errors.Is(err, context.Canceled) || called != 0 {
+		t.Errorf("cancelled: %v after %d objects", err, called)
 	}
 	// The pack is gone.
 	os.Remove(res.PackPath)
