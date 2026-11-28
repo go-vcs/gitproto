@@ -111,6 +111,15 @@ func TestCheckConnectivity(t *testing.T) {
 	if err := CheckConnectivity(cctx, full, nil, []Tip{{ID: idCommit}}); !errors.Is(err, context.Canceled) {
 		t.Errorf("cancelled: %v", err)
 	}
+	// Each of the two loops looks at the context on its own: tips alone (a
+	// pack with no link), then links alone (no tip).
+	lone := mustIndex(t, buildPack(pobj{typ: 3, data: blob}), nil, Limits{})
+	if err := CheckConnectivity(cctx, lone, nil, []Tip{{ID: idBlob}}); !errors.Is(err, context.Canceled) {
+		t.Errorf("cancelled, tips only: %v", err)
+	}
+	if err := CheckConnectivity(cctx, full, nil, nil); !errors.Is(err, context.Canceled) {
+		t.Errorf("cancelled, links only: %v", err)
+	}
 	// Each distinct id is asked of the store once.
 	counting := &typeCountStore{mapStore: st}
 	two := mustIndex(t, buildPack(
