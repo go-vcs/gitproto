@@ -30,7 +30,11 @@ func loadAverages() (one, five float64, err error) {
 	if err != nil {
 		return 0, 0, err
 	}
-	s := string(out)
+	return parseUptime(string(out))
+}
+
+// parseUptime reads the load figures out of `uptime`'s text.
+func parseUptime(s string) (one, five float64, err error) {
 	i := strings.Index(s, "load average")
 	if i < 0 {
 		return 0, 0, fmt.Errorf("no load average in %q", s)
@@ -49,7 +53,30 @@ func loadAverages() (one, five float64, err error) {
 	return one, five, err
 }
 
+func TestParseUptime(t *testing.T) {
+	for _, c := range []struct {
+		in        string
+		one, five float64
+		bad       bool
+	}{
+		{"23:41  up 3 days,  2 users,  load averages: 1.25 3.50 5.75", 1.25, 3.5, false},
+		{"up 1 day, load average: 0.5, 0.75, 1.0", 0.5, 0.75, false},
+		{"no figures here", 0, 0, true},
+		{"load average: 1.0", 0, 0, true},
+		{"load average: x, y", 0, 0, true},
+		{"load average: 1.0, y", 0, 0, true},
+	} {
+		one, five, err := parseUptime(c.in)
+		if (err != nil) != c.bad || (!c.bad && (one != c.one || five != c.five)) {
+			t.Errorf("%q: %v %v %v", c.in, one, five, err)
+		}
+	}
+}
+
 func TestLoadAveragesParse(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows has neither /proc/loadavg nor uptime")
+	}
 	one, five, err := loadAverages()
 	if err != nil || one < 0 || five < 0 {
 		t.Fatalf("%v %v %v", one, five, err)
