@@ -86,7 +86,7 @@ func TestRealGitPush(t *testing.T) {
 	git(t, work, "commit", "-q", "-m", "one")
 	dump := filepath.Join(t.TempDir(), "dump")
 	t.Setenv("RECEIVEPACK_TEST_HELPER", dump)
-	git(t, work, "push", "--receive-pack="+self, "-o", "hello", "."+string(filepath.Separator)+"x.git", "main:refs/heads/main")
+	git(t, work, "push", "--receive-pack="+filepath.ToSlash(self), "-o", "hello", "./x.git", "main:refs/heads/main")
 	got, err := os.ReadFile(dump)
 	if err != nil {
 		t.Fatal(err)
