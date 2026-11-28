@@ -236,6 +236,7 @@ func (ix *indexer) readPack(s *stream, sum hash.Hash) error {
 		return corruptEOF(err, "pack trailer")
 	}
 	s.flush()
+	s.drain()
 	if s.err != nil {
 		return s.err
 	}

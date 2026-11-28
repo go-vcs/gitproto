@@ -24,7 +24,8 @@ type stream struct {
 	sum   hash.Hash
 	crc   hash.Hash32
 	crcOn bool
-	err   error // sticky sink error
+	err   error  // sticky sink error
+	pend  []byte // bytes handed out and not yet written to out
 }
 
 func newStream(src io.Reader, out *os.File, sum hash.Hash, limit int64) *stream {
@@ -36,7 +37,12 @@ func (s *stream) flush() {
 	if s.mark < s.pos {
 		b := s.buf[s.mark:s.pos]
 		if s.err == nil {
-			_, s.err = s.out.Write(b)
+			// One write per 256 KiB, not one per entry: a pack of small
+			// objects otherwise costs a system call per object.
+			s.pend = append(s.pend, b...)
+			if len(s.pend) >= 256<<10 {
+				s.drain()
+			}
 		}
 		s.sum.Write(b)
 		if s.crcOn {
@@ -44,6 +50,15 @@ func (s *stream) flush() {
 		}
 	}
 	s.mark = s.pos
+}
+
+// drain writes the pending bytes to the pack file. It must have run before
+// anything reads the file back; readPack ends with it.
+func (s *stream) drain() {
+	if len(s.pend) > 0 && s.err == nil {
+		_, s.err = s.out.Write(s.pend)
+	}
+	s.pend = s.pend[:0]
 }
 
 func (s *stream) fill() error {
