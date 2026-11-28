@@ -76,9 +76,9 @@ type countStore struct {
 	reads int
 }
 
-func (c *countStore) Read(id ID, max int) (Type, []byte, error) {
+func (c *countStore) Read(ctx context.Context, id ID, max int) (Type, []byte, error) {
 	c.reads++
-	return c.Store.Read(id, max)
+	return c.Store.Read(ctx, id, max)
 }
 
 func refused(t *testing.T, pack []byte, st Store, lim Limits, want error) {

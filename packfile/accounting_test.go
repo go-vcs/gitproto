@@ -118,17 +118,26 @@ func TestThinBaseBuiltByAnotherDeltaIsADuplicate(t *testing.T) {
 	pack := buildPack(first, pobj{typ: typeRefDelta, ref: idZ, data: insertDelta(len(z), d)})
 	secondAt := int64(len(buildPack(first)) - 20)
 	reads, _ := spy(t)
-	refused(t, pack, st, Limits{}, ErrCorrupt)
+	res, _, err := index(t, pack, st, Limits{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Z is built by the first delta, so the store's copy is not appended (it
+	// would be in the pack twice): only X is.
+	if res.Appended != 1 || res.Objects != 3 {
+		t.Errorf("appended %d, objects %d, want 1 and 3", res.Appended, res.Objects)
+	}
 	// The second delta is resolved once, from the result of the first; the
-	// duplicate is refused when Z is fetched from the store, before it is
-	// resolved a second time.
+	// other reads are the comparison of Z with the store's copy (the store
+	// holds it) and the pass that checks the stored pack. A second resolution
+	// of the delta on the duplicate would add one more.
 	n := 0
 	for _, off := range *reads {
 		if off >= secondAt {
 			n++
 		}
 	}
-	if n != 1 {
-		t.Errorf("the delta on the duplicate was read %d times, want 1", n)
+	if n != 3 {
+		t.Errorf("the delta on the duplicate was read %d times, want 3", n)
 	}
 }

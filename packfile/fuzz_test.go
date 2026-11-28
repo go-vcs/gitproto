@@ -22,10 +22,33 @@ var fuzzStore = func() mapStore {
 	return s
 }()
 
+// thinSeeds are packs of three or more entries that complete a thin pack from
+// fuzzStore (appendBase) and chain deltas on it, so the fuzzer starts inside
+// the code that the two-entry seeds never reach.
+func thinSeeds() [][]byte {
+	base := []byte("a base the fuzzer may name")
+	baseID := blobID(base)
+	r1 := []byte("first result on the thin base")
+	r2 := []byte("second result, on the first")
+	return [][]byte{
+		buildPack(
+			pobj{typ: typeRefDelta, ref: baseID, data: insertDelta(len(base), r1)},
+			pobj{typ: typeRefDelta, ref: blobID(r1), data: insertDelta(len(r1), r2)},
+			pobj{typ: 3, data: []byte("a blob")},
+		),
+		buildPack(
+			pobj{typ: 3, data: []byte("a blob")},
+			pobj{typ: typeRefDelta, ref: baseID, data: insertDelta(len(base), r1)},
+			pobj{typ: typeOfsDelta, base: 1, data: insertDelta(len(r1), r2)},
+			pobj{typ: typeRefDelta, ref: baseID, data: insertDelta(len(base), r2)},
+		),
+	}
+}
+
 // FuzzIndex feeds raw bytes: the header, count and trailer checks are what it
 // reaches.
 func FuzzIndex(f *testing.F) {
-	for _, s := range indexSeeds() {
+	for _, s := range append(indexSeeds(), thinSeeds()...) {
 		f.Add(s)
 	}
 	f.Fuzz(func(t *testing.T, b []byte) { runIndex(t, b) })
@@ -38,6 +61,9 @@ func FuzzIndexBody(f *testing.F) {
 	for _, s := range indexSeeds() {
 		f.Add(uint8(2), s[12:len(s)-20])
 	}
+	for i, s := range thinSeeds() {
+		f.Add(uint8(3+i), s[12:len(s)-20])
+	}
 	f.Fuzz(func(t *testing.T, n uint8, body []byte) {
 		runIndex(t, withTrailer(append(packHeader(uint32(n)), body...)))
 	})
@@ -49,6 +75,9 @@ func FuzzIndexBody(f *testing.F) {
 func FuzzIndexAgentd(f *testing.F) {
 	for _, s := range indexSeeds() {
 		f.Add(append([]byte{2}, s[12:len(s)-20]...))
+	}
+	for i, s := range thinSeeds() {
+		f.Add(append([]byte{byte(3 + i)}, s[12:len(s)-20]...))
 	}
 	f.Fuzz(func(t *testing.T, data []byte) {
 		if len(data) == 0 {

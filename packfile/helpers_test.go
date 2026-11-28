@@ -3,6 +3,7 @@ package packfile
 import (
 	"bytes"
 	"compress/zlib"
+	"context"
 	"crypto/sha1"
 	"encoding/binary"
 	"errors"
@@ -12,6 +13,17 @@ import (
 	"strings"
 	"testing"
 )
+
+// hashObject is the independent oracle of the object id: the standard
+// library's SHA-1, which the package itself does not use (it uses SHA-1DC).
+func hashObject(t Type, data []byte) ID {
+	h := sha1.New()
+	h.Write(objHeader(t, len(data)))
+	h.Write(data)
+	var id ID
+	h.Sum(id[:0])
+	return id
+}
 
 // pobj is one entry of a hand-built pack.
 type pobj struct {
@@ -192,8 +204,8 @@ type gitStore struct {
 	dir string
 }
 
-func (g gitStore) Type(id ID) (Type, bool, error) {
-	cmd := exec.Command("git", "cat-file", "-t", id.String())
+func (g gitStore) Type(ctx context.Context, id ID) (Type, bool, error) {
+	cmd := exec.CommandContext(ctx, "git", "cat-file", "-t", id.String())
 	cmd.Dir = g.dir
 	out, err := cmd.Output()
 	if err != nil {
@@ -202,12 +214,12 @@ func (g gitStore) Type(id ID) (Type, bool, error) {
 	return typeFromName(strings.TrimSpace(string(out))), true, nil
 }
 
-func (g gitStore) Read(id ID, max int) (Type, []byte, error) {
-	typ, ok, _ := g.Type(id)
+func (g gitStore) Read(ctx context.Context, id ID, max int) (Type, []byte, error) {
+	typ, ok, _ := g.Type(ctx, id)
 	if !ok {
 		return 0, nil, ErrNotFound
 	}
-	cmd := exec.Command("git", "cat-file", typ.String(), id.String())
+	cmd := exec.CommandContext(ctx, "git", "cat-file", typ.String(), id.String())
 	cmd.Dir = g.dir
 	out, err := cmd.Output()
 	if err != nil {
@@ -239,8 +251,11 @@ type mapStore map[ID]struct {
 	b []byte
 }
 
-func (m mapStore) Type(id ID) (Type, bool, error) { o, ok := m[id]; return o.t, ok, nil }
-func (m mapStore) Read(id ID, max int) (Type, []byte, error) {
+func (m mapStore) Type(_ context.Context, id ID) (Type, bool, error) {
+	o, ok := m[id]
+	return o.t, ok, nil
+}
+func (m mapStore) Read(_ context.Context, id ID, max int) (Type, []byte, error) {
 	o, ok := m[id]
 	if !ok {
 		return 0, nil, ErrNotFound

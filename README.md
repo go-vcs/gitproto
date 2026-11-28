@@ -108,9 +108,17 @@ dangling symbolic ref), and `Refs` is compared with `git for-each-ref` on nine; 
 owns. Nothing the client says is believed: every object id is recomputed from
 the inflated content, the trailer is verified, commits, trees and tags are
 parsed strictly (`ParseObject`: one tree line, well-formed idents, tree entry
-modes and order, no `.git`/`..`/`git~1` names), duplicates are refused, and a
-`REF_DELTA` whose base is not in the pack is read from the `Store` and appended
-(a thin pack is completed). `Result` carries the type of every object and the
+modes and order, no `.`/`..`/`.git` names in any case nor in their NTFS
+(`git~1`, trailing spaces and dots, `:stream`) and HFS+ (ignorable code points)
+spellings, no symbolic link named `.gitmodules`; the content of a `.gitmodules`
+blob is not checked), duplicates are refused, and a `REF_DELTA` whose base is
+not in the pack is read from the `Store` and appended (a thin pack is
+completed, also when a delta's base is itself a delta on a thin base). Object
+ids are SHA-1DC (`github.com/pjbgf/sha1cd`, the collision detection git is
+built with): an input carrying the signature of a collision attack is refused
+as `ErrCollision` (wrapping `ErrCorrupt`), and an object whose id the `Store`
+already holds is compared with the stored content, as `git index-pack` does.
+Every `Store` method takes the context of the call. `Result` carries the type of every object and the
 links between them, for the connectivity check. On any error `dir` is left
 empty.
 
@@ -120,7 +128,11 @@ under `GOMEMLIMIT` and, on Linux, `RLIMIT_AS`: object count (a header
 announcing 2^32-1), one object's size (declared 1 GiB, 5 bytes shipped), total
 inflated bytes, delta result size, delta chain depth, a fan-out of deltas on one
 base, live memory while resolving, tree/commit links, the pack stream length
-(an endless zlib stream), and the timeout. A zlib bomb (the stream inflates
+(an endless zlib stream), and the timeout. The timeout and the context also
+interrupt a read of the source that blocks (`Index` returns as soon as they
+end; a source with `SetReadDeadline` is given the deadline; the source must
+not be used after such an error). The memory held is bounded by
+`MaxLiveBytes`, scratch buffer and collected links included. A zlib bomb (the stream inflates
 past the size it announced) is refused as `ErrCorrupt` without being inflated
 past that size.
 

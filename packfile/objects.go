@@ -22,6 +22,12 @@ func (r *Result) Walk(ctx context.Context, fn func(id ID, t Type, data []byte) e
 	defer f.Close()
 	v := *r.ix
 	v.ctx, v.f, v.visit, v.live, v.zr = ctx, f, fn, 0, nil
+	return v.replay(fn)
+}
+
+// replay calls fn for every object of the entry table, deltas resolved, from
+// the pack file ix.f.
+func (v *indexer) replay(fn func(id ID, t Type, data []byte) error) error {
 	for i := range v.ents {
 		if v.ents[i].delta != 0 {
 			continue

@@ -126,7 +126,9 @@ func TestValidateLimits(t *testing.T) {
 	if math.MaxInt == math.MaxInt32 {
 		return
 	}
-	if err := (Limits{MaxObjectBytes: math.MaxInt32 + 1}).Validate(); err == nil {
+	over := int64(math.MaxInt32)
+	over++ // a variable: on a 32-bit int the constant would not compile
+	if err := (Limits{MaxObjectBytes: int(over)}).Validate(); err == nil {
 		t.Error("MaxInt32+1 accepted")
 	}
 }

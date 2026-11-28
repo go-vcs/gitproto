@@ -9,6 +9,7 @@
 package packfile
 
 import (
+	"context"
 	"crypto/sha1"
 	"encoding/hex"
 	"errors"
@@ -171,13 +172,16 @@ func (l Limits) Validate() error {
 //
 // Invariant the caller guarantees: an object a Store reports present has its
 // whole closure present (a store only ever installs complete packs).
+//
+// Every method takes the context of the call that asks: an implementation that
+// can block (a disk, a network) must return when ctx ends, with ctx.Err().
 type Store interface {
 	// Type returns the type of the object, and whether it is present.
-	Type(id ID) (Type, bool, error)
+	Type(ctx context.Context, id ID) (Type, bool, error)
 	// Read returns the object's content. It must not return more than max
 	// bytes: a larger object is an error. A missing object is an error
 	// wrapping ErrNotFound.
-	Read(id ID, max int) (Type, []byte, error)
+	Read(ctx context.Context, id ID, max int) (Type, []byte, error)
 }
 
 // ErrNotFound is returned by Store.Read for an absent object.
