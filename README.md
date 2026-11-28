@@ -100,6 +100,44 @@ dangling symbolic ref), and `Refs` is compared with `git for-each-ref` on nine; 
 `git index-pack --strict --fix-thin` and `git fsck`; `git clone` and
 `git fetch` run through the built binary.
 
+## Push, pack side: `packfile`
+
+`packfile.Index(ctx, src, dir, store, limits)` reads a pack stream as
+`git index-pack --stdin --strict --fix-thin` does and writes
+`pack-<sha1>.pack` and `.idx` (version 2) into `dir`, a quarantine the caller
+owns. Nothing the client says is believed: every object id is recomputed from
+the inflated content, the trailer is verified, commits, trees and tags are
+parsed strictly (`ParseObject`: one tree line, well-formed idents, tree entry
+modes and order, no `.git`/`..`/`git~1` names), duplicates are refused, and a
+`REF_DELTA` whose base is not in the pack is read from the `Store` and appended
+(a thin pack is completed). `Result` carries the type of every object and the
+links between them, for the connectivity check. On any error `dir` is left
+empty.
+
+Every resource has a bound, defaults in `DefaultLimits`, each refused with an
+error wrapping `ErrLimit` and proved by a test that runs in a child process
+under `GOMEMLIMIT` and, on Linux, `RLIMIT_AS`: object count (a header
+announcing 2^32-1), one object's size (declared 1 GiB, 5 bytes shipped), total
+inflated bytes, delta result size, delta chain depth, a fan-out of deltas on one
+base, live memory while resolving, tree/commit links, the pack stream length
+(an endless zlib stream), and the timeout. A zlib bomb (the stream inflates
+past the size it announced) is refused as `ErrCorrupt` without being inflated
+past that size.
+
+`Result.Walk(ctx, fn)` streams the verified objects (id, type, content, deltas
+resolved), so a consumer that keeps objects in memory or in its own cache
+needs no pack on disk: index into a scratch directory, `Walk`, delete. A
+consumer migrating from its own parser supplies its lookup as the `Store`.
+
+Tested against git: `git pack-objects` output (OFS and REF deltas, window 50)
+yields a `.idx` byte-identical to `git index-pack`'s; a thin pack from
+`git pack-objects --thin` is completed and its idx equals git's; empty pack,
+and 25 corrupt-pack shapes. Fuzzed: `FuzzIndex`, `FuzzIndexBody` (trailer and
+count recomputed so the inflate and delta code is reached),
+`FuzzIndexAgentd` (the 160-input corpus of go-vcs/agentd's `FuzzParsePack`),
+`FuzzApplyDelta`, `FuzzParseObject`, all with committed corpora. Only SHA-1
+repositories (`object-format sha1`).
+
 ## Benchmark
 
 See [BENCHMARK.md](BENCHMARK.md).
@@ -141,6 +179,12 @@ file does not say whether it names a tag); git refuses to write a non-commit
 under `refs/heads/`, so those are taken as commits. Bounds, refused with an
 error: packed-refs 256 MiB, 8 KiB per line or loose file, a million refs, 64
 directory levels under `refs/`. `FuzzParsePackedRefs` covers the parser.
+
+Opened and used for the pack reader (git-scm.com, read 2026-11-28):
+`gitformat-pack` — entry header, OFS/REF delta encodings, delta instructions
+(copy size 0 means 0x10000, instruction 0 reserved), idx v2 layout, CRC32 of
+the whole entry, trailer. `git-index-pack(1)` was not opened: only its
+observable output is compared, with the git binary.
 
 `gitprotocol-v2` also describes `shallow`, `filter`, `ref-in-want`,
 `sideband-all`, `packfile-uris`, `wait-for-done`, `object-info`, `bundle-uri`

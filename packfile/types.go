@@ -1,0 +1,186 @@
+// Package packfile reads a pack stream as git-receive-pack does and builds
+// the pack and its version 2 index: the equivalent of
+// `git index-pack --stdin --strict --fix-thin`, bounded.
+//
+// Formats: gitformat-pack(5) (object entry header, OFS_DELTA and REF_DELTA,
+// delta instructions, idx v2, trailer). Every object id is recomputed from the
+// inflated content; nothing the client says about an id is believed. Every
+// resource is bounded by Limits and each bound is refused with ErrLimit.
+package packfile
+
+import (
+	"crypto/sha1"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"math"
+	"time"
+)
+
+// ID is a SHA-1 object id.
+type ID [sha1.Size]byte
+
+// String returns the 40 lowercase hex digits.
+func (id ID) String() string { return hex.EncodeToString(id[:]) }
+
+// ParseID parses 40 lowercase hex digits.
+func ParseID(s string) (ID, error) {
+	var id ID
+	if len(s) != 40 {
+		return id, fmt.Errorf("packfile: object id %q is not 40 hex digits", s)
+	}
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return id, fmt.Errorf("packfile: object id %q is not lowercase hex", s)
+		}
+	}
+	if _, err := hex.Decode(id[:], []byte(s)); err != nil {
+		return id, err
+	}
+	return id, nil
+}
+
+// Type is a git object type.
+type Type uint8
+
+// The four object types, numbered as in the pack format.
+const (
+	Commit Type = 1
+	Tree   Type = 2
+	Blob   Type = 3
+	Tag    Type = 4
+)
+
+func (t Type) String() string {
+	switch t {
+	case Commit:
+		return "commit"
+	case Tree:
+		return "tree"
+	case Blob:
+		return "blob"
+	case Tag:
+		return "tag"
+	}
+	return fmt.Sprintf("type(%d)", uint8(t))
+}
+
+// Pack entry types that are not objects.
+const (
+	typeOfsDelta = 6
+	typeRefDelta = 7
+)
+
+// Refusals. All are wrapped with %w and a precise message.
+var (
+	// ErrLimit: a configured bound was exceeded.
+	ErrLimit = errors.New("packfile: limit exceeded")
+	// ErrCorrupt: the stream is not a valid pack, or an object is invalid.
+	ErrCorrupt = errors.New("packfile: corrupt pack")
+	// ErrMissingBase: a delta's base is neither in the pack nor in the store.
+	ErrMissingBase = errors.New("packfile: unresolved delta base")
+)
+
+func limitErr(format string, a ...any) error {
+	return fmt.Errorf("%w: %s", ErrLimit, fmt.Sprintf(format, a...))
+}
+
+func corrupt(format string, a ...any) error {
+	return fmt.Errorf("%w: %s", ErrCorrupt, fmt.Sprintf(format, a...))
+}
+
+// Limits bound what one pack may cost. A zero field means the default; a
+// negative one is refused by Validate.
+type Limits struct {
+	// MaxObjects bounds the object count the header may announce.
+	MaxObjects int
+	// MaxPackBytes bounds the bytes read from the stream.
+	MaxPackBytes int64
+	// MaxObjectBytes bounds one object's inflated size, and one delta
+	// payload's, and one delta result. It is at most math.MaxInt32.
+	MaxObjectBytes int
+	// MaxTotalBytes bounds the sum of every object's inflated size, delta
+	// results and thin bases included.
+	MaxTotalBytes int64
+	// MaxDeltaDepth bounds a delta chain.
+	MaxDeltaDepth int
+	// MaxLiveBytes bounds the object data held in memory at once while
+	// deltas are resolved.
+	MaxLiveBytes int64
+	// MaxLinks bounds the references (tree entries, parents, tag targets)
+	// collected for the connectivity check.
+	MaxLinks int
+	// Timeout bounds the whole call, on top of the context's deadline.
+	Timeout time.Duration
+}
+
+// DefaultLimits are used for every zero field of Limits.
+var DefaultLimits = Limits{
+	MaxObjects:     2_000_000,
+	MaxPackBytes:   2 << 30,
+	MaxObjectBytes: 128 << 20,
+	MaxTotalBytes:  4 << 30,
+	MaxDeltaDepth:  4095,
+	MaxLiveBytes:   512 << 20,
+	MaxLinks:       4 << 20,
+	Timeout:        10 * time.Minute,
+}
+
+func (l Limits) withDefaults() Limits {
+	d := DefaultLimits
+	if l.MaxObjects == 0 {
+		l.MaxObjects = d.MaxObjects
+	}
+	if l.MaxPackBytes == 0 {
+		l.MaxPackBytes = d.MaxPackBytes
+	}
+	if l.MaxObjectBytes == 0 {
+		l.MaxObjectBytes = d.MaxObjectBytes
+	}
+	if l.MaxTotalBytes == 0 {
+		l.MaxTotalBytes = d.MaxTotalBytes
+	}
+	if l.MaxDeltaDepth == 0 {
+		l.MaxDeltaDepth = d.MaxDeltaDepth
+	}
+	if l.MaxLiveBytes == 0 {
+		l.MaxLiveBytes = d.MaxLiveBytes
+	}
+	if l.MaxLinks == 0 {
+		l.MaxLinks = d.MaxLinks
+	}
+	if l.Timeout == 0 {
+		l.Timeout = d.Timeout
+	}
+	return l
+}
+
+// Validate refuses negative limits and a MaxObjectBytes above MaxInt32 (sizes
+// are held in 32 bits).
+func (l Limits) Validate() error {
+	if l.MaxObjects < 0 || l.MaxPackBytes < 0 || l.MaxObjectBytes < 0 || l.MaxTotalBytes < 0 ||
+		l.MaxDeltaDepth < 0 || l.MaxLiveBytes < 0 || l.MaxLinks < 0 || l.Timeout < 0 {
+		return errors.New("packfile: negative limit")
+	}
+	if int64(l.MaxObjectBytes) > math.MaxInt32 {
+		return errors.New("packfile: MaxObjectBytes above 2 GiB")
+	}
+	return nil
+}
+
+// Store is the object store a thin pack is completed from, and the one the
+// connectivity check asks about objects that are not in the pack.
+//
+// Invariant the caller guarantees: an object a Store reports present has its
+// whole closure present (a store only ever installs complete packs).
+type Store interface {
+	// Type returns the type of the object, and whether it is present.
+	Type(id ID) (Type, bool, error)
+	// Read returns the object's content. It must not return more than max
+	// bytes: a larger object is an error. A missing object is an error
+	// wrapping ErrNotFound.
+	Read(id ID, max int) (Type, []byte, error)
+}
+
+// ErrNotFound is returned by Store.Read for an absent object.
+var ErrNotFound = errors.New("packfile: object not found")
