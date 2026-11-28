@@ -76,6 +76,7 @@ jobs:
       - run: go test -run '^$' -fuzz '^FuzzParseFetch$' -fuzztime 20s .
       - run: go test -run '^$' -fuzz '^FuzzParseLsRefs$' -fuzztime 20s .
       - run: go test -run '^$' -fuzz '^FuzzServe$' -fuzztime 20s .
+      - run: go test -run '^$' -fuzz '^FuzzParse$' -fuzztime 20s ./receivepack
 
   # The toolchain is the one go.mod names, so a floor too low to carry the
   # standard library's fixes is a finding here: govulncheck exits 3 on any.
