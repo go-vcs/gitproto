@@ -27,6 +27,9 @@ type Result struct {
 	Objects int
 	// Appended is the number of thin-pack bases appended from the store.
 	Appended int
+	// Bases are the ids of those appended bases: objects of the store, not of
+	// the push.
+	Bases []ID
 	// Types maps every object of the pack to its type.
 	Types map[ID]Type
 	// Links are the references of the pack's objects, for CheckConnectivity.
@@ -76,6 +79,7 @@ type indexer struct {
 	trailer  []byte
 	appendAt int64 // where thin bases are appended: the end of the received entries
 	appended int
+	bases    []ID
 }
 
 // Index reads a pack from src, verifies it, resolves its deltas (completing a
@@ -426,21 +430,23 @@ func (ix *indexer) hashEntry(zr io.Reader, e *entry) error {
 			return err
 		}
 		ix.scratch = w.b[:0]
-		if err := ix.check(e.typ, w.b); err != nil {
-			return err
-		}
+		h.Sum(e.id[:0])
+		return ix.check(e.id, e.typ, w.b)
 	}
 	h.Sum(e.id[:0])
 	return nil
 }
 
-func (ix *indexer) check(t Type, data []byte) error {
+func (ix *indexer) check(id ID, t Type, data []byte) error {
 	links, err := ParseObject(t, data)
 	if err != nil {
 		return err
 	}
 	if len(ix.links)+len(links) > ix.lim.MaxLinks {
 		return limitErr("more than %d references between objects", ix.lim.MaxLinks)
+	}
+	for i := range links {
+		links[i].From = id
 	}
 	ix.links = append(ix.links, links...)
 	return nil
@@ -526,7 +532,7 @@ func (ix *indexer) walk(i int32, typ Type, data []byte, depth int) error {
 			if err := ix.register(k); err != nil {
 				return err
 			}
-			if err := ix.check(typ, res); err != nil {
+			if err := ix.check(e.id, typ, res); err != nil {
 				return err
 			}
 		}
@@ -653,5 +659,6 @@ func (ix *indexer) appendBase(id ID, typ Type, data []byte) (int32, error) {
 		return 0, err
 	}
 	ix.appended++
+	ix.bases = append(ix.bases, id)
 	return idx, nil
 }
