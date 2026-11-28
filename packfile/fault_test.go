@@ -64,6 +64,12 @@ func (f faultFile) Stat() (os.FileInfo, error) {
 	return f.packFile.Stat()
 }
 
+// readFaultFile is a faultFile whose Close never fails: the error of closing a
+// file that was only read carries nothing to report.
+type readFaultFile struct{ faultFile }
+
+func (f readFaultFile) Close() error { return f.faultFile.packFile.Close() }
+
 // faultPack is a pack with a plain blob, an OFS delta, a tree, a commit and a
 // thin REF delta, and the store the thin base is in.
 func faultPack(t *testing.T) ([]byte, Store) {
@@ -123,6 +129,11 @@ func TestIOFailures(t *testing.T) {
 		dir := t.TempDir()
 		_, err := Index(context.Background(), bytes.NewReader(pack), dir, st, Limits{})
 		if err == nil {
+			if n >= k || creates >= k || renames >= k {
+				// The k-th operation ran and its failure was swallowed.
+				t.Errorf("k=%d: an injected failure was swallowed", k)
+				continue
+			}
 			if k < 10 {
 				t.Fatalf("k=%d: no operation failed, the sweep is empty", k)
 			}
@@ -166,11 +177,15 @@ func TestIOFailuresWalk(t *testing.T) {
 			if err != nil {
 				return nil, err
 			}
-			return faultFile{f, &n, k}, nil
+			return readFaultFile{faultFile{f, &n, k}}, nil
 		}
 		seen := 0
 		err := res.Walk(context.Background(), func(ID, Type, []byte) error { seen++; return nil })
 		if err == nil {
+			if n >= k || opens >= k {
+				t.Errorf("k=%d: an injected failure was swallowed", k)
+				continue
+			}
 			if k < 3 {
 				t.Fatalf("k=%d: nothing failed", k)
 			}
@@ -200,6 +215,7 @@ func TestIOFailuresWalk(t *testing.T) {
 			t.Errorf("stop at %d: %v", stop, err)
 		}
 	}
+	openPack = realOpen
 	// A cancelled context stops the walk.
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
