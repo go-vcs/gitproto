@@ -20,6 +20,11 @@ const bombChild = "GITPROTO_BOMB_CHILD"
 
 func inBombChild(t *testing.T) bool {
 	t.Helper()
+	if os.Getenv("GITPROTO_BOMB_INPROCESS") == "1" {
+		// The coverage replay (see README) runs the bombs in this process,
+		// where the cover profile sees them; no memory cap applies.
+		return true
+	}
 	if os.Getenv(bombChild) == "1" {
 		limitAddressSpace(t)
 		return true

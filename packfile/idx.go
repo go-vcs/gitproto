@@ -54,7 +54,7 @@ func (ix *indexer) finish(dir string, read int64, sum ID) (*Result, error) {
 	}
 	base := filepath.Join(dir, "pack-"+sum.String())
 	tmp := ix.f.Name()
-	if err := os.Rename(tmp, base+".pack"); err != nil {
+	if err := rename(tmp, base+".pack"); err != nil {
 		return nil, err
 	}
 	if err := writeFileSync(dir, base+".idx", idx); err != nil {
@@ -70,7 +70,7 @@ func (ix *indexer) finish(dir string, read int64, sum ID) (*Result, error) {
 }
 
 func writeFileSync(dir, final string, data []byte) error {
-	f, err := os.CreateTemp(dir, "tmp-idx-*")
+	f, err := openTemp(dir, "tmp-idx-*")
 	if err != nil {
 		return err
 	}
@@ -82,7 +82,7 @@ func writeFileSync(dir, final string, data []byte) error {
 		err = cerr
 	}
 	if err == nil {
-		err = os.Rename(f.Name(), final)
+		err = rename(f.Name(), final)
 	}
 	if err != nil {
 		os.Remove(f.Name())

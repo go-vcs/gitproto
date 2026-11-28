@@ -4,7 +4,6 @@ import (
 	"hash"
 	"hash/crc32"
 	"io"
-	"os"
 )
 
 // stream reads the pack, copying every byte it hands out into the pack file
@@ -20,7 +19,7 @@ type stream struct {
 	read  int64
 	limit int64
 
-	out   *os.File
+	out   io.Writer
 	sum   hash.Hash
 	crc   hash.Hash32
 	crcOn bool
@@ -28,7 +27,7 @@ type stream struct {
 	pend  []byte // bytes handed out and not yet written to out
 }
 
-func newStream(src io.Reader, out *os.File, sum hash.Hash, limit int64) *stream {
+func newStream(src io.Reader, out io.Writer, sum hash.Hash, limit int64) *stream {
 	return &stream{src: src, out: out, sum: sum, crc: crc32.NewIEEE(), limit: limit}
 }
 

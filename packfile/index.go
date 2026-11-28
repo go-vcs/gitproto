@@ -3,6 +3,7 @@ package packfile
 import (
 	"bufio"
 	"bytes"
+	"compress/flate"
 	"compress/zlib"
 	"context"
 	"crypto/sha1"
@@ -57,7 +58,7 @@ type indexer struct {
 	ctx  context.Context
 	lim  Limits
 	st   Store
-	f    *os.File
+	f    packFile
 	ents []entry
 	ids  map[ID]int32
 
@@ -97,7 +98,7 @@ func Index(ctx context.Context, src io.Reader, dir string, st Store, lim Limits)
 	ctx, cancel := context.WithTimeout(ctx, lim.Timeout)
 	defer cancel()
 
-	f, err := os.CreateTemp(dir, "tmp-pack-*")
+	f, err := openTemp(dir, "tmp-pack-*")
 	if err != nil {
 		return nil, err
 	}
@@ -153,15 +154,25 @@ func (ix *indexer) inflater(r io.Reader) (io.Reader, error) {
 	if ix.zr == nil {
 		zr, err := zlib.NewReader(r)
 		if err != nil {
-			return nil, corrupt("zlib header: %v", err)
+			return nil, zlibHeaderErr(err)
 		}
 		ix.zr = zr
 		return zr, nil
 	}
 	if err := ix.zr.(zlib.Resetter).Reset(r, nil); err != nil {
-		return nil, corrupt("zlib header: %v", err)
+		return nil, zlibHeaderErr(err)
 	}
 	return ix.zr, nil
+}
+
+// zlibHeaderErr: a bad or truncated header is a corrupt pack; any other error
+// is the source's own (a read that failed) and is returned as it is, so the
+// caller can tell a broken pack from a broken connection.
+func zlibHeaderErr(err error) error {
+	if errors.Is(err, zlib.ErrHeader) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return corrupt("zlib header: %v", err)
+	}
+	return err
 }
 
 // inflateExact reads exactly size bytes from zr into w and requires the
@@ -198,7 +209,12 @@ func wrapInflate(err error) error {
 	if errors.Is(err, io.ErrUnexpectedEOF) {
 		return corrupt("pack truncated inside an entry")
 	}
-	return corrupt("zlib: %v", err)
+	var fe flate.CorruptInputError
+	if errors.As(err, &fe) || errors.Is(err, zlib.ErrChecksum) || errors.Is(err, zlib.ErrHeader) {
+		return corrupt("zlib: %v", err)
+	}
+	// Anything else is the source's or the file's own failure, not the pack's.
+	return err
 }
 
 type sliceWriter struct{ b []byte }
@@ -346,7 +362,7 @@ func readOfs(s *stream) (int64, error) {
 	}
 	off := int64(c & 0x7f)
 	for c&0x80 != 0 {
-		if off > (1<<55)-1 {
+		if off >= 1<<49 {
 			return 0, corrupt("OFS_DELTA offset overflows")
 		}
 		if c, err = s.ReadByte(); err != nil {

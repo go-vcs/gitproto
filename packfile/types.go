@@ -34,9 +34,7 @@ func ParseID(s string) (ID, error) {
 			return id, fmt.Errorf("packfile: object id %q is not lowercase hex", s)
 		}
 	}
-	if _, err := hex.Decode(id[:], []byte(s)); err != nil {
-		return id, err
-	}
+	hex.Decode(id[:], []byte(s)) // cannot fail: the digits were checked above
 	return id, nil
 }
 

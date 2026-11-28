@@ -78,6 +78,7 @@ jobs:
       - run: go test -run '^$' -fuzz '^FuzzServe$' -fuzztime 20s .
       - run: go test -run '^$' -fuzz '^FuzzIndex$' -fuzztime 20s ./packfile
       - run: go test -run '^$' -fuzz '^FuzzIndexBody$' -fuzztime 20s ./packfile
+      - run: go test -run '^$' -fuzz '^FuzzIndexStructured$' -fuzztime 20s ./packfile
       - run: go test -run '^$' -fuzz '^FuzzIndexAgentd$' -fuzztime 20s ./packfile
       - run: go test -run '^$' -fuzz '^FuzzApplyDelta$' -fuzztime 20s ./packfile
       - run: go test -run '^$' -fuzz '^FuzzParseObject$' -fuzztime 20s ./packfile

@@ -166,6 +166,9 @@ func TestWriteFuzzCorpus(t *testing.T) {
 		flipped[len(flipped)/2] ^= 0x40
 		put("FuzzIndex", flipped)
 	}
+	for _, s := range structuredSeeds() {
+		put("FuzzIndexStructured", s)
+	}
 	base := []byte("hello world")
 	put("FuzzApplyDelta", base, insertDelta(11, []byte("abc")))
 	put("FuzzApplyDelta", base, append(append(varint(11), varint(5)...), copyOp(6, 5)...))

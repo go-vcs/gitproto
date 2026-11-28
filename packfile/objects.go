@@ -2,7 +2,6 @@ package packfile
 
 import (
 	"context"
-	"os"
 )
 
 // Walk calls fn once for every object of the indexed pack (thin bases
@@ -16,7 +15,7 @@ import (
 // consumer that keeps objects in memory or in its own cache (rather than as a
 // pack and idx on disk) calls Index into a scratch directory, then Walk.
 func (r *Result) Walk(ctx context.Context, fn func(id ID, t Type, data []byte) error) error {
-	f, err := os.Open(r.PackPath)
+	f, err := openPack(r.PackPath)
 	if err != nil {
 		return err
 	}

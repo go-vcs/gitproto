@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha1"
 	"strconv"
+	"strings"
 )
 
 // Link is a reference from one object to another, as `git fsck` follows them.
@@ -57,15 +58,6 @@ func ParseObject(t Type, data []byte) ([]Link, error) {
 }
 
 func hexID(b []byte) (ID, bool) {
-	var id ID
-	if len(b) != 40 {
-		return id, false
-	}
-	for _, c := range b {
-		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
-			return id, false
-		}
-	}
 	id, err := ParseID(string(b))
 	return id, err == nil
 }
@@ -261,21 +253,7 @@ func clipBytes(b []byte) string {
 	return string(b)
 }
 
-func equalFold(a, b string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := 0; i < len(a); i++ {
-		x, y := a[i], b[i]
-		if 'A' <= x && x <= 'Z' {
-			x += 'a' - 'A'
-		}
-		if x != y {
-			return false
-		}
-	}
-	return true
-}
+func equalFold(a, b string) bool { return strings.EqualFold(a, b) }
 
 // compareTreeNames orders entries as git does: bytewise, a directory's name
 // being followed by an implicit '/'. It returns 0 for equal names whatever
