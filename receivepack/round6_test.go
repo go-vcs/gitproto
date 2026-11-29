@@ -231,3 +231,66 @@ func TestR6ParseOverdueIsAnError(t *testing.T) {
 		t.Errorf("FoldCollision after the deadline: %q %q %v %v", a, b, ok, err)
 	}
 }
+
+// A panic is an assertion too: the guards below sit in front of an index or a
+// slice, and a mutant that removes one must fail a test by what it asserts.
+func r6NoPanic(t *testing.T, what string, f func()) {
+	t.Helper()
+	defer func() {
+		if p := recover(); p != nil {
+			t.Errorf("%s panicked: %v", what, p)
+		}
+	}()
+	f()
+}
+
+func TestR6ReservedDeviceNameBoundaries(t *testing.T) {
+	for _, c := range []struct {
+		comp string
+		want bool
+	}{
+		{"", false}, {"a", false}, {"au", false}, {"co", false}, {"nu", false},
+		{"aux", true}, {"com", false}, {"lpt", false}, {"com1", true}, {"lpt0", true},
+		{"com0", false}, {"com9", true}, {"lpt9", true}, {"com:", false}, {"lpt:", false},
+		{"coma", false}, {"lpta", false}, {"conin", false}, {"conin$", true}, {"conout$", true},
+		{"conout", false}, {"con.", true}, {"nul ", true},
+	} {
+		r6NoPanic(t, strconv.Quote(c.comp), func() {
+			if got := reservedDeviceName(c.comp); got != c.want {
+				t.Errorf("reservedDeviceName(%q) = %v, want %v", c.comp, got, c.want)
+			}
+		})
+	}
+}
+
+func TestR6FoldKeyOfOneAndManyComponents(t *testing.T) {
+	for _, c := range []struct{ in, want string }{
+		{"a", "a"}, {"A", "a"}, {"a/b", "a/b"}, {"A/B/C", "a/b/c"},
+	} {
+		r6NoPanic(t, strconv.Quote(c.in), func() {
+			if got := FoldKey(c.in); got != c.want {
+				t.Errorf("FoldKey(%q) = %q, want %q", c.in, got, c.want)
+			}
+		})
+	}
+}
+
+func TestR6FoldKeyNonASCIIComponents(t *testing.T) {
+	for _, p := range [][2]string{{"É", "é"}, {"É/x", "é/x"}, {"x/É", "x/é"}, {"x/É/y", "x/é/y"}} {
+		r6NoPanic(t, strconv.Quote(p[0]), func() {
+			if a, b := FoldKey(p[0]), FoldKey(p[1]); a != b || a == "" {
+				t.Errorf("FoldKey(%q) = %q, FoldKey(%q) = %q: not one key", p[0], a, p[1], b)
+			}
+		})
+	}
+}
+
+func TestR6FoldCollisionNeedsAParsedRequest(t *testing.T) {
+	r6NoPanic(t, "FoldCollision on a hand-made Request", func() {
+		a, b, ok, err := (&Request{Commands: []Command{{Ref: "refs/heads/a"}, {Ref: "refs/heads/A"}}}).FoldCollision()
+		var pe *ProtocolError
+		if ok || a != "" || b != "" || !errors.As(err, &pe) {
+			t.Errorf("got %q %q %v %v", a, b, ok, err)
+		}
+	})
+}
