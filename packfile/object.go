@@ -2,9 +2,14 @@ package packfile
 
 import (
 	"bytes"
-	"crypto/sha1"
+	"fmt"
+	"hash"
+	"math"
 	"strconv"
 	"strings"
+	"unicode/utf8"
+
+	"github.com/pjbgf/sha1cd"
 )
 
 // Link is a reference from one object to another, as `git fsck` follows them.
@@ -18,13 +23,37 @@ type Link struct {
 	Want Type
 }
 
-func hashObject(t Type, data []byte) ID {
-	h := sha1.New()
-	h.Write(objHeader(t, len(data)))
-	h.Write(data)
+// ErrCollision wraps ErrCorrupt: the SHA-1 of an object showed the signature
+// of a collision attack (the detection git uses, SHA-1DC), or an object had the
+// id of a different one already in the store.
+var ErrCollision = fmt.Errorf("%w: SHA-1 collision", ErrCorrupt)
+
+// newObjectHash starts the collision-detecting SHA-1 of an object (SHA-1DC,
+// github.com/pjbgf/sha1cd, as `git` is built by default).
+func newObjectHash(t Type, n int) hash.Hash {
+	h := sha1cd.New()
+	h.Write(objHeader(t, n))
+	return h
+}
+
+// objectID ends h: the id, or ErrCollision when the input carried the
+// signature of a collision attack.
+func objectID(h hash.Hash) (ID, error) {
 	var id ID
-	h.Sum(id[:0])
-	return id
+	sum, collision := h.(interface {
+		CollisionResistantSum([]byte) ([]byte, bool)
+	}).CollisionResistantSum(nil)
+	if collision {
+		return id, ErrCollision
+	}
+	copy(id[:], sum)
+	return id, nil
+}
+
+func hashObjectCD(t Type, data []byte) (ID, error) {
+	h := newObjectHash(t, len(data))
+	h.Write(data)
+	return objectID(h)
 }
 
 func objHeader(t Type, n int) []byte {
@@ -42,19 +71,28 @@ func objHeader(t Type, n int) []byte {
 // committer line; a tag without a well-formed object, type, tag and tagger
 // line; a tree with a malformed entry, a mode other than 100644, 100755,
 // 120000, 40000 or 160000, an empty name or one containing "/", the names
-// ".", ".." and ".git" (also "git~1", case-insensitively), entries out of
-// git's order, or duplicate names. NTFS and HFS+ spellings of ".git" beyond
-// "git~1" are not checked.
+// ".", ".." and ".git" (in any case, with the NTFS spellings "git~1", trailing
+// spaces or dots and ":stream", and the HFS+ spellings with ignorable code
+// points), a symbolic link named ".gitmodules" (same spellings), entries out
+// of git's order, or duplicate names. The content of a .gitmodules blob is
+// not checked.
 func ParseObject(t Type, data []byte) ([]Link, error) {
+	return parseObject(t, data, math.MaxInt)
+}
+
+// parseObject is ParseObject with a bound: more than max links is refused with
+// ErrLimit before the link that crosses it is stored, so a hostile tree costs
+// at most max links of memory, not one per 24 bytes of the object.
+func parseObject(t Type, data []byte, max int) ([]Link, error) {
 	switch t {
 	case Blob:
 		return nil, nil
 	case Commit:
-		return parseCommit(data)
+		return parseCommit(data, max)
 	case Tag:
-		return parseTag(data)
+		return parseTag(data, max)
 	case Tree:
-		return parseTree(data)
+		return parseTree(data, max)
 	}
 	return nil, corrupt("unknown object type %d", uint8(t))
 }
@@ -74,8 +112,13 @@ func nextLine(b []byte) (line, rest []byte, ok bool) {
 	return b[:i], b[i+1:], true
 }
 
-func parseCommit(b []byte) ([]Link, error) {
+func errLinks() error { return limitErr("more references between objects than the limit") }
+
+func parseCommit(b []byte, max int) ([]Link, error) {
 	var links []Link
+	if max < 1 {
+		return nil, errLinks()
+	}
 	line, b, ok := nextLine(b)
 	v, has := bytes.CutPrefix(line, []byte("tree "))
 	if !ok || !has {
@@ -96,6 +139,9 @@ func parseCommit(b []byte) ([]Link, error) {
 		if !ok {
 			return nil, corrupt("commit: malformed parent id")
 		}
+		if len(links) >= max {
+			return nil, errLinks()
+		}
 		links = append(links, Link{To: id, Want: Commit})
 	}
 	v, has = bytes.CutPrefix(line, []byte("author "))
@@ -110,7 +156,10 @@ func parseCommit(b []byte) ([]Link, error) {
 	return links, nil
 }
 
-func parseTag(b []byte) ([]Link, error) {
+func parseTag(b []byte, max int) ([]Link, error) {
+	if max < 1 {
+		return nil, errLinks()
+	}
 	line, b, ok := nextLine(b)
 	v, has := bytes.CutPrefix(line, []byte("object "))
 	if !ok || !has {
@@ -195,7 +244,7 @@ func validIdent(b []byte) bool {
 	return true
 }
 
-func parseTree(b []byte) ([]Link, error) {
+func parseTree(b []byte, max int) ([]Link, error) {
 	var links []Link
 	var prev []byte
 	var prevDir bool
@@ -229,8 +278,11 @@ func parseTree(b []byte) ([]Link, error) {
 		if len(name) == 0 || bytes.IndexByte(name, '/') >= 0 {
 			return nil, corrupt("tree: empty entry name or one containing '/'")
 		}
-		if s := string(name); s == "." || s == ".." || equalFold(s, ".git") || equalFold(s, "git~1") {
-			return nil, corrupt("tree: forbidden entry name %q", s)
+		if s := string(name); s == "." || s == ".." || isDotGit(s) {
+			return nil, corrupt("tree: forbidden entry name %q", clipBytes(name))
+		}
+		if string(mode) == "120000" && isDotGitmodules(string(name)) {
+			return nil, corrupt("tree: %q is a symbolic link", clipBytes(name))
 		}
 		if prev != nil {
 			if c := compareTreeNames(prev, prevDir, name, isDir); c >= 0 {
@@ -242,6 +294,9 @@ func parseTree(b []byte) ([]Link, error) {
 		}
 		prev, prevDir = append(prev[:0], name...), isDir
 		if string(mode) != "160000" {
+			if len(links) >= max {
+				return nil, errLinks()
+			}
 			links = append(links, Link{To: id, Want: want})
 		}
 	}
@@ -255,7 +310,63 @@ func clipBytes(b []byte) string {
 	return string(b)
 }
 
-func equalFold(a, b string) bool { return strings.EqualFold(a, b) }
+// hfsIgnorable reports the code points HFS+ ignores when comparing names.
+func hfsIgnorable(r rune) bool {
+	return r >= 0x200c && r <= 0x200f || r >= 0x202a && r <= 0x202e ||
+		r >= 0x206a && r <= 0x206f || r == 0xfeff
+}
+
+// hfsFold strips the HFS+ ignorable code points and folds ASCII case.
+func hfsFold(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if r == utf8.RuneError || hfsIgnorable(r) {
+			if r == utf8.RuneError {
+				b.WriteRune(r)
+			}
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return strings.ToLower(b.String())
+}
+
+// ntfsTrim removes what NTFS drops at the end of a name: spaces and dots.
+func ntfsTrim(s string) string { return strings.TrimRight(s, " .") }
+
+// isDotGit is git fsck's verify_path for ".git": the name in any case, with
+// NTFS spellings (trailing spaces or dots, an alternate data stream
+// ".git:x", the short name "git~1") and HFS+ spellings (ignorable code points
+// inside).
+func isDotGit(s string) bool {
+	if i := strings.IndexByte(s, ':'); i >= 0 {
+		s = s[:i] // NTFS alternate data stream
+	}
+	for _, v := range []string{s, hfsFold(s)} {
+		v = ntfsTrim(strings.ToLower(v))
+		if v == ".git" || v == "git~1" {
+			return true
+		}
+	}
+	return false
+}
+
+// isDotGitmodules is the same for ".gitmodules" (short names "gitmod~1" and
+// the checksum-based "gi7eba~1"). Only the name is checked here: the blob a
+// .gitmodules entry names is not parsed, so a hostile submodule URL or path
+// in it is the caller's to refuse.
+func isDotGitmodules(s string) bool {
+	if i := strings.IndexByte(s, ':'); i >= 0 {
+		s = s[:i]
+	}
+	for _, v := range []string{s, hfsFold(s)} {
+		v = ntfsTrim(strings.ToLower(v))
+		if v == ".gitmodules" || v == "gitmod~1" || v == "gi7eba~1" {
+			return true
+		}
+	}
+	return false
+}
 
 // compareTreeNames orders entries as git does: bytewise, a directory's name
 // being followed by an implicit '/'. It returns 0 for equal names whatever

@@ -41,6 +41,20 @@ jobs:
           fi
       - run: go test -count=1 ./...
 
+  # 32-bit int: sizes, offsets and limits must not overflow (the tests run on
+  # linux/386 under the amd64 runner's kernel).
+  i386:
+    name: test (linux/386)
+    runs-on: ubuntu-latest
+    env:
+      GOARCH: "386"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with: { go-version-file: go.mod, check-latest: true, cache: true }
+      - run: go vet ./...
+      - run: go test -count=1 ./...
+
   race:
     name: race detector
     runs-on: ubuntu-latest

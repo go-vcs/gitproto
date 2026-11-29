@@ -96,7 +96,13 @@ func CheckConnectivity(ctx context.Context, res *Result, st Store, tips []Tip) e
 		if st == nil {
 			return 0, false, nil
 		}
-		t, ok, err := st.Type(id)
+		t, ok, err := st.Type(ctx, id)
+		// A lookup that returns after the context ended is not an answer: a
+		// store that ignores ctx must not turn an expired deadline into
+		// "connected".
+		if cerr := ctxError(ctx); cerr != nil {
+			return 0, false, cerr
+		}
 		if err != nil {
 			return 0, false, err
 		}
@@ -119,12 +125,15 @@ func CheckConnectivity(ctx context.Context, res *Result, st Store, tips []Tip) e
 		}
 		return nil
 	}
+	if err := ctxError(ctx); err != nil {
+		return err
+	}
 	for i, tip := range tips {
 		if err := check(tip.ID, tip.Want, "ref tip"); err != nil {
 			return err
 		}
 		if i%1024 == 0 {
-			if err := ctx.Err(); err != nil {
+			if err := ctxError(ctx); err != nil {
 				return err
 			}
 		}
@@ -134,10 +143,11 @@ func CheckConnectivity(ctx context.Context, res *Result, st Store, tips []Tip) e
 			return err
 		}
 		if i%4096 == 0 {
-			if err := ctx.Err(); err != nil {
+			if err := ctxError(ctx); err != nil {
 				return err
 			}
 		}
 	}
-	return nil
+	// Never "connected" on a context that has ended.
+	return ctxError(ctx)
 }

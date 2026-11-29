@@ -166,5 +166,23 @@ write per entry, the same measurement gave 1.39 (no deltas) and 1.58 (deltas),
 `Index` slower than git; 70 % of its time was in `write(2)`. That defect is
 fixed by the step buffering and not present in these numbers.
 
+### Re-measured with SHA-1DC (2026-11-29)
+
+`Index` now hashes every object with SHA-1DC (`github.com/pjbgf/sha1cd`, the
+collision detection git itself is built with), which costs more than
+`crypto/sha1`. Same host, same harness and command (1-min load 1.06, one core,
+14 rounds, 0 skipped), binary cross-compiled and deleted afterwards:
+
+| Pack | Size | Index | git index-pack | ratio |
+|---|---:|---:|---:|---:|
+| 200 commits, deltas (window 50) | 67 442 B | 10.68 ms | 16.15 ms | 0.66 |
+| 200 commits, no deltas (`--window=0`) | 566 128 B | 12.71 ms | 27.33 ms | 0.47 |
+
+One run. A/A control (the same implementation in both slots): 10.14 / 10.73 ms
+on the pack with deltas, 12.46 / 12.82 ms without, i.e. 6 % and 3 %. `Index` is
+about 25 % slower than before the collision detection (8.50 and 10.43 ms) and
+still faster than git on both packs. The unchanged claim: "not slower than git
+on 70 KB to 570 KB packs".
+
 Small packs only: no pack of tens of MB was measured, so the claim is "not
 slower on 70 KB to 570 KB packs".

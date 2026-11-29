@@ -299,8 +299,8 @@ func TestSourceFailures(t *testing.T) {
 
 type boomStore struct{ Store }
 
-func (boomStore) Type(ID) (Type, bool, error)        { return 0, false, errBoom }
-func (boomStore) Read(ID, int) (Type, []byte, error) { return 0, nil, errBoom }
+func (boomStore) Type(context.Context, ID) (Type, bool, error)        { return 0, false, errBoom }
+func (boomStore) Read(context.Context, ID, int) (Type, []byte, error) { return 0, nil, errBoom }
 
 func TestStoreFailure(t *testing.T) {
 	pack, st := faultPack(t)

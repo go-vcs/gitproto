@@ -9,10 +9,12 @@ import (
 	"crypto/sha1"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"hash"
 	"io"
 	"os"
 	"sort"
+	"unsafe"
 )
 
 // Result describes an indexed pack.
@@ -71,6 +73,8 @@ type indexer struct {
 	total int64 // bytes of every object, deltas' results included
 	live  int64
 	links []Link
+	// scratchLive is what the scratch buffer's capacity added to live.
+	scratchLive int64
 
 	visit func(id ID, t Type, data []byte) error // Result.Objects replay only
 
@@ -94,6 +98,15 @@ type indexer struct {
 // the stream length and the elapsed time are bounded by lim; a pack that
 // exceeds one is refused with an error wrapping ErrLimit. A pack that is not
 // a valid, complete pack is refused with ErrCorrupt or ErrMissingBase.
+//
+// The timeout and the context interrupt a read of src that blocks: Index
+// returns as soon as ctx ends, with ErrLimit ("timeout") or ctx's error. The
+// blocked Read of an io.Reader cannot be cancelled and is abandoned: src must
+// not be used after Index returned an error from the context (a src with a
+// SetReadDeadline, as a net.Conn, is given the deadline too and its read
+// returns). The memory held is MaxLiveBytes, which also counts the scratch
+// buffer and the collected links; the per-object tables are bounded by
+// MaxObjects.
 func Index(ctx context.Context, src io.Reader, dir string, st Store, lim Limits) (res *Result, err error) {
 	if err := lim.Validate(); err != nil {
 		return nil, err
@@ -115,27 +128,83 @@ func Index(ctx context.Context, src io.Reader, dir string, st Store, lim Limits)
 	ix := &indexer{ctx: ctx, lim: lim, st: st, f: f, ids: map[ID]int32{},
 		ofsKids: map[int32][]int32{}, refKids: map[ID][]int32{}}
 	sum := sha1.New()
-	s := newStream(src, f, sum, lim.MaxPackBytes)
+	csrc, undo := withContext(ctx, src)
+	defer undo()
+	s := newStream(csrc, f, sum, lim.MaxPackBytes)
 	if err := ix.readPack(s, sum); err != nil {
 		return nil, err
 	}
+	// Pass one is over: its scratch buffer is released.
+	ix.scratch = nil
+	ix.live -= ix.scratchLive
+	ix.scratchLive = 0
 	want := ID{}
 	copy(want[:], ix.trailer)
 	if err := ix.resolve(); err != nil {
 		return nil, err
 	}
+	if err := ix.compareWithStore(); err != nil {
+		return nil, err
+	}
 	return ix.finish(dir, s.read, want)
+}
+
+// compareWithStore refuses a pack object whose id the store already holds with
+// different content: SHA-1 collision attacks are detected on the input (SHA-1DC)
+// and this is the belt to those braces, the check git performs when it writes
+// an object that exists ("SHA1 COLLISION FOUND"). It asks the store about each
+// received object and replays the ones it has.
+func (ix *indexer) compareWithStore() error {
+	if ix.st == nil {
+		return nil
+	}
+	n := len(ix.ents) - ix.appended
+	present := map[ID]Type{}
+	for i := 0; i < n; i++ {
+		if err := ix.aliveCheck(); err != nil {
+			return err
+		}
+		id := ix.ents[i].id
+		t, ok, err := ix.st.Type(ix.ctx, id)
+		if err != nil {
+			if cerr := ctxError(ix.ctx); cerr != nil {
+				return cerr
+			}
+			return err
+		}
+		if ok {
+			present[id] = t
+		}
+	}
+	if len(present) == 0 {
+		return nil
+	}
+	v := *ix
+	v.live, v.zr = 0, nil
+	same := func(id ID, t Type, data []byte) error {
+		pt, ok := present[id]
+		if !ok {
+			return nil
+		}
+		st, sd, err := ix.st.Read(ix.ctx, id, ix.lim.MaxObjectBytes)
+		if err != nil {
+			if cerr := ctxError(ix.ctx); cerr != nil {
+				return cerr
+			}
+			return err
+		}
+		if pt != t || st != t || !bytes.Equal(sd, data) {
+			return fmt.Errorf("%w: object %s differs from the one in the store", ErrCollision, id)
+		}
+		return nil
+	}
+	v.visit = same
+	return v.replay(same)
 }
 
 // aliveCheck is called between objects.
 func (ix *indexer) aliveCheck() error {
-	if err := ix.ctx.Err(); err != nil {
-		if errors.Is(err, context.DeadlineExceeded) {
-			return limitErr("timeout")
-		}
-		return err
-	}
-	return nil
+	return ctxError(ix.ctx)
 }
 
 func (ix *indexer) addTotal(n int64) error {
@@ -173,7 +242,7 @@ func (ix *indexer) inflater(r io.Reader) (io.Reader, error) {
 // is the source's own (a read that failed) and is returned as it is, so the
 // caller can tell a broken pack from a broken connection.
 func zlibHeaderErr(err error) error {
-	if errors.Is(err, zlib.ErrHeader) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+	if errors.Is(err, zlib.ErrHeader) || errors.Is(err, zlib.ErrDictionary) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 		return corrupt("zlib header: %v", err)
 	}
 	return err
@@ -214,7 +283,7 @@ func wrapInflate(err error) error {
 		return corrupt("pack truncated inside an entry")
 	}
 	var fe flate.CorruptInputError
-	if errors.As(err, &fe) || errors.Is(err, zlib.ErrChecksum) || errors.Is(err, zlib.ErrHeader) {
+	if errors.As(err, &fe) || errors.Is(err, zlib.ErrChecksum) || errors.Is(err, zlib.ErrHeader) || errors.Is(err, zlib.ErrDictionary) {
 		return corrupt("zlib: %v", err)
 	}
 	// Anything else is the source's or the file's own failure, not the pack's.
@@ -418,37 +487,62 @@ func (ix *indexer) hashEntry(zr io.Reader, e *entry) error {
 	if err := ix.addTotal(int64(e.size)); err != nil {
 		return err
 	}
-	h := sha1.New()
-	h.Write(objHeader(e.typ, int(e.size)))
+	h := newObjectHash(e.typ, int(e.size))
 	if e.typ == Blob {
 		if err := inflateExact(zr, int(e.size), h); err != nil {
 			return err
 		}
 	} else {
+		// The object is held in scratch, which counts against MaxLiveBytes
+		// (the whole of its capacity, until pass one ends).
+		if need := int64(e.size) - int64(cap(ix.scratch)); need > 0 {
+			if err := ix.addLive(need); err != nil {
+				return err
+			}
+			ix.scratchLive += need
+			ix.scratch = make([]byte, 0, e.size) // exact: no append doubling
+		}
 		w := &sliceWriter{b: ix.scratch[:0]}
 		if err := inflateExact(zr, int(e.size), io.MultiWriter(h, w)); err != nil {
 			return err
 		}
 		ix.scratch = w.b[:0]
-		h.Sum(e.id[:0])
-		return ix.check(e.id, e.typ, w.b)
+		id, err := objectID(h)
+		if err != nil {
+			return err
+		}
+		e.id = id
+		return ix.check(id, e.typ, w.b)
 	}
-	h.Sum(e.id[:0])
-	return nil
-}
-
-func (ix *indexer) check(id ID, t Type, data []byte) error {
-	links, err := ParseObject(t, data)
+	id, err := objectID(h)
 	if err != nil {
 		return err
 	}
-	if len(ix.links)+len(links) > ix.lim.MaxLinks {
-		return limitErr("more than %d references between objects", ix.lim.MaxLinks)
+	e.id = id
+	return nil
+}
+
+const linkBytes = int64(unsafe.Sizeof(Link{}))
+
+func (ix *indexer) check(id ID, t Type, data []byte) error {
+	// The parse is bounded: it stops at the first link past MaxLinks, before
+	// the slice of an object that is mostly links is built.
+	links, err := parseObject(t, data, ix.lim.MaxLinks-len(ix.links))
+	if err != nil {
+		return err
 	}
 	for i := range links {
 		links[i].From = id
 	}
+	// The collected links stay until the end: count their capacity, and the
+	// transient slice just built, against MaxLiveBytes.
+	grow := int64(cap(ix.links)) * linkBytes
 	ix.links = append(ix.links, links...)
+	grow = int64(cap(ix.links))*linkBytes - grow
+	if err := ix.addLive(grow + int64(cap(links))*linkBytes); err != nil {
+		return err
+	}
+	ix.live -= int64(cap(links)) * linkBytes
 	return nil
 }
 
@@ -528,7 +622,11 @@ func (ix *indexer) walk(i int32, typ Type, data []byte, depth int) error {
 			}
 		} else {
 			e.typ = typ
-			e.id = hashObject(typ, res)
+			id, herr := hashObjectCD(typ, res)
+			if herr != nil {
+				return herr
+			}
+			e.id = id
 			if err := ix.register(k); err != nil {
 				return err
 			}
@@ -567,45 +665,64 @@ func (ix *indexer) resolve() error {
 		}
 	}
 	// What is left depends on a base outside the pack, or on a cycle.
-	var missing []ID
-	seen := map[ID]bool{}
-	for i := range ix.ents {
-		e := &ix.ents[i]
-		if e.done || e.delta != typeRefDelta || seen[e.baseID] {
-			continue
-		}
-		if _, ok := ix.ids[e.baseID]; !ok {
-			seen[e.baseID] = true
-			missing = append(missing, e.baseID)
-		}
-	}
-	sort.Slice(missing, func(a, b int) bool { return bytes.Compare(missing[a][:], missing[b][:]) < 0 })
-	for _, id := range missing {
-		if err := ix.aliveCheck(); err != nil {
-			return err
-		}
-		if ix.st == nil {
-			return ErrMissingBase
-		}
-		typ, data, err := ix.st.Read(id, ix.lim.MaxObjectBytes)
-		if err != nil {
-			if errors.Is(err, ErrNotFound) {
-				return ErrMissingBase
+	// A base from the store may itself be the base of a delta whose own id
+	// is the base of another: each round fetches what is still missing and
+	// walks it, until a round fetches nothing.
+	absent := map[ID]bool{}
+	for {
+		var missing []ID
+		seen := map[ID]bool{}
+		for i := range ix.ents {
+			e := &ix.ents[i]
+			if e.done || e.delta != typeRefDelta || seen[e.baseID] || absent[e.baseID] {
+				continue
 			}
-			return err
+			if _, ok := ix.ids[e.baseID]; !ok {
+				seen[e.baseID] = true
+				missing = append(missing, e.baseID)
+			}
 		}
-		if err := ix.addTotal(int64(len(data))); err != nil {
-			return err
+		sort.Slice(missing, func(a, b int) bool { return bytes.Compare(missing[a][:], missing[b][:]) < 0 })
+		progress := false
+		for _, id := range missing {
+			if err := ix.aliveCheck(); err != nil {
+				return err
+			}
+			if _, ok := ix.ids[id]; ok {
+				continue // an earlier base of this round resolved it
+			}
+			if ix.st == nil {
+				absent[id] = true
+				continue
+			}
+			typ, data, err := ix.st.Read(ix.ctx, id, ix.lim.MaxObjectBytes)
+			if err != nil {
+				if errors.Is(err, ErrNotFound) {
+					absent[id] = true
+					continue
+				}
+				if cerr := ctxError(ix.ctx); cerr != nil {
+					return cerr
+				}
+				return err
+			}
+			if err := ix.addTotal(int64(len(data))); err != nil {
+				return err
+			}
+			if err := ix.addLive(int64(len(data))); err != nil {
+				return err
+			}
+			idx, err := ix.appendBase(id, typ, data)
+			if err != nil {
+				return err
+			}
+			if err := ix.walk(idx, typ, data, 0); err != nil {
+				return err
+			}
+			progress = true
 		}
-		if err := ix.addLive(int64(len(data))); err != nil {
-			return err
-		}
-		idx, err := ix.appendBase(id, typ, data)
-		if err != nil {
-			return err
-		}
-		if err := ix.walk(idx, typ, data, 0); err != nil {
-			return err
+		if !progress {
+			break
 		}
 	}
 	for i := range ix.ents {
@@ -621,7 +738,10 @@ func (ix *indexer) resolve() error {
 // appendBase writes a store object as a whole entry at the end of the pack
 // file (after the received trailer, which finish rewrites), and registers it.
 func (ix *indexer) appendBase(id ID, typ Type, data []byte) (int32, error) {
-	if hashObject(typ, data) != id {
+	if got, err := hashObjectCD(typ, data); err != nil || got != id {
+		if err != nil {
+			return 0, err
+		}
 		return 0, errors.New("packfile: the store returned an object that does not match its id")
 	}
 	if ix.appendAt == 0 {

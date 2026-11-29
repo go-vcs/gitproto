@@ -255,7 +255,7 @@ func TestIDAndLimits(t *testing.T) {
 			t.Errorf("ParseID(%q) accepted", s)
 		}
 	}
-	if (Limits{MaxObjects: -1}).Validate() == nil || (Limits{MaxObjectBytes: 1 << 31}).Validate() != nil && false {
+	if (Limits{MaxObjects: -1}).Validate() == nil {
 		t.Error("Validate")
 	}
 	if (Limits{}).Validate() != nil || (DefaultLimits).Validate() != nil {

@@ -8,7 +8,7 @@ import (
 	"testing"
 )
 
-func treeOf(entries ...[]byte) []byte { return bytes.Join(entries, nil) }
+func joinEntries(entries ...[]byte) []byte { return bytes.Join(entries, nil) }
 
 func tent(mode, name string, id ID) []byte {
 	return append([]byte(mode+" "+name+"\x00"), id[:]...)
@@ -26,7 +26,7 @@ func commitOf(tree ID, parents ...ID) []byte {
 func TestCheckConnectivity(t *testing.T) {
 	blob := []byte("content")
 	idBlob := blobID(blob)
-	tree := treeOf(tent("100644", "f", idBlob))
+	tree := joinEntries(tent("100644", "f", idBlob))
 	idTree := hashObject(Tree, tree)
 	commit := commitOf(idTree)
 	idCommit := hashObject(Commit, commit)
@@ -86,7 +86,7 @@ func TestCheckConnectivity(t *testing.T) {
 
 	// A link whose target has the wrong type: a directory entry naming a blob,
 	// a commit whose tree is a blob.
-	wrongDir := treeOf(tent("40000", "d", idBlob))
+	wrongDir := joinEntries(tent("40000", "d", idBlob))
 	p := mustIndex(t, buildPack(pobj{typ: 3, data: blob}, pobj{typ: 2, data: wrongDir}), nil, Limits{})
 	if err := CheckConnectivity(ctx, p, nil, nil); !errors.Is(err, ErrCorrupt) {
 		t.Errorf("directory entry naming a blob: %v", err)
@@ -96,7 +96,7 @@ func TestCheckConnectivity(t *testing.T) {
 		t.Errorf("commit whose tree is a blob: %v", err)
 	}
 	// A gitlink names a commit of another repository: not a link.
-	sub := mustIndex(t, buildPack(pobj{typ: 2, data: treeOf(tent("160000", "mod", idCommit))}), nil, Limits{})
+	sub := mustIndex(t, buildPack(pobj{typ: 2, data: joinEntries(tent("160000", "mod", idCommit))}), nil, Limits{})
 	if err := CheckConnectivity(ctx, sub, nil, nil); err != nil {
 		t.Errorf("gitlink: %v", err)
 	}
@@ -123,7 +123,7 @@ func TestCheckConnectivity(t *testing.T) {
 	// Each distinct id is asked of the store once.
 	counting := &typeCountStore{mapStore: st}
 	two := mustIndex(t, buildPack(
-		pobj{typ: 2, data: treeOf(tent("100644", "a", idBlob), tent("100644", "b", idBlob))}), nil, Limits{})
+		pobj{typ: 2, data: joinEntries(tent("100644", "a", idBlob), tent("100644", "b", idBlob))}), nil, Limits{})
 	if err := CheckConnectivity(ctx, two, counting, []Tip{{ID: idBlob}, {ID: idBlob}}); err != nil || counting.n != 1 {
 		t.Errorf("lookups = %d, err %v", counting.n, err)
 	}
@@ -133,7 +133,7 @@ func TestCheckReferenced(t *testing.T) {
 	ctx := context.Background()
 	blob := []byte("content")
 	idBlob := blobID(blob)
-	tree := treeOf(tent("100644", "f", idBlob))
+	tree := joinEntries(tent("100644", "f", idBlob))
 	idTree := hashObject(Tree, tree)
 	commit := commitOf(idTree)
 	idCommit := hashObject(Commit, commit)
@@ -179,12 +179,19 @@ func TestCheckReferenced(t *testing.T) {
 
 type failStore struct{}
 
-func (failStore) Type(ID) (Type, bool, error)        { return 0, false, errors.New("disk on fire") }
-func (failStore) Read(ID, int) (Type, []byte, error) { return 0, nil, errors.New("disk on fire") }
+func (failStore) Type(context.Context, ID) (Type, bool, error) {
+	return 0, false, errors.New("disk on fire")
+}
+func (failStore) Read(context.Context, ID, int) (Type, []byte, error) {
+	return 0, nil, errors.New("disk on fire")
+}
 
 type typeCountStore struct {
 	mapStore
 	n int
 }
 
-func (c *typeCountStore) Type(id ID) (Type, bool, error) { c.n++; return c.mapStore.Type(id) }
+func (c *typeCountStore) Type(ctx context.Context, id ID) (Type, bool, error) {
+	c.n++
+	return c.mapStore.Type(ctx, id)
+}
