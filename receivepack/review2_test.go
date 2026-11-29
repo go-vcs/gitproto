@@ -17,8 +17,14 @@ import (
 )
 
 func TestCommandBytesIsTheSizeOfACommand(t *testing.T) {
-	if got := int(unsafe.Sizeof(Command{})); got != commandBytes {
+	// commandBytes is the 64-bit size; a 32-bit Command is smaller (24), so the
+	// charge there is an over-estimate, never an under-estimate.
+	got := int(unsafe.Sizeof(Command{}))
+	if got > commandBytes {
 		t.Fatalf("commandBytes %d, a Command is %d bytes", commandBytes, got)
+	}
+	if unsafe.Sizeof(uintptr(0)) == 8 && got != commandBytes {
+		t.Fatalf("commandBytes %d, a Command is %d bytes on 64-bit", commandBytes, got)
 	}
 }
 
