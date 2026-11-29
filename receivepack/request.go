@@ -52,10 +52,10 @@ type Limits struct {
 	// slice), the index the conflict check sorts and the push options, then
 	// what Request.FoldCollision builds. Every allocation is charged in
 	// bytes to this one budget BEFORE it is made, except the transient copies
-	// CheckRefName makes of one ref name that is not ASCII (up to about 49
-	// times the name cumulatively, about 9 times live at once, the refusal of
-	// a name coming after that allocation; 49 KiB at the default
-	// MaxRefNameBytes, freed before the next name is read). A zero value is the
+	// CheckRefName makes of one ref name that is not ASCII (under 64
+	// times the name cumulatively, modelled at about 9-13 times live at once,
+	// charged 24 times, the refusal of a name coming after that allocation;
+	// under 64 KiB at the default MaxRefNameBytes, freed before the next name is read). A zero value is the
 	// default, 64 MiB (finite whatever MaxRequestBytes is: a caller who
 	// raises MaxRequestBytes raises this too).
 	MaxMemoryBytes int64
@@ -620,10 +620,10 @@ func unassigned(r rune) bool {
 // bytes. It refuses every blank and separator (Zs, Zl, Zp), every format
 // character (Cf), U+2800 and U+FFFC, which a file system keeps as a name that
 // looks like another. It allocates, for a name that is not ASCII, up to about
-// 49 times the name cumulatively (48.9 measured, U+16126 at 16383 bytes; a name
-// it then refuses is refused AFTER the allocation), about 9 times at once (the
-// busiest step holds its input and two buffers of its output; 24 times is what
-// Parse charges), uncharged and not retained.
+// under 64 times the name cumulatively (56.9 measured, U+16126 at 10999 bytes;
+// a name it then refuses is refused AFTER the allocation), modelled at about
+// 9-13 times live at once (not measured; 24 times is what Parse charges),
+// uncharged and not retained.
 //
 // Like git receive-pack, which checks the part after "refs/" as a ref name that
 // is not one-level, it refuses "refs/stash" and "refs/x": a ref lives in at
