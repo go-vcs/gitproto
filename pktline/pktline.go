@@ -80,6 +80,10 @@ type Reader struct {
 // expensive to read from in small pieces.
 func NewReader(r io.Reader) *Reader { return &Reader{r: r} }
 
+// Source returns the reader r reads from, so that a caller can bound a blocked
+// read (a net.Conn's deadline) without wrapping it.
+func (r *Reader) Source() io.Reader { return r.r }
+
 // Consumed returns the number of bytes read from the underlying reader.
 func (r *Reader) Consumed() int64 { return r.n }
 

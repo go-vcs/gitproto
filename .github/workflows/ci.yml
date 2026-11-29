@@ -4,7 +4,6 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -77,11 +76,13 @@ jobs:
       # GOMEMLIMIT is a soft target for the collector; ulimit -v is the hard
       # wall: an allocation past 3 GiB of address space fails the test run
       # instead of growing until the runner dies. Everything is compiled
-      # first, outside the limit.
+      # first, outside the limit. Bomb*, plus the receivepack allocation and
+      # charge-before-work tests (round 4: the lane ran 'Bomb' only, which
+      # matches none of them).
       - run: |
           go test -count=1 -run '^$' ./...
           ulimit -v 3145728
-          GOMEMLIMIT=64MiB go test -count=1 -run 'Bomb' ./...
+          GOMEMLIMIT=64MiB go test -count=1 -run 'Bomb|TestParseCharge|TestParseAllocation|TestFoldCollisionAllocation|TestFoldCollisionIsCharged|TestFoldCollisionCharges|TestDefaultMemoryIsFinite' ./...
 
   # Each fuzz target for 20 s; the committed corpus under testdata/fuzz is
   # always replayed by the test job.
@@ -103,6 +104,7 @@ jobs:
       - run: go test -run '^$' -fuzz '^FuzzIndexAgentd$' -fuzztime 20s ./packfile
       - run: go test -run '^$' -fuzz '^FuzzApplyDelta$' -fuzztime 20s ./packfile
       - run: go test -run '^$' -fuzz '^FuzzParseObject$' -fuzztime 20s ./packfile
+      - run: go test -run '^$' -fuzz '^FuzzParse$' -fuzztime 20s ./receivepack
 
   # The toolchain is the one go.mod names, so a floor too low to carry the
   # standard library's fixes is a finding here: govulncheck exits 3 on any.
