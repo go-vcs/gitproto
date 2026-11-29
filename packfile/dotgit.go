@@ -16,9 +16,7 @@ import (
 // read as the end of the name).
 func hfsNext(s string) (rune, string) {
 	for {
-		if s == "" {
-			return 0, s
-		}
+		// The empty string decodes as (RuneError, 0): the end of the name.
 		r, n := utf8.DecodeRuneInString(s)
 		if r == utf8.RuneError && n <= 1 || r >= 0xfdd0 && r <= 0xfdef || r&0xfffe == 0xfffe {
 			// pick_one_utf8_char rejects malformed sequences, surrogates and

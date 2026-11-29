@@ -28,6 +28,11 @@ type budget struct {
 	// far and the charge about to be accepted, on the caller's goroutine,
 	// before the allocation that charge pays for.
 	watch func(live, n int64)
+
+	// inject is the tests' second seam: when it returns true the charge is
+	// refused as if the limit had been reached, so that a test can fail every
+	// charge point of a call in turn and see each refusal surface as an error.
+	inject func() bool
 }
 
 // newBudget makes the account of one call (lim has its defaults filled).
@@ -40,7 +45,7 @@ func (b *budget) chargeLive(n int64) error {
 	if n < 0 {
 		panic("packfile: negative charge")
 	}
-	if n > b.maxLive-b.live { // overflow-free
+	if n > b.maxLive-b.live || b.inject != nil && b.inject() { // overflow-free
 		return limitErr("more than %d bytes held while resolving deltas", b.maxLive)
 	}
 	if b.watch != nil {
@@ -61,7 +66,7 @@ func (b *budget) chargeInflated(n int64) error {
 	if n < 0 {
 		panic("packfile: negative charge")
 	}
-	if n > b.maxInfl-b.inflated {
+	if n > b.maxInfl-b.inflated || b.inject != nil && b.inject() {
 		return limitErr("objects total more than %d bytes", b.maxInfl)
 	}
 	b.inflated += n

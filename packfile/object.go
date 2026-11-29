@@ -125,9 +125,6 @@ func nextLine(b []byte) (line, rest []byte, ok bool) {
 func errLinks() error { return limitErr("more references between objects than the limit") }
 
 func parseCommit(b []byte, s *linkSink) error {
-	if s.max-len(s.links) < 1 {
-		return errLinks()
-	}
 	line, b, ok := nextLine(b)
 	v, has := bytes.CutPrefix(line, []byte("tree "))
 	if !ok || !has {
@@ -167,9 +164,6 @@ func parseCommit(b []byte, s *linkSink) error {
 }
 
 func parseTag(b []byte, s *linkSink) error {
-	if s.max-len(s.links) < 1 {
-		return errLinks()
-	}
 	line, b, ok := nextLine(b)
 	v, has := bytes.CutPrefix(line, []byte("object "))
 	if !ok || !has {
