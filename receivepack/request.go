@@ -11,10 +11,17 @@
 package receivepack
 
 import (
+	"cmp"
+	"context"
 	"errors"
 	"fmt"
 	"io"
+	"math"
+	"slices"
 	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
 
 	"github.com/go-vcs/gitproto/pktline"
 )
@@ -35,15 +42,41 @@ type Limits struct {
 	MaxPushOptionBytes int
 	// MaxRequestBytes bounds the bytes read before the pack.
 	MaxRequestBytes int64
+	// MaxMemoryBytes bounds what Parse holds in memory for the request: the
+	// command lines, the Command values (counted twice, for the growth of the
+	// slice), the index the conflict check sorts and the push options. Every
+	// allocation is charged in bytes to this one budget BEFORE it is made. A
+	// zero value is twice MaxRequestBytes.
+	MaxMemoryBytes int64
+	// Timeout bounds the whole of Parse, from the first byte to the last
+	// push option (see ParseContext for what it can interrupt).
+	Timeout time.Duration
 }
 
-// DefaultLimits are used for every zero field of Limits.
+// DefaultLimits are used for every zero field of Limits (MaxMemoryBytes is
+// derived from MaxRequestBytes).
 var DefaultLimits = Limits{
 	MaxCommands:        10_000,
 	MaxRefNameBytes:    1024,
 	MaxPushOptions:     256,
 	MaxPushOptionBytes: 4096,
 	MaxRequestBytes:    8 << 20,
+	Timeout:            30 * time.Second,
+}
+
+// commandBytes is the size of a Command (three string headers); a test holds
+// it equal to unsafe.Sizeof(Command{}).
+const commandBytes = 48
+
+// budget is the one account Parse charges, in bytes, before each allocation.
+type budget struct{ max, used int64 }
+
+func (b *budget) charge(n int64) error {
+	if n > b.max-b.used { // overflow-free
+		return protoErr("request needs more than %d bytes of memory", b.max)
+	}
+	b.used += n
+	return nil
 }
 
 func (l Limits) withDefaults() Limits {
@@ -63,12 +96,21 @@ func (l Limits) withDefaults() Limits {
 	if l.MaxRequestBytes == 0 {
 		l.MaxRequestBytes = d.MaxRequestBytes
 	}
+	if l.MaxMemoryBytes == 0 {
+		l.MaxMemoryBytes = 2 * l.MaxRequestBytes
+		if l.MaxMemoryBytes < 0 { // overflow
+			l.MaxMemoryBytes = math.MaxInt64
+		}
+	}
+	if l.Timeout == 0 {
+		l.Timeout = d.Timeout
+	}
 	return l
 }
 
 // Validate refuses negative limits.
 func (l Limits) Validate() error {
-	if l.MaxCommands < 0 || l.MaxRefNameBytes < 0 || l.MaxPushOptions < 0 || l.MaxPushOptionBytes < 0 || l.MaxRequestBytes < 0 {
+	if l.MaxCommands < 0 || l.MaxRefNameBytes < 0 || l.MaxPushOptions < 0 || l.MaxPushOptionBytes < 0 || l.MaxRequestBytes < 0 || l.MaxMemoryBytes < 0 || l.Timeout < 0 {
 		return errors.New("receivepack: negative limit")
 	}
 	return nil
@@ -134,18 +176,93 @@ type Request struct {
 // conflict as a file and a directory ("refs/heads/a" and "refs/heads/a/b"), are
 // *ProtocolError. Invalid limits (Limits.Validate) are refused first, with an
 // ordinary error. Refs that differ only by case or Unicode normalisation are
-// distinct here: Request.FoldCollision finds them, for a forge whose storage
-// folds names.
-// Transport failures are returned as read.
+// distinct here (as are refs that differ by ignorable code points or a
+// trailing dot): Request.FoldCollision finds them, for a forge whose storage
+// folds names. Transport failures are returned as read.
+//
+// Parse is ParseContext with a background context.
 func Parse(r *pktline.Reader, lim Limits) (*Request, error) {
+	return ParseContext(context.Background(), r, lim)
+}
+
+// ctxError is the error a Parse returns once ctx has ended: the Timeout of
+// Limits (and a deadline of the caller's context) is a refusal of the request,
+// a cancellation is the caller's own.
+func ctxError(ctx context.Context) error {
+	err := ctx.Err()
+	if err != nil && errors.Is(err, context.DeadlineExceeded) {
+		return protoErr("request not received within the time limit")
+	}
+	return err
+}
+
+type readDeadliner interface{ SetReadDeadline(time.Time) error }
+
+// noDeadline stands for a source that cannot be interrupted.
+type noDeadline struct{}
+
+func (noDeadline) SetReadDeadline(time.Time) error { return nil }
+
+// bound arms the source of r with the context's deadline and moves it to the
+// past when ctx ends, so that a blocked read returns; the returned function
+// waits for that goroutine and leaves the source with NO read deadline (the
+// previous one cannot be read back: the caller re-arms its own before reading
+// the pack). A source without SetReadDeadline cannot be interrupted: ctx is
+// checked between packets only.
+func bound(ctx context.Context, src io.Reader) func() {
+	var s readDeadliner = noDeadline{}
+	if d, ok := src.(readDeadliner); ok {
+		s = d
+	}
+	if dl, ok := ctx.Deadline(); ok {
+		_ = s.SetReadDeadline(dl)
+	}
+	var wg sync.WaitGroup
+	wg.Add(1)
+	stop := context.AfterFunc(ctx, func() { defer wg.Done(); _ = s.SetReadDeadline(time.Unix(1, 0)) })
+	return func() {
+		if stop() {
+			wg.Done()
+		} else {
+			wg.Wait()
+		}
+		_ = s.SetReadDeadline(time.Time{})
+	}
+}
+
+// ParseContext is Parse bounded by ctx and by Limits.Timeout, whichever ends
+// first, and by Limits.MaxMemoryBytes. A source with SetReadDeadline (a
+// net.Conn) has its read deadline set to the deadline and moved to the past on
+// cancellation, and is left with no read deadline when ParseContext returns; a
+// source without one is only checked between packets, so a read that never
+// returns never lets ParseContext return. No goroutine outlives the call. An
+// expired deadline is a *ProtocolError; a cancellation is ctx.Err().
+func ParseContext(ctx context.Context, r *pktline.Reader, lim Limits) (*Request, error) {
 	if err := lim.Validate(); err != nil {
 		return nil, err
 	}
 	lim = lim.withDefaults()
+	ctx, cancel := context.WithTimeout(ctx, lim.Timeout)
+	defer cancel()
+	defer bound(ctx, r.Source())()
+	mem := &budget{max: lim.MaxMemoryBytes}
 	start := r.Consumed()
 	read := func() (pktline.Packet, error) {
+		if err := ctxError(ctx); err != nil {
+			return pktline.Packet{}, err
+		}
 		p, err := r.Read()
 		if err != nil {
+			// A read that failed because the context ended (the deadline
+			// of the source IS the context's, and may fire a moment first)
+			// is the context's error, not the source's.
+			if cerr := ctxError(ctx); cerr != nil {
+				return p, cerr
+			}
+			var te interface{ Timeout() bool }
+			if dl, ok := ctx.Deadline(); ok && errors.As(err, &te) && te.Timeout() && time.Until(dl) < 50*time.Millisecond {
+				return p, protoErr("request not received within the time limit")
+			}
 			switch {
 			case errors.Is(err, pktline.ErrBadLength), errors.Is(err, pktline.ErrReserved), errors.Is(err, pktline.ErrTooLong):
 				return p, protoErr("malformed pkt-line: %v", err)
@@ -167,8 +284,6 @@ func Parse(r *pktline.Reader, lim Limits) (*Request, error) {
 	}
 
 	req := &Request{}
-	seen := map[string]bool{}
-	dirs := map[string]bool{} // every proper prefix, up to a "/", of a ref in seen
 	first := true
 	for {
 		p, err := read()
@@ -215,24 +330,14 @@ func Parse(r *pktline.Reader, lim Limits) (*Request, error) {
 		if len(req.Commands) >= lim.MaxCommands {
 			return nil, protoErr("more than %d commands", lim.MaxCommands)
 		}
+		// The line's copy, the Command twice (the slice doubles when it
+		// grows) and its entry of the sorted index below.
+		if err := mem.charge(int64(len(cmdText)) + 2*commandBytes + 4); err != nil {
+			return nil, err
+		}
 		cmd, err := parseCommand(string(cmdText), lim)
 		if err != nil {
 			return nil, err
-		}
-		if seen[cmd.Ref] {
-			return nil, protoErr("duplicate command for %q", clip(cmd.Ref))
-		}
-		seen[cmd.Ref] = true
-		if dirs[cmd.Ref] {
-			return nil, protoErr("%q is a directory of another command's ref", clip(cmd.Ref))
-		}
-		for i := 0; i < len(cmd.Ref); i++ {
-			if cmd.Ref[i] == '/' {
-				if seen[cmd.Ref[:i]] {
-					return nil, protoErr("%q is below another command's ref", clip(cmd.Ref))
-				}
-				dirs[cmd.Ref[:i]] = true
-			}
 		}
 		req.Commands = append(req.Commands, cmd)
 		if !cmd.Delete() {
@@ -240,6 +345,9 @@ func Parse(r *pktline.Reader, lim Limits) (*Request, error) {
 		}
 	}
 commandsDone:
+	if err := checkConflicts(req.Commands); err != nil {
+		return nil, err
+	}
 	if req.Caps.ReportStatus && req.Caps.ReportStatusV2 {
 		// git accepts both and prefers v2; we do too.
 		req.Caps.ReportStatus = false
@@ -268,10 +376,70 @@ commandsDone:
 					return nil, protoErr("NUL byte in a push option")
 				}
 			}
+			// The text, and two string headers for the growth of the slice.
+			if err := mem.charge(int64(len(opt)) + 32); err != nil {
+				return nil, err
+			}
 			req.PushOptions = append(req.PushOptions, string(opt))
 		}
 	}
 	return req, nil
+}
+
+// cmpRef orders names with '/' below every other byte: a name is then
+// followed at once by every name below it ("a", "a/b", "a/b/c", then "a-b"
+// and "a.b"), and equal names are adjacent. Nothing is allocated.
+func cmpRef(a, b string) int {
+	n := min(len(a), len(b))
+	for i := 0; i < n; i++ {
+		x, y := a[i], b[i]
+		if x == y {
+			continue
+		}
+		if x == '/' {
+			x = 0
+		}
+		if y == '/' {
+			y = 0
+		}
+		if x != y {
+			return cmp.Compare(x, y)
+		}
+		return cmp.Compare(a[i], b[i]) // a NUL against a '/': names have none
+	}
+	return cmp.Compare(len(a), len(b))
+}
+
+// below reports whether name is a descendant of dir ("a/b" of "a").
+func below(name, dir string) bool {
+	return len(name) > len(dir) && name[len(dir)] == '/' && strings.HasPrefix(name, dir)
+}
+
+// checkConflicts refuses two commands for the same ref and two commands whose
+// refs are a file and a directory ("refs/heads/a" and "refs/heads/a/b"). It
+// sorts an index of the commands (4 bytes each, charged with the command) and
+// looks at neighbours only: no per-prefix table, so what it holds does not
+// grow with the number of '/' in the names, and its time is that of the sort.
+func checkConflicts(cmds []Command) error {
+	idx := make([]int32, len(cmds))
+	for i := range idx {
+		idx[i] = int32(i)
+	}
+	slices.SortFunc(idx, func(a, b int32) int { return cmpRef(cmds[a].Ref, cmds[b].Ref) })
+	for k := 1; k < len(idx); k++ {
+		ia, ib := idx[k-1], idx[k]
+		a, b := cmds[ia].Ref, cmds[ib].Ref
+		switch {
+		case a == b:
+			return protoErr("duplicate command for %q", clip(a))
+		case below(b, a):
+			if ib > ia {
+				return protoErr("%q is below another command's ref", clip(b))
+			}
+			return protoErr("%q is a directory of another command's ref", clip(a))
+		}
+	}
+	return nil
 }
 
 func cutNUL(b []byte) (before, after []byte, found bool) {
@@ -379,11 +547,17 @@ func clip(s string) string {
 	}
 	// Never echo control bytes back to the client or into a log.
 	return strings.Map(func(r rune) rune {
-		if r < 32 || r == 127 {
+		if isControl(r) {
 			return '?'
 		}
 		return r
 	}, s)
+}
+
+// isControl reports a C0 control, DEL or a C1 control (U+0080 to U+009F, which
+// some terminals read as an escape: U+009B is CSI), or invalid UTF-8.
+func isControl(r rune) bool {
+	return r < 32 || r == 127 || (r >= 0x80 && r <= 0x9f) || r == utf8.RuneError
 }
 
 // CheckRefName applies git-check-ref-format(1) to a full ref name that must
@@ -418,10 +592,16 @@ func CheckRefName(name string) error {
 			return fmt.Errorf("forbidden byte %q", c)
 		}
 	}
-	for _, comp := range strings.Split(name, "/") {
+	// Component by component without a slice: strings.Split allocated a
+	// 16-byte header per '/', eight times the size of a name of "/x/x/x...".
+	for rest := name; ; {
+		comp, tail, more := strings.Cut(rest, "/")
 		if comp == "" || comp[0] == '.' || strings.HasSuffix(comp, ".lock") {
 			return errors.New("bad component")
 		}
+		if !more {
+			return nil
+		}
+		rest = tail
 	}
-	return nil
 }

@@ -102,7 +102,7 @@ func TestSidebandMessage(t *testing.T) {
 	if err := WriteSidebandMessage(&b, Capabilities{SideBand64k: true}, "hi\x00"); err != nil {
 		t.Fatal(err)
 	}
-	if b.String() != "0008\x02hi " {
+	if b.String() != "0008\x02hi?" {
 		t.Fatalf("got %q", b.String())
 	}
 }

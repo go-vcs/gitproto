@@ -60,7 +60,7 @@ func RejectAll(req *Request, unpackErr, reason string) *Report {
 // bounded.
 func oneLine(s string) string {
 	s = strings.Map(func(r rune) rune {
-		if r < 32 || r == 127 {
+		if isControl(r) {
 			return ' '
 		}
 		return r
@@ -94,7 +94,9 @@ func WriteReport(w io.Writer, caps Capabilities, rep *Report) error {
 		text("unpack " + oneLine(rep.UnpackErr))
 	}
 	for _, c := range rep.Results {
-		if strings.ContainsAny(c.Ref, " \n\x00") {
+		// The client prints the ref on its terminal: no control byte, C1
+		// controls included, may reach it.
+		if strings.ContainsAny(c.Ref, " ") || strings.IndexFunc(c.Ref, isControl) >= 0 {
 			return fmt.Errorf("receivepack: ref %q cannot be reported", c.Ref)
 		}
 		if c.Err != "" {
@@ -137,9 +139,29 @@ func WriteReport(w io.Writer, caps Capabilities, rep *Report) error {
 // WriteSidebandMessage writes a human-readable progress/error message on
 // side-band channel 2 ("remote: ..." on the client), if side-band-64k was
 // negotiated and the client did not ask for quiet; it is a no-op otherwise.
+//
+// The client prints the message on its terminal, so msg is made safe first:
+// the escape character, carriage return, every other control byte (C1 controls
+// included) and invalid UTF-8 are replaced by '?'; only a newline and a tab
+// pass. A message that names a ref or a user must not be able to move the
+// cursor, clear the screen or rewrite the "remote:" prefix.
 func WriteSidebandMessage(w io.Writer, caps Capabilities, msg string) error {
 	if !caps.SideBand64k || caps.Quiet {
 		return nil
 	}
-	return pktline.NewWriter(w).Sideband(2, []byte(strings.ReplaceAll(msg, "\x00", " ")))
+	return pktline.NewWriter(w).Sideband(2, []byte(terminalSafe(msg)))
+}
+
+// terminalSafe replaces what a terminal would interpret (see
+// WriteSidebandMessage).
+func terminalSafe(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r == '\n' || r == '\t' {
+			return r
+		}
+		if isControl(r) {
+			return '?'
+		}
+		return r
+	}, s)
 }
