@@ -619,10 +619,10 @@ func unassigned(r rune) bool {
 // refused; the characters '"', '<', '>' and '|'; and a name longer than 65520
 // bytes. It refuses every blank and separator (Zs, Zl, Zp), every format
 // character (Cf), U+2800 and U+FFFC, which a file system keeps as a name that
-// looks like another. It allocates, for a name that is not ASCII, up to about
-// under 64 times the name cumulatively (56.9 measured, U+16126 at 10999 bytes;
-// a name it then refuses is refused AFTER the allocation), modelled at about
-// 9-13 times live at once (not measured; 24 times is what Parse charges),
+// looks like another. It allocates, for a name that is not ASCII, under 64
+// times the name cumulatively (56.9 measured, U+16126 at 10999 bytes; a name
+// it then refuses is refused AFTER the allocation), modelled at about 9-13
+// times live at once (not measured; 24 times is what Parse charges),
 // uncharged and not retained.
 //
 // Like git receive-pack, which checks the part after "refs/" as a ref name that
