@@ -222,7 +222,10 @@ func TestFoldCollisionSpellings(t *testing.T) {
 			t.Fatalf("empty key for %q", p[0])
 		}
 		req := &Request{Commands: []Command{{Ref: p[0]}, {Ref: p[1]}}}
-		a, b, ok := req.FoldCollision()
+		a, b, ok, ferr := req.FoldCollision()
+		if ferr != nil {
+			t.Fatal(ferr)
+		}
 		if p[0] == "refs/heads/a./b" && p[1] == "refs/heads/a/c" {
 			// two different files below one folded directory: not a collision
 			if ok {
@@ -243,13 +246,13 @@ func TestFoldCollisionSpellings(t *testing.T) {
 		{"refs/heads/a/b", "refs/heads/a/c"},
 	} {
 		req := &Request{Commands: []Command{{Ref: p[0]}, {Ref: p[1]}}}
-		if a, b, ok := req.FoldCollision(); ok {
+		if a, b, ok, _ := req.FoldCollision(); ok {
 			t.Errorf("%q and %q collide as %q %q", p[0], p[1], a, b)
 		}
 	}
 	// The same ref twice is not a collision; a third spelling is found.
 	req := &Request{Commands: []Command{{Ref: "refs/heads/x"}, {Ref: "refs/heads/x"}, {Ref: "refs/heads/X"}}}
-	if a, b, ok := req.FoldCollision(); !ok || a != "refs/heads/x" || b != "refs/heads/X" {
+	if a, b, ok, _ := req.FoldCollision(); !ok || a != "refs/heads/x" || b != "refs/heads/X" {
 		t.Errorf("third spelling: %v %q %q", ok, a, b)
 	}
 }

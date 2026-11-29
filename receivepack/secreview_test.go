@@ -99,7 +99,7 @@ func TestFoldCollision(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%q %q: %v", p[0], p[1], err)
 		}
-		if a, b, ok := req.FoldCollision(); !ok || a != p[0] || b != p[1] {
+		if a, b, ok, _ := req.FoldCollision(); !ok || a != p[0] || b != p[1] {
 			t.Errorf("%q %q: collision %q %q %v", p[0], p[1], a, b, ok)
 		}
 	}
@@ -107,7 +107,7 @@ func TestFoldCollision(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, ok := req.FoldCollision(); ok {
+	if _, _, ok, _ := req.FoldCollision(); ok {
 		t.Error("distinct refs reported as colliding")
 	}
 	if FoldKey("refs/heads/É") != FoldKey("refs/heads/é") {

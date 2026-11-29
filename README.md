@@ -110,8 +110,13 @@ pack is read; the source is left on the first byte of the pack.
 (side-band-64k wrapped when negotiated); `Advertise` writes the v0 ref
 advertisement. Refused, each with a test: `shallow`, push certificates,
 `side-band` (small), unknown capabilities, `object-format` other than sha1,
-malformed ids, bad ref names (git-check-ref-format), duplicate refs, bounds on
-commands, push options and request bytes. `FuzzParse` has a committed corpus;
+malformed ids, bad ref names (git-check-ref-format, plus C1 controls, U+FFFD and
+invalid UTF-8, which `WriteReport` cannot print), duplicate refs, bounds on
+commands, push options and request bytes. `MaxMemoryBytes` is finite by default
+(64 MiB) and charged before each allocation. `FoldKey` and
+`Request.FoldCollision` find refs that a folding file system (APFS, NTFS)
+stores as one file (canonical caseless match, Unicode D145, Unicode 17.0.0);
+`FoldCollision` uses the request's budget and deadline. `FuzzParse` has a committed corpus;
 `TestRealGitPush` runs the real `git push` against a server built on the
 package. The pack side (index, delta resolution, bounds) is a separate package.
 
@@ -128,7 +133,10 @@ Opened and used (git v2.47.0, `Documentation/`):
 - `gitprotocol-common` — pkt-line format, the 65520 / 65516 bounds, flush-pkt
   versus empty pkt-line;
 - `gitprotocol-pack` — side-band(-64k) framing of the packfile (lines 472–490);
-- `gitprotocol-capabilities` — `side-band-64k` (lines 135–168).
+- `gitprotocol-capabilities` — `side-band-64k` (lines 135–168);
+- `CaseFolding.txt` 17.0.0 (`receivepack/testdata/ucd`), The Unicode Standard
+  section 3.13 (D145, canonical caseless matching), UAX #15 (normalization
+  forms) — the fold of `receivepack.FoldKey`.
 
 Opened and used for reading refs without a process (`refs_files.go`):
 

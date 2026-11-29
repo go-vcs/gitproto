@@ -16,7 +16,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"slices"
 	"strings"
 	"sync"
@@ -44,18 +43,20 @@ type Limits struct {
 	MaxRequestBytes int64
 	// MaxMemoryBytes bounds what Parse holds in memory for the request: the
 	// command lines, the Command values (counted twice, for the growth of the
-	// slice), the index the conflict check sorts and the push options. Every
-	// allocation is charged in bytes to this one budget BEFORE it is made. A
-	// zero value is twice MaxRequestBytes.
+	// slice), the index the conflict check sorts and the push options, then
+	// what Request.FoldCollision builds. Every allocation is charged in
+	// bytes to this one budget BEFORE it is made. A zero value is the
+	// default, 64 MiB (finite whatever MaxRequestBytes is: a caller who
+	// raises MaxRequestBytes raises this too).
 	MaxMemoryBytes int64
 	// Timeout bounds the whole of Parse, from the first byte to the last
 	// push option (see ParseContext for what it can interrupt).
 	Timeout time.Duration
 }
 
-// DefaultLimits are used for every zero field of Limits (MaxMemoryBytes is
-// derived from MaxRequestBytes).
+// DefaultLimits are used for every zero field of Limits.
 var DefaultLimits = Limits{
+	MaxMemoryBytes:     64 << 20,
 	MaxCommands:        10_000,
 	MaxRefNameBytes:    1024,
 	MaxPushOptions:     256,
@@ -79,6 +80,9 @@ func (b *budget) charge(n int64) error {
 	return nil
 }
 
+// release gives back bytes charged for memory that is free again.
+func (b *budget) release(n int64) { b.used = max(0, b.used-n) }
+
 func (l Limits) withDefaults() Limits {
 	d := DefaultLimits
 	if l.MaxCommands == 0 {
@@ -97,10 +101,7 @@ func (l Limits) withDefaults() Limits {
 		l.MaxRequestBytes = d.MaxRequestBytes
 	}
 	if l.MaxMemoryBytes == 0 {
-		l.MaxMemoryBytes = 2 * l.MaxRequestBytes
-		if l.MaxMemoryBytes < 0 { // overflow
-			l.MaxMemoryBytes = math.MaxInt64
-		}
+		l.MaxMemoryBytes = d.MaxMemoryBytes // finite, whatever MaxRequestBytes is
 	}
 	if l.Timeout == 0 {
 		l.Timeout = d.Timeout
@@ -165,6 +166,11 @@ type Request struct {
 	// command is not a delete (gitprotocol-pack: "the packfile MUST NOT be
 	// sent if the only commands used are delete").
 	WantsPack bool
+
+	// mem and deadline are the budget and the deadline of the Parse that made
+	// the request, which FoldCollision draws on.
+	mem      *budget
+	deadline time.Time
 }
 
 // Parse reads one receive-pack command list from r.
@@ -283,7 +289,8 @@ func ParseContext(ctx context.Context, r *pktline.Reader, lim Limits) (*Request,
 		return err
 	}
 
-	req := &Request{}
+	req := &Request{mem: mem}
+	req.deadline, _ = ctx.Deadline() // always set: WithTimeout above
 	first := true
 	for {
 		p, err := read()
@@ -312,14 +319,26 @@ func ParseContext(ctx context.Context, r *pktline.Reader, lim Limits) (*Request,
 				return nil, protoErr("signed pushes (push-cert) are not supported")
 			}
 		}
+		if len(req.Commands) >= lim.MaxCommands {
+			return nil, protoErr("more than %d commands", lim.MaxCommands)
+		}
 		cmdText := line
+		var caps []byte
 		if first {
-			var caps []byte
 			var found bool
 			cmdText, caps, found = cutNUL(line)
 			if !found {
 				return nil, protoErr("first command carries no capability list")
 			}
+		}
+		// The line's copy (the capability list included: it is converted to
+		// a string), the Command twice (the slice doubles when it grows) and
+		// its entry of the sorted index below. Charged BEFORE the capability
+		// list is read: a packet of spaces costs what it weighs.
+		if err := mem.charge(int64(len(cmdText)+len(caps)) + 2*commandBytes + 4); err != nil {
+			return nil, err
+		}
+		if first {
 			if err := parseCaps(string(caps), &req.Caps); err != nil {
 				return nil, err
 			}
@@ -327,14 +346,6 @@ func ParseContext(ctx context.Context, r *pktline.Reader, lim Limits) (*Request,
 		// A NUL in a later command ends up in the ref name, which
 		// CheckRefName refuses as a control byte.
 		first = false
-		if len(req.Commands) >= lim.MaxCommands {
-			return nil, protoErr("more than %d commands", lim.MaxCommands)
-		}
-		// The line's copy, the Command twice (the slice doubles when it
-		// grows) and its entry of the sorted index below.
-		if err := mem.charge(int64(len(cmdText)) + 2*commandBytes + 4); err != nil {
-			return nil, err
-		}
 		cmd, err := parseCommand(string(cmdText), lim)
 		if err != nil {
 			return nil, err
@@ -453,7 +464,10 @@ func cutNUL(b []byte) (before, after []byte, found bool) {
 
 func parseCaps(s string, c *Capabilities) error {
 	seen := map[string]bool{}
-	for _, tok := range strings.Split(s, " ") {
+	// Cut token by token: strings.Split allocated a 16-byte header per space.
+	for rest := s; rest != ""; {
+		var tok string
+		tok, rest, _ = strings.Cut(rest, " ")
 		if tok == "" {
 			// A leading space is tolerated by git ("\0 report-status"); an
 			// empty token elsewhere is a malformed list.
@@ -582,11 +596,14 @@ func CheckRefName(name string) error {
 	if strings.Contains(name, "..") || strings.Contains(name, "@{") || strings.Contains(name, "//") {
 		return errors.New("contains .. or @{ or //")
 	}
+	// The client prints a ref on its terminal and WriteReport refuses a name
+	// with a control (C0, DEL, C1), U+FFFD or invalid UTF-8: refuse it here,
+	// before the push, not after it with no report to send.
+	if strings.IndexFunc(name, isControl) >= 0 {
+		return errors.New("control character, U+FFFD or invalid UTF-8")
+	}
 	for i := 0; i < len(name); i++ {
 		c := name[i]
-		if c < 32 || c == 127 {
-			return errors.New("control byte")
-		}
 		switch c {
 		case ' ', '~', '^', ':', '?', '*', '[', '\\':
 			return fmt.Errorf("forbidden byte %q", c)

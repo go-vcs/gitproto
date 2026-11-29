@@ -4,7 +4,9 @@ import (
 	"cmp"
 	"slices"
 	"strings"
+	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"golang.org/x/text/cases"
 	"golang.org/x/text/unicode/norm"
@@ -38,38 +40,128 @@ var defaultIgnorable = &unicode.RangeTable{
 	},
 }
 
+// folder holds the one case folder a whole key (or a whole FoldCollision)
+// uses: cases.Fold() allocates its transformer on every call, which cost a
+// request of "/x/x/x..." 240 times its size.
+type folder struct{ fold cases.Caser }
+
+func newFolder() *folder { return &folder{fold: cases.Fold()} }
+
+// folderBytes is charged for a folder (measured: about 2 kB).
+const folderBytes = 4096
+
+// transientFactor is charged, per byte of a ref that is not ASCII, for the
+// copies the pipeline makes of it (normalisation, ignorable removal, two
+// foldings, upper case, normalisation: at most 6 copies of up to 3 times its
+// size), and given back once the component is done.
+const transientFactor = 24
+
+// keyFactor bounds the growth of a key over its ref: the worst single code
+// point (a Hangul LVT syllable, U+0390, U+1F82...) grows threefold under the
+// pipeline below, and every step maps code points one by one (a test measures
+// it over all of Unicode).
+const keyFactor = 3
+
+// asciiFold appends c, an ASCII component, folded: ASCII upper case is the
+// one thing the pipeline changes in it (and the trailing dots and spaces).
+func asciiFold(dst []byte, c string) []byte {
+	c = strings.TrimRight(c, ". ")
+	for i := 0; i < len(c); i++ {
+		b := c[i]
+		if 'A' <= b && b <= 'Z' {
+			b += 'a' - 'A'
+		}
+		dst = append(dst, b)
+	}
+	return dst
+}
+
+func isASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= utf8.RuneSelf {
+			return false
+		}
+	}
+	return true
+}
+
 // foldComponent is what one path component becomes on a file system that does
-// not tell its spellings apart: Unicode normalisation form C, the ignorable
-// code points removed, the full Unicode case folding ("ß" is "ss", "ς" is "σ",
-// "ſ" is "s"), then the simple upper case and folding again (Windows compares
-// through its upper-case table, which makes "ı" an "I"), form C again, and
-// the trailing dots and spaces Windows strips removed.
-func foldComponent(c string) string {
-	s := norm.NFC.String(c)
+// not tell its spellings apart: the canonical caseless match of the Unicode
+// Standard (section 3.13, D145: "NFD(toCasefold(NFD(X)))", with the full case
+// folding of CaseFolding.txt: "ß" is "ss", "ς" is "σ", "ſ" is "s", and U+0345
+// folds to "ι", which is why the first normalisation is NFD and not NFC), with
+// the ignorable code points removed, then the simple upper case and the
+// folding again (Windows compares through its upper-case table, which makes
+// "ı" an "I"), the normalisation again, and the trailing dots and spaces
+// Windows strips removed.
+func (f *folder) component(c string) string {
+	return strings.TrimRight(f.pipeline(c), ". ")
+}
+
+// pipeline is foldComponent without the trimming. Every step maps code points
+// one by one or leaves '/' (a starter that nothing folds, orders or removes)
+// alone, so it can run on a whole ref at once: the allocations are then those
+// of one ref, not of every component.
+func (f *folder) pipeline(s string) string {
+	s = norm.NFD.String(s)
 	s = strings.Map(func(r rune) rune {
 		if unicode.Is(defaultIgnorable, r) {
 			return -1
 		}
 		return r
 	}, s)
-	s = cases.Fold().String(s)
+	s = f.fold.String(s)
 	s = strings.Map(unicode.ToUpper, s)
-	s = cases.Fold().String(s)
-	s = norm.NFC.String(s)
-	return strings.TrimRight(s, ". ")
+	s = f.fold.String(s)
+	// The closing NFD of D145. Checked over every code point with a mark of
+	// every kind before or after it (Unicode 17, x/text v0.44.0), it never
+	// changes anything here: folding maps a code point already in NFD to
+	// code points in NFD. It stays because the standard states it and a later
+	// Unicode may need it; no input can tell it from its absence today.
+	return norm.NFD.String(s)
+}
+
+// appendKey appends the key of ref to dst. charge, if not nil, is told the
+// bytes about to be allocated for the copies of a ref that is not ASCII (and
+// may refuse); give is told when they are free again.
+func (f *folder) appendKey(dst []byte, ref string, charge func(int64) error, give func(int64)) ([]byte, error) {
+	whole, ascii := ref, isASCII(ref)
+	if !ascii {
+		n := int64(transientFactor) * int64(len(ref))
+		if charge != nil {
+			if err := charge(n); err != nil {
+				return dst, err
+			}
+		}
+		whole = f.pipeline(ref)
+		if give != nil {
+			defer give(n)
+		}
+	}
+	for rest := whole; ; {
+		comp, tail, more := strings.Cut(rest, "/")
+		if ascii {
+			dst = asciiFold(dst, comp)
+		} else {
+			dst = append(dst, strings.TrimRight(comp, ". ")...)
+		}
+		if !more {
+			return dst, nil
+		}
+		dst = append(dst, '/')
+		rest = tail
+	}
 }
 
 // FoldKey is the name a case-insensitive or normalising file system (macOS
 // HFS+/APFS, Windows NTFS) would give to ref, component by component (see
-// foldComponent). Two refs with the same FoldKey are one file there, and a ref
-// whose FoldKey is a directory of another's is a file and a directory there.
-// The key is at most three times as long as ref.
+// folder.component). Two refs with the same FoldKey are one file there, and a
+// ref whose FoldKey is a directory of another's is a file and a directory
+// there. The key is at most three times as long as ref.
 func FoldKey(ref string) string {
-	comps := strings.Split(ref, "/")
-	for i, c := range comps {
-		comps[i] = foldComponent(c)
-	}
-	return strings.Join(comps, "/")
+	f := newFolder()
+	key, _ := f.appendKey(make([]byte, 0, len(ref)), ref, nil, nil)
+	return string(key)
 }
 
 // FoldCollision reports the first two commands whose refs differ but collide
@@ -79,14 +171,49 @@ func FoldKey(ref string) string {
 // that is a directory of the other's ("refs/heads/A" and "refs/heads/a/b").
 // Parse accepts such commands, as git on a case-sensitive file system does; a
 // forge whose ref storage folds names refuses the request when this returns
-// ok. It holds the keys of the commands (at most three times the size of the
-// refs) and an index, and its time is that of a sort.
-func (r *Request) FoldCollision() (a, b string, ok bool) {
+// ok.
+//
+// It draws on the budget and the deadline of the Parse that made the request
+// (Limits.MaxMemoryBytes, Limits.Timeout): it charges the keys (at most three
+// times the size of the refs), the index and its working copies BEFORE
+// allocating them, gives them back when it returns, and returns a
+// *ProtocolError when the budget or the time is out. Its time is that of a
+// sort. It is not safe to call from two goroutines at once.
+func (r *Request) FoldCollision() (a, b string, ok bool, err error) {
+	mem, deadline := r.mem, r.deadline
+	if mem == nil { // a Request that Parse did not make
+		mem = &budget{max: DefaultLimits.MaxMemoryBytes}
+		deadline = time.Now().Add(DefaultLimits.Timeout)
+	}
 	n := len(r.Commands)
+	// Charge everything that outlives a key: the key bytes (upper bound), a
+	// string header and an index entry per command, and the folder.
+	// The scratch buffer a key is built in grows by doubling: twice the
+	// longest key.
+	total, longest := int64(folderBytes), 0
+	for _, c := range r.Commands {
+		total += keyFactor*int64(len(c.Ref)) + 16 + 4
+		longest = max(longest, len(c.Ref)) // no overflow: a Request holds its refs in memory
+	}
+	total += 2 * keyFactor * int64(longest)
+	if err := mem.charge(total); err != nil {
+		return "", "", false, err
+	}
+	defer mem.release(total)
+	f := newFolder()
 	keys := make([]string, n)
 	idx := make([]int32, n)
+	buf := make([]byte, 0, 256)
 	for i, c := range r.Commands {
-		keys[i], idx[i] = FoldKey(c.Ref), int32(i)
+		if !deadline.IsZero() && time.Now().After(deadline) {
+			return "", "", false, protoErr("fold check not done within the time limit")
+		}
+		var kerr error
+		buf, kerr = f.appendKey(buf[:0], c.Ref, mem.charge, mem.release)
+		if kerr != nil {
+			return "", "", false, kerr
+		}
+		keys[i], idx[i] = string(buf), int32(i)
 	}
 	slices.SortFunc(idx, func(x, y int32) int {
 		if c := cmpRef(keys[x], keys[y]); c != 0 {
@@ -104,8 +231,8 @@ func (r *Request) FoldCollision() (a, b string, ok bool) {
 			if ia > ib {
 				ra, rb = rb, ra
 			}
-			return ra, rb, true
+			return ra, rb, true, nil
 		}
 	}
-	return "", "", false
+	return "", "", false, nil
 }
