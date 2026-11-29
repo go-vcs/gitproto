@@ -629,26 +629,6 @@ func (ix *indexer) check(t Type, data []byte) error {
 
 // ---- pass two: deltas ----------------------------------------------------
 
-// payload inflates the delta payload of entry i (a delta) from the pack file.
-func (ix *indexer) payload(i int32) ([]byte, error) {
-	e := &ix.ents[i]
-	if err := ix.b.chargeInflated(int64(e.size)); err != nil {
-		return nil, err
-	}
-	if err := ix.b.chargeLive(int64(e.size)); err != nil {
-		return nil, err
-	}
-	zr, err := ix.inflater(ix.reader(e.dataOff))
-	if err != nil {
-		return nil, err
-	}
-	w := &sliceWriter{b: make([]byte, 0, e.size)}
-	if err := inflateExact(zr, int(e.size), w); err != nil {
-		return nil, err
-	}
-	return w.b, nil
-}
-
 // reader reads the pack file from off, with one buffer for the whole call.
 func (ix *indexer) reader(off int64) *bufio.Reader {
 	sr := io.NewSectionReader(ix.f, off, 1<<62)
@@ -660,7 +640,8 @@ func (ix *indexer) reader(off int64) *bufio.Reader {
 	return ix.br
 }
 
-// whole inflates the non-delta entry i into memory.
+// whole inflates the entry i (a whole object, or the payload of a delta) into
+// memory, charging it before it is allocated.
 func (ix *indexer) whole(i int32) ([]byte, error) {
 	e := &ix.ents[i]
 	if err := ix.b.chargeInflated(int64(e.size)); err != nil {
@@ -689,8 +670,8 @@ type kidIter struct {
 
 func (ix *indexer) kids(i int32) kidIter {
 	it := kidIter{ofs: ix.ents[i].firstOfs}
-	if !ix.ents[i].done || len(ix.refs) == 0 {
-		return it
+	if !ix.ents[i].done {
+		return it // its id is not known yet: no REF_DELTA can name it
 	}
 	id := &ix.ents[i].id
 	it.lo = sort.Search(len(ix.refs), func(j int) bool {
@@ -728,7 +709,7 @@ func (ix *indexer) walk(i int32, typ Type, data []byte, depth int) error {
 		if depth+1 > ix.lim.MaxDeltaDepth {
 			return limitErr("delta chain deeper than %d", ix.lim.MaxDeltaDepth)
 		}
-		d, err := ix.payload(k)
+		d, err := ix.whole(k) // a delta's payload is inflated like any entry
 		if err != nil {
 			return err
 		}
@@ -884,10 +865,11 @@ func (w *offsetWriter) Write(p []byte) (int, error) {
 // The entry is deflated straight into the file, with its CRC computed on the
 // way: only the deflater's own state is held beside the object.
 func (ix *indexer) appendBase(id ID, typ Type, data []byte) (int32, error) {
-	if got, err := hashObjectCD(typ, data); err != nil || got != id {
-		if err != nil {
-			return 0, err
-		}
+	got, err := hashObjectCD(typ, data)
+	if err != nil {
+		return 0, err
+	}
+	if got != id {
 		return 0, errors.New("packfile: the store returned an object that does not match its id")
 	}
 	if ix.appendAt == 0 {
@@ -897,7 +879,6 @@ func (ix *indexer) appendBase(id ID, typ Type, data []byte) (int32, error) {
 		}
 		ix.appendAt = fi.Size() - sha1.Size
 	}
-	var err error
 	if ix.ents, err = growTo(ix.b, ix.ents, len(ix.ents)+1); err != nil {
 		return 0, err
 	}
@@ -925,15 +906,11 @@ func (ix *indexer) appendBase(id ID, typ Type, data []byte) (int32, error) {
 	bw.Write(hdr)
 	zw, err := zlib.NewWriterLevel(bw, flate.BestSpeed)
 	if err != nil {
-		return 0, err
+		panic(err) // the level is a constant of the package
 	}
-	if _, err := zw.Write(data); err != nil {
-		return 0, err
-	}
-	if err := zw.Close(); err != nil {
-		return 0, err
-	}
-	if err := bw.Flush(); err != nil {
+	// Every failure is the file's, and sticks in bw: one check says it.
+	_, werr := zw.Write(data)
+	if err := errors.Join(werr, zw.Close(), bw.Flush()); err != nil {
 		return 0, err
 	}
 	ix.appendAt = ow.off

@@ -27,7 +27,10 @@ var ErrCollision = fmt.Errorf("%w: SHA-1 collision", ErrCorrupt)
 
 // newObjectHash starts the collision-detecting SHA-1 of an object (SHA-1DC,
 // github.com/pjbgf/sha1cd, as `git` is built by default).
-func newObjectHash(t Type, n int) hash.Hash {
+//
+// It is a variable only so that a test can stand a hash that reports a
+// collision in its place: no real collision is committed to the repository.
+var newObjectHash = func(t Type, n int) hash.Hash {
 	h := sha1cd.New()
 	h.Write(objHeader(t, n))
 	return h

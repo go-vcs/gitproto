@@ -78,6 +78,16 @@ func TestEveryChargeRefusalIsAnError(t *testing.T) {
 	}
 	tp, tst, _ := thinRepoPack(3)
 	all = append(all, scenario{"thin pushes into a non-empty repository", tp, tst, Limits{}})
+	{
+		// 16 entries fill the table: appending the thin base grows it.
+		var p packBuilder
+		fst := mapStore{}
+		for i := 0; i < 15; i++ {
+			p.blob(pattern(200, i))
+		}
+		p.thin(fst, pattern(3000, 99), []byte("x"))
+		all = append(all, scenario{"thin base appended to a full table", fastPack(p.objs), fst, Limits{}})
+	}
 	for _, r := range detRepros() {
 		// The accepted twin: the same pack, with the limits that refused it lifted.
 		lim := r.lim

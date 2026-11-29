@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"testing"
 )
 
@@ -56,4 +57,58 @@ func TestEveryContextCheckIsHonoured(t *testing.T) {
 			t.Errorf("cancellation at check %d of %d: err %v, result %v", k, count.calls, err, res != nil)
 		}
 	}
+}
+
+// A store that holds none of the received objects costs no replay: the call
+// charges what it charges without a store.
+func TestNoStoreMatchCostsNoReplay(t *testing.T) {
+	var p packBuilder
+	base := p.blob(pattern(3000, 4))
+	p.ofs(base, []byte("x"))
+	p.blob(pattern(900, 5))
+	pack := fastPack(p.objs)
+	charged := func(st Store) int64 {
+		var b *budget
+		hooks := &testHooks{budget: func(x *budget) { b = x }}
+		if res, err := indexWith(context.Background(), bytes.NewReader(pack), t.TempDir(), st, Limits{}, hooks); err != nil || res == nil {
+			t.Fatalf("index: %v", err)
+		}
+		return b.inflated
+	}
+	if with, without := charged(mapStore{}), charged(nil); with != without {
+		t.Errorf("charged %d bytes with an unrelated store, %d without one", with, without)
+	}
+}
+
+// The results the deltas announce are added up as the pack is read: a pack whose
+// announced total is past MaxTotalBytes is refused before any delta is inflated.
+func TestAnnouncedTotalIsRefusedBeforeInflating(t *testing.T) {
+	var p packBuilder
+	base := p.blob(pattern(1000, 6))
+	for i := 0; i < 3; i++ { // each announces 150000 bytes, in a few bytes
+		p.add(pobj{typ: typeOfsDelta, base: base, data: copyDelta(1000, 0, 1000, 150)}, nil, 3)
+	}
+	for i := 0; i < 300; i++ {
+		p.blob(pattern(1000, 100+i))
+	}
+	pack := fastPack(p.objs)
+	src := &countingReader{r: bytes.NewReader(pack)}
+	res, err := indexWith(context.Background(), src, t.TempDir(), nil, Limits{MaxTotalBytes: 400000}, &testHooks{})
+	if !errors.Is(err, ErrLimit) || res != nil {
+		t.Fatalf("err %v, result %v", err, res != nil)
+	}
+	if src.n > len(pack)/4 {
+		t.Errorf("%d of %d bytes were read before the announced total was refused", src.n, len(pack))
+	}
+}
+
+type countingReader struct {
+	r io.Reader
+	n int
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += n
+	return n, err
 }
