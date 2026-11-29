@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"os"
 	"sync"
 	"time"
 )
@@ -27,14 +28,19 @@ func ctxError(ctx context.Context) error {
 //     deadline, and its deadline is moved to the past when ctx is cancelled;
 //   - otherwise a source with Close (an io.PipeReader, an os.File, a
 //     net.Conn without deadlines) is closed when ctx ends;
+//   - a blocking *os.File, on which neither a deadline nor a Close ends a Read
+//     in progress, is read by one goroutine at a time that the call stops
+//     waiting for when ctx ends (readAsync): the one goroutine that can outlive
+//     the call, until the source answers;
 //   - a plain io.Reader cannot be interrupted: ctx is checked between reads,
 //     and a Read that blocks forever blocks Index (documented on Index).
 //
 // The one goroutine involved is context.AfterFunc's, which exists only when
 // ctx ends, and stop (called by Index before it returns) waits for it.
 type ctxReader struct {
-	ctx context.Context
-	r   io.Reader
+	ctx   context.Context
+	r     io.Reader
+	async bool // the source cannot be interrupted: see readAsync
 }
 
 func (c *ctxReader) Read(p []byte) (int, error) {
@@ -44,7 +50,13 @@ func (c *ctxReader) Read(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
-	n, err := c.r.Read(p)
+	var n int
+	var err error
+	if c.async {
+		n, err = c.readAsync(p)
+	} else {
+		n, err = c.r.Read(p)
+	}
 	if err != nil && err != io.EOF {
 		// A read that failed because ctx ended (the deadline, the close) is
 		// the context's error, not the source's.
@@ -55,6 +67,33 @@ func (c *ctxReader) Read(p []byte) (int, error) {
 		// caller armed on it: that is the caller's idle timeout, not ours.
 	}
 	return n, err
+}
+
+// readAsync is the one place a goroutine is given to a Read, and only for a
+// source that cannot be interrupted at all: a blocking *os.File (a pipe, stdin)
+// has SetReadDeadline, answers ErrNoDeadline, and a Close does not end a Read
+// already in progress on it (round 4: a Timeout of 300 ms returned after the
+// writer closed). The Read runs on a private buffer, so that a Read still in
+// progress when ctx ends never writes into the caller's: the call returns the
+// context's error and the goroutine ends when the source answers or is closed
+// (the wake-up closes it). It is at most one per call.
+func (c *ctxReader) readAsync(p []byte) (int, error) {
+	type result struct {
+		buf []byte
+		err error
+	}
+	ch := make(chan result, 1)
+	buf := make([]byte, len(p))
+	go func() {
+		n, err := c.r.Read(buf)
+		ch <- result{buf[:n], err}
+	}()
+	select {
+	case r := <-ch:
+		return copy(p, r.buf), r.err
+	case <-c.ctx.Done():
+		return 0, ctxError(c.ctx)
+	}
 }
 
 type readDeadliner interface{ SetReadDeadline(time.Time) error }
@@ -75,11 +114,26 @@ func withContext(ctx context.Context, r io.Reader) (io.Reader, func()) {
 	var wake func()
 	switch s := r.(type) {
 	case readDeadliner:
-		wake = func() { _ = s.SetReadDeadline(time.Unix(1, 0)) }
+		wake = func() {
+			// A blocking *os.File (a pipe, stdin) has the method and answers
+			// ErrNoDeadline: the deadline is then not armed, and the only way
+			// to end the read is the Close the other branch uses.
+			if err := s.SetReadDeadline(time.Unix(1, 0)); err != nil {
+				if c, ok := r.(io.Closer); ok {
+					_ = c.Close()
+				}
+			}
+		}
 	case io.Closer:
 		wake = func() { _ = s.Close() }
 	}
 	cr := &ctxReader{ctx: ctx, r: r}
+	// A file that takes no deadline (the probe clears one: a deadline the
+	// caller armed on a file is replaced by the context's, as for any source
+	// the wake-up reaches).
+	if f, ok := r.(*os.File); ok && f.SetReadDeadline(time.Time{}) != nil {
+		cr.async = true
+	}
 	if wake == nil {
 		return cr, func() {}
 	}

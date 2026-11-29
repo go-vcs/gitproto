@@ -70,11 +70,11 @@ func TestThinPacksIntoANonEmptyRepositoryAreCharged(t *testing.T) {
 // holds stays within what the budget charged.
 func TestThinRepositoryPushIsWithinTheChargedBound(t *testing.T) {
 	pack, st, held := thinRepoPack(8)
-	gen := detRun(t, pack, st, Limits{}, false)
+	gen := detRun(t, pack, st, detGenLimits(Limits{}), false)
 	if gen.err != nil {
 		t.Fatalf("the push is refused: %v", gen.err)
 	}
-	lim := Limits{MaxLiveBytes: gen.b.peakLive, MaxTotalBytes: gen.b.inflated}
+	lim := Limits{MaxLiveBytes: gen.b.peakLive, MaxTotalBytes: gen.b.inflated, MaxQuarantineBytes: 1 << 30}
 	if gen.b.inflated < 2*held {
 		t.Fatalf("charged %d bytes for %d bytes of bases read and as many applied", gen.b.inflated, held)
 	}

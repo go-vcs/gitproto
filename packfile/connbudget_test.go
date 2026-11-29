@@ -146,6 +146,34 @@ func (s *busyStore) Type(ctx context.Context, id ID) (Type, bool, error) {
 	return s.mapStore.Type(ctx, id)
 }
 
+// connBusyStore calls CheckConnectivity back from inside a store lookup.
+type connBusyStore struct {
+	mapStore
+	res  *Result
+	tips []Tip
+	err  error
+}
+
+func (s *connBusyStore) Type(ctx context.Context, id ID) (Type, bool, error) {
+	s.err = CheckConnectivity(ctx, s.res, nil, s.tips)
+	return s.mapStore.Type(ctx, id)
+}
+
+// CheckConnectivity itself refuses to start while the Result is in use, and a
+// Result that Index did not make.
+func TestCheckConnectivityRefusesABusyOrForeignResult(t *testing.T) {
+	pack, tip := chainPack(3)
+	res := mustIndex(t, pack, nil, Limits{})
+	st := &connBusyStore{mapStore: mapStore{}, res: res, tips: []Tip{{ID: tip, Want: Commit}}}
+	_ = CheckConnectivity(context.Background(), res, st, []Tip{{ID: ID{1}}})
+	if !errors.Is(st.err, ErrBusy) {
+		t.Fatalf("CheckConnectivity inside a check: %v, want ErrBusy", st.err)
+	}
+	if err := CheckConnectivity(context.Background(), &Result{}, nil, nil); err == nil {
+		t.Fatal("CheckConnectivity on a Result Index did not make: nil error")
+	}
+}
+
 // Round 3, C1: the checks share the Result's account, so two at the same time
 // are refused rather than allowed to charge it unsynchronised.
 func TestConnectivityChecksAreOneAtATime(t *testing.T) {

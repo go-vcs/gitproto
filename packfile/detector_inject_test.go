@@ -114,6 +114,8 @@ func TestEveryChargeRefusalIsAnError(t *testing.T) {
 		all = append(all, scenario{r.name + " (accepted twin)", r.pack, r.st, lim})
 	}
 	for _, s := range all {
+		// The refusal is injected, not earned: the limits are out of the way.
+		s.lim = detGenLimits(s.lim)
 		sites, total := chargeSites(t, s.pack, s.st, s.lim)
 		ks := map[int]bool{1: true, total: true}
 		for _, n := range sites {
@@ -156,8 +158,7 @@ func TestEveryChargeRefusalIsAnError(t *testing.T) {
 func TestDetectorReproductionTwinsAreAccepted(t *testing.T) {
 	for _, r := range detRepros() {
 		twin := r.lim
-		twin.MaxLiveBytes, twin.MaxTotalBytes = 0, 0
-		gen := detRun(t, r.pack, r.st, twin, false)
+		gen := detRun(t, r.pack, r.st, detGenLimits(twin), false)
 		if gen.err != nil {
 			t.Fatalf("%s: the twin is refused: %v", r.name, gen.err)
 		}

@@ -61,7 +61,12 @@ func detSlackFor(live int64) int64 {
 	return 448 << 10
 }
 
+// detPt is one synchronous reading: the heap held after a full collection, and
+// what the budget had charged live at that moment.
+type detPt struct{ held, live int64 }
+
 type measure struct {
+	pts     []detPt // every synchronous reading, in order
 	err     error
 	heap    uint64 // peak held heap above the heap before the call
 	excess  int64  // largest held-minus-charged seen synchronously at a charge
@@ -95,6 +100,18 @@ func (s *askStore) Read(ctx context.Context, id ID, max int) (Type, []byte, erro
 		}
 	}
 	return s.Store.Read(ctx, id, max)
+}
+
+// detGenLimits is "what the call charges when nothing refuses it": the limits a
+// generating run sets so that the charge is measured, whatever the pack's size
+// (the defaults grow with the bytes received, and a 360-byte push that names a
+// 2 MiB thin base is refused by them, by design).
+func detGenLimits(l Limits) Limits {
+	l.MaxLiveBytes, l.MaxTotalBytes = 1<<30, 1<<30
+	if l.MaxQuarantineBytes == 0 {
+		l.MaxQuarantineBytes = 1 << 30
+	}
+	return l
 }
 
 // detRun indexes pack under lim and measures the call from outside.
@@ -143,6 +160,13 @@ func quiesce() {
 	runtime.GC()
 }
 
+func subClamp(a, b uint64) uint64 {
+	if b >= a {
+		return 0
+	}
+	return a - b
+}
+
 func detRunOnce(t testing.TB, pack []byte, st Store, lim Limits, sample bool) measure {
 	t.Helper()
 	var counted atomic.Int64
@@ -150,7 +174,28 @@ func detRunOnce(t testing.TB, pack []byte, st Store, lim Limits, sample bool) me
 	var peak atomic.Uint64
 	var base uint64
 	var excess int64 // largest (held heap - charged live) seen at a charge
+	var pts []detPt
 	var calls int
+	// checkpoint is the AUTHORITY of the detector: on the indexer's own
+	// goroutine, after a full collection, what is held must be what was charged
+	// (plus the fixed uncharged overhead). Nothing runs concurrently, so no
+	// allocation of the call is retained by a running cycle and the reading is
+	// deterministic. Every reading is kept: a mutant that claims less is
+	// judged on the same points, not on a second, racing measurement.
+	checkpoint := func(live, n int64, force bool) {
+		calls++
+		if !force && n < 64<<10 && calls%2048 != 1 {
+			return
+		}
+		var m runtime.MemStats
+		runtime.GC()
+		runtime.ReadMemStats(&m)
+		held := int64(m.HeapAlloc) - int64(base)
+		pts = append(pts, detPt{held, live})
+		if held-live > excess {
+			excess = held - live
+		}
+	}
 	hooks := &testHooks{
 		inflate: func(r io.Reader) io.Reader { return outCounter{r, &counted} },
 		budget: func(b *budget) {
@@ -158,22 +203,7 @@ func detRunOnce(t testing.TB, pack []byte, st Store, lim Limits, sample bool) me
 			if !sample {
 				return
 			}
-			// Synchronous check: on the indexer's own goroutine, after a full
-			// collection, what is held must be what was charged (plus the
-			// fixed uncharged overhead). Nothing runs concurrently, so no
-			// allocation of the call is retained by a running cycle.
-			b.watch = func(live, n int64) {
-				calls++
-				if n < 64<<10 && calls%2048 != 0 {
-					return
-				}
-				var m runtime.MemStats
-				runtime.GC()
-				runtime.ReadMemStats(&m)
-				if held := int64(m.HeapAlloc) - int64(base); held-live > excess {
-					excess = held - live
-				}
-			}
+			b.watch = func(live, n int64) { checkpoint(live, n, false) }
 		},
 	}
 	src := bytes.NewReader(pack)
@@ -196,12 +226,20 @@ func detRunOnce(t testing.TB, pack []byte, st Store, lim Limits, sample bool) me
 				// What is left after a full collection is held. An object
 				// allocated during a cycle survives it, so take the lower of
 				// two consecutive readings.
+				//
+				// Each reading also gives back what the call allocated during
+				// its own cycle, which is all the floating garbage it can hold:
+				// on a fast allocator (2000 delta streams, a flate reader each)
+				// it was 1-3 MB against 412 kB charged, run after run, while the
+				// synchronous check at the charge points read no excess.
+				runtime.ReadMemStats(&m)
+				ta0 := m.TotalAlloc
 				runtime.GC()
 				runtime.ReadMemStats(&m)
-				h := m.HeapAlloc
+				h, ta1 := subClamp(m.HeapAlloc, m.TotalAlloc-ta0), m.TotalAlloc
 				runtime.GC()
 				runtime.ReadMemStats(&m)
-				h = min(h, m.HeapAlloc)
+				h = min(h, subClamp(m.HeapAlloc, m.TotalAlloc-ta1))
 				if h > peak.Load() {
 					peak.Store(h)
 				}
@@ -211,13 +249,25 @@ func detRunOnce(t testing.TB, pack []byte, st Store, lim Limits, sample bool) me
 	}
 	start := time.Now()
 	res, err := indexWith(context.Background(), src, dir, st, lim, hooks)
+	// Walk draws on the push's budget, so what it charges is part of the call
+	// (round 4: the detector did not run it, a fresh budget in Walk passed).
+	if err == nil && res != nil {
+		var wcalls int
+		err = res.Walk(context.Background(), func(id ID, tp Type, data []byte) error {
+			wcalls++
+			if sample && bud != nil && (wcalls == 1 || wcalls%2048 == 0 || len(data) >= 64<<10) {
+				checkpoint(bud.live, 0, true)
+			}
+			return nil
+		})
+	}
 	el := time.Since(start)
 	if sample {
 		close(stop)
 		<-done
 	}
 	runtime.KeepAlive(res)
-	m := measure{err: err, counted: counted.Load(), elapsed: el, excess: excess}
+	m := measure{err: err, counted: counted.Load(), elapsed: el, excess: excess, pts: pts}
 	if bud != nil {
 		m.b = *bud
 	}
@@ -407,16 +457,25 @@ func detShapes() []detShape {
 		blobs = append(blobs, pobj{typ: 3, data: []byte(fmt.Sprintf("blob %d\n", i))})
 	}
 	out = append(out, detShape{"20000 small blobs", fastPack(blobs), nil})
+
+	// Large delta payloads (round 4: a payload not charged live while it is
+	// held passed the detector, whose shapes had none).
+	var bp packBuilder
+	bb := bp.blob(pattern(1024, 9))
+	for k := 0; k < 8; k++ {
+		bp.ref(bb, pattern(4<<20, 50+k))
+	}
+	out = append(out, detShape{"8 delta payloads of 4 MiB", fastPack(bp.objs), nil})
 	return out
 }
 
 func TestDetectorAcceptedPacks(t *testing.T) {
 	for _, s := range detShapes() {
-		gen := detRun(t, s.pack, s.st, Limits{}, false)
+		gen := detRun(t, s.pack, s.st, detGenLimits(Limits{}), false)
 		if gen.err != nil {
 			t.Fatalf("%s: %v", s.name, gen.err)
 		}
-		lim := Limits{MaxLiveBytes: gen.b.peakLive, MaxTotalBytes: gen.b.inflated}
+		lim := Limits{MaxLiveBytes: gen.b.peakLive, MaxTotalBytes: gen.b.inflated, MaxQuarantineBytes: 1 << 30}
 		m := detRun(t, s.pack, s.st, lim, true)
 		if m.err != nil {
 			t.Errorf("%s: limits equal to what the call charged (%d live, %d inflated) refuse it: %v", s.name, lim.MaxLiveBytes, lim.MaxTotalBytes, m.err)
@@ -455,23 +514,30 @@ func TestDetectorAcceptedPacks(t *testing.T) {
 // charge).
 func TestDetectorCatchesUndercharge(t *testing.T) {
 	for _, s := range detShapes() {
-		gen := detRun(t, s.pack, s.st, Limits{}, false)
+		gen := detRun(t, s.pack, s.st, detGenLimits(Limits{}), false)
 		if gen.err != nil {
 			t.Fatalf("%s: %v", s.name, gen.err)
 		}
-		lim := Limits{MaxLiveBytes: gen.b.peakLive, MaxTotalBytes: gen.b.inflated}
-		// The LARGEST of the three readings: the sampler can miss the peak
-		// (under a load of 60 it read 1.6 MB where a quiet machine read 2.0 MB
-		// on the tree), never invent it, so for the question "is the heap
-		// larger than the claim" the largest is the faithful one. The accepted
-		// shapes keep the median.
-		m := detRun3(t, s.pack, s.st, lim)[2]
-		charged := min(gen.b.peakLive, int64(m.heap)) * 2 / 3
-		v := detHeldViolations(s.name, m, charged)
-		t.Logf("%s: held %d, charged %d (x2/3): heap ratio %.2f, %d violation(s)",
-			s.name, m.heap, charged, float64(m.heap)/float64(charged), len(v))
-		if len(v) == 0 {
-			t.Errorf("%s: a 1.5x undercharge passes the detector", s.name)
+		lim := Limits{MaxLiveBytes: gen.b.peakLive, MaxTotalBytes: gen.b.inflated, MaxQuarantineBytes: 1 << 30}
+		// Judged on the SYNCHRONOUS readings (round 4: the racing sampler read
+		// 1.70 MB against 2.04 MB on the tree in 2 runs of 7). Each reading is
+		// (held after a full collection, charged) taken on the call's own
+		// goroutine: the mutant claims two thirds of the smaller of the two,
+		// and the same bound as for an accepted pack applies to it.
+		m := detRunOnce(t, s.pack, s.st, lim, true)
+		if m.err != nil {
+			t.Fatalf("%s: %v", s.name, m.err)
+		}
+		worst, wheld, wclaim := int64(0), int64(0), int64(0)
+		for _, p := range m.pts {
+			claim := min(p.live, p.held) * 2 / 3
+			if ex := p.held - claim - (detSlackFor(claim) + claim/10); ex > worst {
+				worst, wheld, wclaim = ex, p.held, claim
+			}
+		}
+		t.Logf("%s: %d readings; worst held %d against a claim of %d (x2/3 of charged)", s.name, len(m.pts), wheld, wclaim)
+		if worst == 0 {
+			t.Errorf("%s: a 1.5x undercharge passes the detector (%d readings)", s.name, len(m.pts))
 		}
 	}
 }

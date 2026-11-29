@@ -56,6 +56,13 @@ func (r *Result) begin(ctx context.Context) (context.Context, func(), error) {
 // replay calls fn for every object of the entry table, deltas resolved, from
 // the pack file ix.f.
 func (v *indexer) replay(fn func(id ID, t Type, data []byte) error) error {
+	// Everything a replay charges to the shared budget is given back when it
+	// ends, on whatever path: an error of fn, a deadline or a refusal leaves
+	// the buffers of the frames and of the object in hand charged otherwise,
+	// and the next Walk draws on what is left. The Result's own tables were
+	// charged before the replay and stay.
+	live0 := v.b.live
+	defer func() { v.b.live = live0 }()
 	defer v.releaseStack()
 	for i := range v.ents {
 		if v.ents[i].delta != 0 {

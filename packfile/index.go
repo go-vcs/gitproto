@@ -69,6 +69,7 @@ type entry struct {
 	delta    uint8 // 0, typeOfsDelta or typeRefDelta
 	done     bool  // id known
 	absent   bool  // REF_DELTA: its base is in neither the pack nor the store
+	dupBase  bool  // built by a delta what an appended thin base already is (see register)
 	stType   Type  // the type the store holds this object as, 0 if it does not
 	baseID   ID    // REF_DELTA: the base
 	id       ID
@@ -112,6 +113,7 @@ type indexer struct {
 	zr       io.ReadCloser
 	br       *bufio.Reader // pass two's reader of the pack file
 	trailer  []byte
+	nOrig    int32 // the entries before this index were in the received pack; the rest are appended bases (0: none yet)
 	appendAt int64 // where thin bases are appended: the end of the received entries
 	appended int
 	bases    []ID
@@ -191,6 +193,7 @@ func indexWith(ctx context.Context, src io.Reader, dir string, st Store, lim Lim
 	csrc, undo := withContext(ctx, src)
 	defer undo()
 	s := newStream(csrc, f, sum, lim.MaxPackBytes)
+	ix.b.recv = &s.read
 	if err := ix.readPack(s, sum); err != nil {
 		return nil, err
 	}
@@ -218,7 +221,19 @@ func indexWith(ctx context.Context, src io.Reader, dir string, st Store, lim Lim
 	if err := ix.aliveCheck(); err != nil {
 		return nil, err
 	}
-	return ix.finish(dir, s.read, want)
+	res, err = ix.finish(dir, s.read, want)
+	if err != nil {
+		return nil, err
+	}
+	// The deadline may have passed inside finish (a sync, a rename, the idx
+	// write): the files are in place by now, so a late answer is refused and
+	// they are taken out again, as on every other error.
+	if err := ix.aliveCheck(); err != nil {
+		os.Remove(res.PackPath)
+		os.Remove(res.IdxPath)
+		return nil, err
+	}
+	return res, nil
 }
 
 func (ix *indexer) releaseScratch() {
@@ -243,7 +258,7 @@ func (ix *indexer) growScratch(size int) error {
 // headroom is the most one more allocation or inflate may take: what is left
 // of both budgets, and of MaxObjectBytes.
 func (ix *indexer) headroom() int {
-	return int(min(int64(ix.lim.MaxObjectBytes), ix.b.maxLive-ix.b.live, ix.b.maxInfl-ix.b.inflated))
+	return int(min(int64(ix.lim.MaxObjectBytes), ix.b.liveLimit()-ix.b.live, ix.b.inflLimit()-ix.b.inflated))
 }
 
 // readStore reads an object of the store, asking for no more than the budgets
@@ -259,7 +274,10 @@ func (ix *indexer) readStore(id ID) (Type, []byte, error) {
 			return 0, nil, cerr
 		}
 		if room < ix.lim.MaxObjectBytes {
-			return 0, nil, limitErr("object %s: %v, with %d bytes left in the budget", id, err, max(room, 0))
+			// The store may have refused because the object is larger than
+			// room, or failed for its own reason: both are reported, and the
+			// caller's own error stays reachable with errors.Is.
+			return 0, nil, fmt.Errorf("%w: object %s: %w, with %d bytes left in the budget", ErrLimit, id, err, max(room, 0))
 		}
 		return 0, nil, err
 	}
@@ -541,22 +559,36 @@ func (ix *indexer) readEntry(s *stream) error {
 	}
 	ix.ents = append(ix.ents, e)
 	if e.delta == 0 {
-		return ix.register(idx)
+		_, err := ix.register(idx)
+		return err
 	}
 	return nil
 }
 
 // register records the id of resolved entry idx; a duplicate is refused.
-func (ix *indexer) register(idx int32) error {
+//
+// One duplicate is not refused: a delta of the pack that builds an object the
+// completion of the thin pack already appended as a base (the store holds both,
+// and which comes first depends on the order of their ids, so refusing it made
+// the verdict depend on that order). skip is then true: the entry is done, it
+// is not in the id table (the appended base is), and its own dependents were
+// resolved from the appended copy, so the caller does not walk them again.
+// git's index-pack keeps both copies in the pack as well; the idx lists both.
+func (ix *indexer) register(idx int32) (skip bool, err error) {
 	dup, err := ix.ids.put(ix.b, ix.ents, idx)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if dup {
-		return corrupt("object %s appears twice in the pack", ix.ents[idx].id)
+		if j, ok := ix.ids.get(ix.ents, ix.ents[idx].id); ok && ix.nOrig > 0 && j >= ix.nOrig && idx < ix.nOrig {
+			ix.ents[idx].done = true
+			ix.ents[idx].dupBase = true
+			return true, nil
+		}
+		return false, corrupt("object %s appears twice in the pack", ix.ents[idx].id)
 	}
 	ix.ents[idx].done = true
-	return nil
+	return false, nil
 }
 
 func readOfs(s *stream) (int64, error) {
@@ -789,10 +821,14 @@ func (ix *indexer) walk(i int32, typ Type, data []byte) error {
 			return err
 		}
 		e := &ix.ents[k]
+		dupOfBase := false
 		if ix.visit != nil {
 			// Replay over an indexed pack (Result.Walk): ids and types
-			// are known and were checked.
-			if err := ix.visit(e.id, typ, res); err != nil {
+			// are known and were checked. The copy of an appended base that a
+			// delta built again was visited with that base.
+			if e.dupBase {
+				dupOfBase = true
+			} else if err := ix.visit(e.id, typ, res); err != nil {
 				return err
 			}
 		} else {
@@ -802,16 +838,24 @@ func (ix *indexer) walk(i int32, typ Type, data []byte) error {
 				return herr
 			}
 			e.id = id
-			if err := ix.register(k); err != nil {
+			skip, err := ix.register(k)
+			if err != nil {
 				return err
 			}
-			if err := ix.check(id, typ, res); err != nil {
-				return err
+			if !skip {
+				if err := ix.check(id, typ, res); err != nil {
+					return err
+				}
 			}
+			dupOfBase = skip
 		}
 		if !ix.hasNext(&f.it) {
 			ix.b.releaseLive(int64(len(f.data)))
 			f.data = nil
+		}
+		if dupOfBase {
+			ix.b.releaseLive(int64(len(res)))
+			continue
 		}
 		// The child's frame: its capacity is charged before it is stored.
 		if ix.stack, err = growTo(ix.b, ix.stack, len(ix.stack)+1); err != nil {
@@ -961,6 +1005,7 @@ func (ix *indexer) appendBase(id ID, typ Type, data []byte) (int32, error) {
 			return 0, err
 		}
 		ix.appendAt = fi.Size() - sha1.Size
+		ix.nOrig = int32(len(ix.ents))
 	}
 	if ix.ents, err = growTo(ix.b, ix.ents, len(ix.ents)+1); err != nil {
 		return 0, err
@@ -1002,7 +1047,7 @@ func (ix *indexer) appendBase(id ID, typ Type, data []byte) (int32, error) {
 	idx := int32(len(ix.ents))
 	ix.ents = append(ix.ents, entry{off: off, id: id, typ: typ, crc: crc.Sum32(),
 		dataOff: off + int64(len(hdr)), size: int32(len(data))})
-	if err := ix.register(idx); err != nil {
+	if _, err := ix.register(idx); err != nil {
 		return 0, err
 	}
 	ix.appended++

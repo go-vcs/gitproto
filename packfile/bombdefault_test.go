@@ -28,9 +28,14 @@ func TestBombDefaultObjectSize(t *testing.T) {
 	refuses(t, "default size + 1", withTrailer(append(append(packHeader(1), entryHeader(3, over)...), zdeflate([]byte("hi"))...)),
 		nil, Limits{}, ErrLimit, "the limit is")
 	// Exactly at the limit the announcement is accepted; the lie about the
-	// content is what is refused, after at most 2 bytes of inflation.
-	refuses(t, "default size", withTrailer(append(append(packHeader(1), entryHeader(3, DefaultLimits.MaxObjectBytes)...), zdeflate([]byte("hi"))...)),
-		nil, Limits{}, ErrCorrupt, "inflates to 2")
+	// content is what is refused, after at most 2 bytes of inflation. The
+	// budgets the defaults leave at zero grow with the bytes received (a
+	// 30-byte push does not get to announce 2 GiB), so the operator's
+	// explicit limits are set to the defaults' ceilings here.
+	exact := withTrailer(append(append(packHeader(1), entryHeader(3, DefaultLimits.MaxObjectBytes)...), zdeflate([]byte("hi"))...))
+	refuses(t, "default size", exact, nil,
+		Limits{MaxLiveBytes: DefaultLimits.MaxLiveBytes, MaxTotalBytes: DefaultLimits.MaxTotalBytes}, ErrCorrupt, "inflates to 2")
+	refuses(t, "default size, budget of a 30-byte push", exact, nil, Limits{}, ErrLimit, "")
 }
 
 func TestBombDefaultDeltaDepth(t *testing.T) {
