@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"runtime"
 	"strings"
 	"testing"
@@ -87,6 +88,24 @@ func TestEveryChargeRefusalIsAnError(t *testing.T) {
 		}
 		p.thin(fst, pattern(3000, 99), []byte("x"))
 		all = append(all, scenario{"thin base appended to a full table", fastPack(p.objs), fst, Limits{}})
+	}
+	// A delta chain deeper than the resolver's first frame table: the table
+	// of frames grows while resolving.
+	all = append(all, scenario{"delta chain of 40", deltaChainPack(40), nil, Limits{}})
+	{
+		// Names that make git's verify_ordered keep duplicate candidates
+		// ("a00" then "a00.x", 40 times): the candidates' stack grows.
+		var tr []byte
+		var id [20]byte
+		for i := 0; i < 40; i++ {
+			for _, n := range []string{fmt.Sprintf("a%02d", i), fmt.Sprintf("a%02d.x", i)} {
+				tr = append(tr, "100644 "...)
+				tr = append(tr, n...)
+				tr = append(tr, 0)
+				tr = append(tr, id[:]...)
+			}
+		}
+		all = append(all, scenario{"tree that stacks duplicate candidates", fastPack([]pobj{{typ: 2, data: tr}}), nil, Limits{}})
 	}
 	for _, r := range detRepros() {
 		// The accepted twin: the same pack, with the limits that refused it lifted.
