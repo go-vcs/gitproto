@@ -2,6 +2,7 @@ package receivepack
 
 import (
 	"cmp"
+	"errors"
 	"slices"
 	"strings"
 	"time"
@@ -140,13 +141,32 @@ func (f *folder) pipelineCGJ(s string) (string, bool) {
 	return s, cg || strings.Contains(s, cgj)
 }
 
-// insertsCGJ reports a name the Stream-Safe rule of x/text would split.
-func insertsCGJ(name string) bool {
+// foldRefusal is the part of CheckRefName that asks the fold. For a name that
+// is not ASCII it runs the pipeline once and refuses (a) a name whose
+// normalisation holds a U+034F (see pipelineCGJ) and (b) a name one of whose
+// FOLDED components is one the component rules refuse: a file system that folds
+// "main.LOCK" or "main.loc<U+212A>" onto "main.lock" makes it the lock file of
+// "main". It allocates up to transientFactor times len(name) (at most
+// maxRefNameBytes, so a few MiB) that it does not retain and that no budget
+// is charged for: CheckRefName has none. An ASCII name allocates nothing.
+func foldRefusal(name string) error {
 	if isASCII(name) {
-		return false
+		return nil
 	}
-	_, cg := newFolder().pipelineCGJ(name)
-	return cg
+	key, cg := newFolder().pipelineCGJ(name)
+	if cg {
+		return errors.New("U+034F, or a run of marks long enough for the normaliser to insert one")
+	}
+	for rest := key; ; {
+		comp, tail, more := strings.Cut(rest, "/")
+		if why := badComponent(strings.TrimRight(comp, ". ")); why != "" {
+			return errors.New("after folding, " + why)
+		}
+		if !more {
+			return nil
+		}
+		rest = tail
+	}
 }
 
 // appendKey appends the key of ref to dst. charge, if not nil, is told the
@@ -194,10 +214,16 @@ func (f *folder) appendKey(dst []byte, ref string, charge func(int64) error, giv
 // FoldKey REFUSES NOTHING: it folds any string, and it folds with the Unicode
 // tables of the toolchain that built the binary (unicode.Version), so it is
 // blind to a code point added by a later Unicode, and x/text puts a U+034F
-// after 30 non-starters (Stream-Safe Text Format) where a file system may
-// reorder marks across them. The refusals that make its keys sound are
-// CheckRefName's (so Parse's): a code point unassigned in the build's tables,
-// and a run of more than 30 non-starters. Call FoldKey on names that passed it.
+// where its Stream-Safe counter says (UAX #15 section 13: after 30
+// non-starters, and for some starters too) where a file system may reorder
+// marks across it. The refusals that make its keys sound are CheckRefName's (so
+// Parse's): a code point unassigned in the build's tables, a default-ignorable
+// code point, and a name whose normalisation x/text would cut with a U+034F.
+// Call FoldKey on names that passed it.
+//
+// A key is NEVER to be persisted: it depends on the toolchain's Unicode tables
+// (U+A7DC folds to U+019B under Unicode 16 and not before). Compute it again
+// from the ref name, and check the refs already stored with CheckRefName.
 func FoldKey(ref string) string {
 	f := newFolder()
 	key, _ := f.appendKey(make([]byte, 0, len(ref)), ref, nil, nil)

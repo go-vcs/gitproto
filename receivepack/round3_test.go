@@ -702,6 +702,13 @@ func TestRefNameWithACodePointOfALaterUnicodeIsRefused(t *testing.T) {
 	}
 	// An assigned letter, a mark, a private use and a format character stay accepted.
 	for _, s := range []string{"é", "ß", "́", "", "‍", "日本"} {
+		if strings.ContainsRune(s, 0x200d) {
+			// default-ignorable: refused since round 6 (TestR6DefaultIgnorablesRefused)
+			if CheckRefName("refs/heads/"+s) == nil {
+				t.Errorf("%+q accepted", s)
+			}
+			continue
+		}
 		if err := CheckRefName("refs/heads/" + s); err != nil {
 			t.Errorf("%+q refused: %v", s, err)
 		}
@@ -732,7 +739,7 @@ func TestParseRefusesWhatWriteReportRefuses(t *testing.T) {
 		}
 	}
 	// what is neither: accepted by both
-	for _, ref := range []string{"refs/heads/é", "refs/heads/ x", "refs/heads/日本", "refs/heads/a‮b"} {
+	for _, ref := range []string{"refs/heads/é", "refs/heads/ x", "refs/heads/日本", "refs/heads/aüb"} {
 		req, err := Parse(pktline.NewReader(bytes.NewReader(pktCommands([]string{ref}))), Limits{})
 		if err != nil {
 			t.Errorf("%+q: %v", ref, err)

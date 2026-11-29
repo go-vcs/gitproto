@@ -46,7 +46,10 @@ type Limits struct {
 	// command lines, the Command values (counted twice, for the growth of the
 	// slice), the index the conflict check sorts and the push options, then
 	// what Request.FoldCollision builds. Every allocation is charged in
-	// bytes to this one budget BEFORE it is made. A zero value is the
+	// bytes to this one budget BEFORE it is made, except the transient copies
+	// CheckRefName makes of one ref name that is not ASCII (up to 24 times
+	// the name, 24 KiB at the default MaxRefNameBytes, freed before the next
+	// name is read). A zero value is the
 	// default, 64 MiB (finite whatever MaxRequestBytes is: a caller who
 	// raises MaxRequestBytes raises this too).
 	MaxMemoryBytes int64
@@ -601,14 +604,23 @@ func unassigned(r rune) bool {
 // live under refs/: components are non-empty, do not start with "." and do not
 // end with ".lock"; the name has no "..", no "@{", no ASCII control byte, no
 // space, "~", "^", ":", "?", "*", "[" or "\", does not end with "/" or ".",
-// and is not "@". It also refuses, to keep FoldKey sound, a code point
-// unassigned in the build's Unicode tables and a run of more than 30
-// non-starters (combining marks).
+// and is not "@". To keep FoldKey sound and to hold on a file system that folds
+// names (APFS, NTFS) it also refuses: a code point unassigned in the build's
+// Unicode tables; a default-ignorable code point; a name that x/text would cut
+// with a U+034F (a long run of combining marks; some starters count too); a
+// component whose FOLDED form is empty, starts with ".", ends with ".lock" or
+// is a reserved Windows device name (see badComponent), so "main.LOCK" is
+// refused; the characters '"', '<', '>' and '|'; and a name longer than 65520
+// bytes. It allocates up to 24 times the name for a name that is not ASCII,
+// uncharged and not retained.
 //
 // Like git receive-pack, which checks the part after "refs/" as a ref name that
 // is not one-level, it refuses "refs/stash" and "refs/x": a ref lives in at
 // least a category and a name ("refs/heads/x").
 func CheckRefName(name string) error {
+	if len(name) > maxCheckedRefName {
+		return errors.New("name longer than a pkt-line")
+	}
 	if !strings.HasPrefix(name, "refs/") || name == "refs/" {
 		return errors.New("must start with refs/")
 	}
@@ -634,19 +646,18 @@ func CheckRefName(name string) error {
 	if strings.IndexFunc(name, unassigned) >= 0 {
 		return errors.New("code point unassigned in Unicode " + unicode.Version + " (this build's tables)")
 	}
-	// Fail closed on marks too: x/text inserts a U+034F in a long run of marks
-	// (UAX #15, Stream-Safe Text Format) and does not reorder across it, while
-	// a file system (APFS) does: two orders of one run are one file there and
-	// two keys here. What x/text counts is not only the non-starters (some
-	// starters count), so the rule does not mirror the count: a name is refused
-	// when any normalisation of the fold pipeline holds a U+034F.
-	if insertsCGJ(name) {
-		return errors.New("U+034F, or a run of marks long enough for the normaliser to insert one")
+	// A default-ignorable code point is refused outright (Unicode
+	// DerivedCoreProperties.txt, Default_Ignorable_Code_Point): a file system
+	// drops some of them and keeps others, so "main.<U+200B>lock" or
+	// "<U+200B>.hidden" would be, on one, the lock file or a hidden file the
+	// component rules refuse, and the rules cannot know which.
+	if strings.IndexFunc(name, func(r rune) bool { return unicode.Is(defaultIgnorable, r) }) >= 0 {
+		return errors.New("default-ignorable code point")
 	}
 	for i := 0; i < len(name); i++ {
 		c := name[i]
 		switch c {
-		case ' ', '~', '^', ':', '?', '*', '[', '\\':
+		case ' ', '~', '^', ':', '?', '*', '[', '\\', '"', '<', '>', '|':
 			return fmt.Errorf("forbidden byte %q", c)
 		}
 	}
@@ -654,12 +665,82 @@ func CheckRefName(name string) error {
 	// 16-byte header per '/', eight times the size of a name of "/x/x/x...".
 	for rest := name; ; {
 		comp, tail, more := strings.Cut(rest, "/")
-		if comp == "" || comp[0] == '.' || strings.HasSuffix(comp, ".lock") {
-			return errors.New("bad component")
+		if why := badComponent(comp); why != "" {
+			return errors.New(why)
 		}
 		if !more {
-			return nil
+			break
 		}
 		rest = tail
 	}
+	// The same rules on the FOLDED components, and the U+034F rule (see
+	// foldRefusal), last because it is the only step that allocates.
+	return foldRefusal(name)
+}
+
+// maxCheckedRefName bounds the name CheckRefName takes: the largest pkt-line
+// (65520 bytes with its length). Git has no limit of its own but PATH_MAX.
+const maxCheckedRefName = 65520
+
+// badComponent returns why a ref component is refused, or "". It is applied to
+// a component as written and to the same component folded, so a file system
+// that makes "main.LOCK" the lock file of "main" cannot be used to block it.
+//
+// The rules are git-check-ref-format(1)'s (not empty, no leading '.', no
+// ".lock" suffix, here whatever the case) and, for Windows, those of git's
+// is_valid_win32_path (compat/mingw.c, under core.protectNTFS): no component
+// that ends with '.', and none that is a reserved device name (AUX, CON,
+// CONIN$, CONOUT$, COM1-9, LPT0-9, NUL, PRN), in any case, followed by spaces
+// and then the end, a '.' (an extension) or a ':'. The characters '"', '<', '>'
+// and '|' of that function are refused with the others in CheckRefName.
+func badComponent(comp string) string {
+	switch {
+	case comp == "":
+		return "empty component"
+	case comp[0] == '.':
+		return "component starts with ."
+	case comp[len(comp)-1] == '.':
+		return "component ends with ."
+	case len(comp) >= 5 && strings.EqualFold(comp[len(comp)-5:], ".lock"):
+		return "component ends with .lock"
+	case reservedDeviceName(comp):
+		return "component is a reserved Windows device name"
+	}
+	return ""
+}
+
+// reservedDeviceName reports a component that starts with a reserved Windows
+// device name, as is_valid_win32_path reads it.
+func reservedDeviceName(comp string) bool {
+	if len(comp) < 3 {
+		return false
+	}
+	var n int
+	switch {
+	case strings.EqualFold(comp[:3], "aux"), strings.EqualFold(comp[:3], "con"),
+		strings.EqualFold(comp[:3], "nul"), strings.EqualFold(comp[:3], "prn"):
+		n = 3
+		if strings.EqualFold(comp[:3], "con") {
+			switch {
+			case len(comp) >= 6 && strings.EqualFold(comp[:6], "conin$"):
+				n = 6
+			case len(comp) >= 7 && strings.EqualFold(comp[:7], "conout$"):
+				n = 7
+			}
+		}
+	case strings.EqualFold(comp[:3], "com"):
+		if len(comp) < 4 || comp[3] < '1' || comp[3] > '9' {
+			return false
+		}
+		n = 4
+	case strings.EqualFold(comp[:3], "lpt"):
+		if len(comp) < 4 || comp[3] < '0' || comp[3] > '9' {
+			return false
+		}
+		n = 4
+	default:
+		return false
+	}
+	rest := strings.TrimLeft(comp[n:], " ")
+	return rest == "" || rest[0] == '.' || rest[0] == ':'
 }

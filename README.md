@@ -126,7 +126,16 @@ input or inserted by x/text (UAX #15, Stream-Safe Text Format: it cuts a long
 run of marks and does not reorder across the cut, APFS does). It asks the
 normaliser itself, because its count also includes some starters (jamo, vowel
 signs, U+FF9E, compatibility decompositions, Hangul syllables).
+`CheckRefName` also applies the component rules to the FOLDED component
+(`main.LOCK` and `main.loc` + Kelvin sign are the lock file of `main` on APFS, so
+they are refused), refuses default-ignorable code points outright, the
+characters `"`, `<`, `>` and `|`, a component ending with `.`, the Windows
+device names (`nul`, `con`, `aux`, `prn`, `com1`-`com9`, `lpt0`-`lpt9`, `conin$`,
+`conout$`, with any extension, in any case: git's `is_valid_win32_path`,
+`compat/mingw.c`, under `core.protectNTFS`) and a name longer than 65520 bytes.
 `FoldKey` itself refuses nothing; call it on names that passed `CheckRefName`.
+A key depends on the toolchain's Unicode tables: never persist it, and check
+stored refs again with `CheckRefName`.
 `FoldCollision` refuses a `Request` that `Parse` did not make (it carries the
 budget and the deadline), and a deadline overrun is an error, in `Parse` and in
 `FoldCollision`, never a late answer. `FuzzParse` has a committed corpus;
