@@ -63,7 +63,7 @@ func TestLiveBoundIsCheckedBeforeInflating(t *testing.T) {
 
 	// The base fits, its delta payload does not: only the base is read.
 	*reads = (*reads)[:0]
-	_, err = Index(context.Background(), bytes.NewReader(pack), t.TempDir(), mapStore{}, Limits{MaxLiveBytes: 1500})
+	_, err = Index(context.Background(), bytes.NewReader(pack), t.TempDir(), mapStore{}, Limits{MaxLiveBytes: 3500}) // the tables (16 rows of 88 bytes, the id table, the reserve: ~1.9 KiB) are charged too
 	if !errors.Is(err, ErrLimit) {
 		t.Fatalf("payload over the bound: %v", err)
 	}

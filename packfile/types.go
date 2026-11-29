@@ -98,13 +98,16 @@ type Limits struct {
 	// MaxObjectBytes bounds one object's inflated size, and one delta
 	// payload's, and one delta result. It is at most math.MaxInt32.
 	MaxObjectBytes int
-	// MaxTotalBytes bounds the sum of every object's inflated size, delta
-	// results and thin bases included.
+	// MaxTotalBytes bounds the work of one call: every byte inflated (entries
+	// and delta streams, in both passes), every delta result produced and
+	// every thin base read from the store.
 	MaxTotalBytes int64
 	// MaxDeltaDepth bounds a delta chain.
 	MaxDeltaDepth int
-	// MaxLiveBytes bounds the object data held in memory at once while
-	// deltas are resolved.
+	// MaxLiveBytes bounds what one call holds in memory at once, in bytes:
+	// the entry, id, link and index tables, the scratch buffer, delta
+	// streams, delta results and bases. A fixed overhead of under 1 MiB (the
+	// stream buffer, the inflater) is on top of it.
 	MaxLiveBytes int64
 	// MaxLinks bounds the references (tree entries, parents, tag targets)
 	// collected for the connectivity check.

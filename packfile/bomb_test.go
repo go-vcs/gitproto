@@ -171,7 +171,9 @@ func TestBombDeltaFanOutTotal(t *testing.T) {
 	pack := buildPack(objs...)
 	// 101 objects of ~1000 bytes each: the total bound stops the fan-out.
 	refuses(t, "fan-out", pack, nil, Limits{MaxTotalBytes: 50_000}, ErrLimit, "total more than")
-	mustIndex(t, pack, nil, Limits{MaxTotalBytes: 200_000})
+	// Every inflate is counted: each delta stream twice (pass one, pass two),
+	// each result once, the base twice.
+	mustIndex(t, pack, nil, Limits{MaxTotalBytes: 400_000})
 }
 
 func TestBombLiveBytes(t *testing.T) {

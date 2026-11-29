@@ -52,8 +52,7 @@ func TestEntryHeaderGuards(t *testing.T) {
 // reader cannot produce but a future change might) is never indexed with a
 // zero id: resolve refuses it.
 func TestResolveRefusesAnEntryNoWalkReached(t *testing.T) {
-	ix := &indexer{ctx: context.Background(), lim: DefaultLimits, ids: map[ID]int32{},
-		ofsKids: map[int32][]int32{}, refKids: map[ID][]int32{}}
+	ix := &indexer{ctx: context.Background(), lim: DefaultLimits, b: newBudget(DefaultLimits)}
 	ix.ents = []entry{{delta: typeOfsDelta, baseIdx: 0}}
 	if err := ix.resolve(); !errors.Is(err, ErrMissingBase) {
 		t.Errorf("resolve: %v", err)

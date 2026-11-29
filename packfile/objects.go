@@ -21,7 +21,9 @@ func (r *Result) Walk(ctx context.Context, fn func(id ID, t Type, data []byte) e
 	}
 	defer f.Close()
 	v := *r.ix
-	v.ctx, v.f, v.visit, v.live, v.zr = ctx, f, fn, 0, nil
+	// The tables belong to the Result and were charged by Index; this walk is
+	// its own call, with a budget of its own for what it inflates and holds.
+	v.ctx, v.f, v.visit, v.zr, v.br, v.b = ctx, f, fn, nil, nil, newBudget(v.lim)
 	return v.replay(fn)
 }
 
