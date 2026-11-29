@@ -399,7 +399,7 @@ func CheckRefName(name string) error {
 	if !strings.HasPrefix(name, "refs/") || name == "refs/" {
 		return errors.New("must start with refs/")
 	}
-	if !strings.Contains(name[len("refs/"):], "/") {
+	if !strings.Contains(strings.TrimPrefix(name, "refs/"), "/") {
 		return errors.New("a ref directly under refs/ (one level)")
 	}
 	if strings.HasSuffix(name, "/") || strings.HasSuffix(name, ".") {

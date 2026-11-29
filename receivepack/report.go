@@ -122,9 +122,7 @@ func WriteReport(w io.Writer, caps Capabilities, rep *Report) error {
 	if werr != nil {
 		return fmt.Errorf("receivepack: report cannot be written: %w", werr)
 	}
-	if err := in.Flush(); err != nil {
-		return fmt.Errorf("receivepack: report cannot be written: %w", err)
-	}
+	in.Flush() // into a bytes.Buffer: cannot fail
 	if !caps.SideBand64k {
 		// The inner flush-pkt is the only one.
 		_, err := w.Write(body.Bytes())

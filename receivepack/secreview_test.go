@@ -43,6 +43,11 @@ func TestRefNameVersusGit(t *testing.T) {
 			t.Errorf("%q: a one-level ref under refs/ is refused by git receive-pack", n)
 		}
 	}
+	for _, n := range []string{"heads/a", "refs", "refs/", "HEAD", ""} {
+		if CheckRefName(n) == nil {
+			t.Errorf("%q accepted", n)
+		}
+	}
 	for _, n := range []string{"refs/heads/x", "refs/tags/v1", "refs/notes/commits", "refs/a/b/c"} {
 		if err := CheckRefName(n); err != nil {
 			t.Errorf("%q: %v", n, err)
