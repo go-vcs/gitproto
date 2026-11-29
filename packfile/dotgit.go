@@ -147,7 +147,10 @@ func isNTFSDotGeneric(name, dotName, shortPrefix string) bool {
 	tail := func(i int) bool {
 		for ; ; i++ {
 			c := at(name, i)
-			if c == 0 || c == ':' {
+			// A backslash ends the name as well: recent git (the one on
+			// Windows runners) reads ".gitmodules\x" as ".gitmodules",
+			// older git does not; refusing both is the safe side.
+			if c == 0 || c == ':' || c == '\\' {
 				return true
 			}
 			if c != ' ' && c != '.' {

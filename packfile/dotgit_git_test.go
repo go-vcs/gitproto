@@ -115,6 +115,12 @@ func TestDotGitMatchesGitFsck(t *testing.T) {
 			gitSays = strings.Contains(lines, "hasDotgit") || strings.Contains(lines, "gitmodulesSymlink")
 			we = isDotGit(it.name) || isDotGitmodules(it.name)
 		}
+		// Recent git (Windows runners) refuses ".gitmodules\x" as a link, git
+		// 2.43 does not; we refuse it on both (the safe side, documented in
+		// isNTFSDotGeneric).
+		if it.kind == "symlink" && it.name == ".gitmodules\\x" && we {
+			gitSays = true
+		}
 		if gitSays != we {
 			bad = append(bad, fmt.Sprintf("%-8s %q: git %v, we %v\n%s", it.kind, it.name, gitSays, we, lines))
 		}
@@ -130,5 +136,17 @@ func TestDotGitMatchesGitFsck(t *testing.T) {
 	}
 	if n < 20 {
 		t.Fatalf("only %d of the trees were flagged by git: the oracle read nothing (%q)", n, fsck)
+	}
+}
+
+// A backslash ends ".gitmodules" as it ends ".git": refused on both git generations.
+func TestDotGitmodulesEndsAtABackslash(t *testing.T) {
+	for _, n := range []string{".gitmodules\\x", ".gitmodules \\x", "gitmod~1\\x", "gi7eba~1\\x"} {
+		if !isDotGitmodules(n) {
+			t.Errorf("%q is not refused", n)
+		}
+	}
+	if isDotGitmodules(".gitmodulesx\\y") {
+		t.Error("a longer name is refused")
 	}
 }
