@@ -130,9 +130,17 @@ type Request struct {
 // It returns io.EOF when the stream ends before any packet or on a lone
 // flush-pkt (a client that found nothing to push; git sends exactly that). A
 // "shallow" line, a push certificate, an unknown capability, an unsupported
-// object format, duplicate or malformed commands are *ProtocolError.
+// object format, duplicate or malformed commands, or two commands whose refs
+// conflict as a file and a directory ("refs/heads/a" and "refs/heads/a/b"), are
+// *ProtocolError. Invalid limits (Limits.Validate) are refused first, with an
+// ordinary error. Refs that differ only by case or Unicode normalisation are
+// distinct here: Request.FoldCollision finds them, for a forge whose storage
+// folds names.
 // Transport failures are returned as read.
 func Parse(r *pktline.Reader, lim Limits) (*Request, error) {
+	if err := lim.Validate(); err != nil {
+		return nil, err
+	}
 	lim = lim.withDefaults()
 	start := r.Consumed()
 	read := func() (pktline.Packet, error) {
@@ -160,6 +168,7 @@ func Parse(r *pktline.Reader, lim Limits) (*Request, error) {
 
 	req := &Request{}
 	seen := map[string]bool{}
+	dirs := map[string]bool{} // every proper prefix, up to a "/", of a ref in seen
 	first := true
 	for {
 		p, err := read()
@@ -214,6 +223,17 @@ func Parse(r *pktline.Reader, lim Limits) (*Request, error) {
 			return nil, protoErr("duplicate command for %q", clip(cmd.Ref))
 		}
 		seen[cmd.Ref] = true
+		if dirs[cmd.Ref] {
+			return nil, protoErr("%q is a directory of another command's ref", clip(cmd.Ref))
+		}
+		for i := 0; i < len(cmd.Ref); i++ {
+			if cmd.Ref[i] == '/' {
+				if seen[cmd.Ref[:i]] {
+					return nil, protoErr("%q is below another command's ref", clip(cmd.Ref))
+				}
+				dirs[cmd.Ref[:i]] = true
+			}
+		}
 		req.Commands = append(req.Commands, cmd)
 		if !cmd.Delete() {
 			req.WantsPack = true
@@ -371,9 +391,16 @@ func clip(s string) string {
 // end with ".lock"; the name has no "..", no "@{", no ASCII control byte, no
 // space, "~", "^", ":", "?", "*", "[" or "\", does not end with "/" or ".",
 // and is not "@".
+//
+// Like git receive-pack, which checks the part after "refs/" as a ref name that
+// is not one-level, it refuses "refs/stash" and "refs/x": a ref lives in at
+// least a category and a name ("refs/heads/x").
 func CheckRefName(name string) error {
 	if !strings.HasPrefix(name, "refs/") || name == "refs/" {
 		return errors.New("must start with refs/")
+	}
+	if !strings.Contains(name[len("refs/"):], "/") {
+		return errors.New("a ref directly under refs/ (one level)")
 	}
 	if strings.HasSuffix(name, "/") || strings.HasSuffix(name, ".") {
 		return errors.New("ends with / or .")

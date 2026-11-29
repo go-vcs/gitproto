@@ -82,36 +82,49 @@ func WriteReport(w io.Writer, caps Capabilities, rep *Report) error {
 	}
 	var body bytes.Buffer
 	in := pktline.NewWriter(&body)
+	var werr error // first line the writer refused (too long); not sticky
+	text := func(s string) {
+		if err := in.Text(s); err != nil && werr == nil {
+			werr = err
+		}
+	}
 	if rep.UnpackErr == "" {
-		in.Text("unpack ok")
+		text("unpack ok")
 	} else {
-		in.Text("unpack " + oneLine(rep.UnpackErr))
+		text("unpack " + oneLine(rep.UnpackErr))
 	}
 	for _, c := range rep.Results {
 		if strings.ContainsAny(c.Ref, " \n\x00") {
 			return fmt.Errorf("receivepack: ref %q cannot be reported", c.Ref)
 		}
 		if c.Err != "" {
-			in.Text("ng " + c.Ref + " " + oneLine(c.Err))
+			text("ng " + c.Ref + " " + oneLine(c.Err))
 			continue
 		}
-		in.Text("ok " + c.Ref)
+		text("ok " + c.Ref)
 		if caps.ReportStatusV2 {
 			if c.NewRef != "" {
-				in.Text("option refname " + oneLine(c.NewRef))
+				text("option refname " + oneLine(c.NewRef))
 			}
 			if c.OldID != "" {
-				in.Text("option old-oid " + oneLine(c.OldID))
+				text("option old-oid " + oneLine(c.OldID))
 			}
 			if c.NewID != "" {
-				in.Text("option new-oid " + oneLine(c.NewID))
+				text("option new-oid " + oneLine(c.NewID))
 			}
 			if c.ForcedUpdate {
-				in.Text("option forced-update")
+				text("option forced-update")
 			}
 		}
 	}
-	in.Flush() // a bytes.Buffer cannot fail
+	// A line that does not fit a pkt-line (a ref name of 70 kB) is refused:
+	// the report is never sent incomplete.
+	if werr != nil {
+		return fmt.Errorf("receivepack: report cannot be written: %w", werr)
+	}
+	if err := in.Flush(); err != nil {
+		return fmt.Errorf("receivepack: report cannot be written: %w", err)
+	}
 	if !caps.SideBand64k {
 		// The inner flush-pkt is the only one.
 		_, err := w.Write(body.Bytes())
