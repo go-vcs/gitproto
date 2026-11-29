@@ -46,13 +46,16 @@ func aliveScenario() ([]byte, Store) {
 func TestEveryContextCheckIsHonoured(t *testing.T) {
 	pack, st := aliveScenario()
 	count := &flakyCtx{Context: context.Background()}
-	res, err := indexWith(count, bytes.NewReader(pack), t.TempDir(), st, Limits{}, &testHooks{})
+	res, err := indexWith(context.Background(), bytes.NewReader(pack), t.TempDir(), st, Limits{}, &testHooks{alive: func() error { count.calls++; return nil }})
 	if err != nil || res == nil {
 		t.Fatalf("the accepted call: %v", err)
 	}
+	if count.calls < 20 {
+		t.Fatalf("only %d context checks: the scenario does not reach them", count.calls)
+	}
 	for k := 1; k <= count.calls; k++ {
 		c := &flakyCtx{Context: context.Background(), k: k}
-		res, err := indexWith(c, bytes.NewReader(pack), t.TempDir(), st, Limits{}, &testHooks{})
+		res, err := indexWith(context.Background(), bytes.NewReader(pack), t.TempDir(), st, Limits{}, &testHooks{alive: c.Err})
 		if !errors.Is(err, context.Canceled) || res != nil {
 			t.Errorf("cancellation at check %d of %d: err %v, result %v", k, count.calls, err, res != nil)
 		}

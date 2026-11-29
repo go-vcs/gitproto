@@ -106,6 +106,8 @@ type testHooks struct {
 	inflate func(io.Reader) io.Reader
 	// budget receives the call's budget when it is made.
 	budget func(*budget)
+	// alive is asked at every check of the context, and may refuse it.
+	alive func() error
 }
 
 // Index reads a pack from src, verifies it, resolves its deltas (completing a
@@ -290,6 +292,11 @@ func (ix *indexer) compareWithStore() error {
 
 // aliveCheck is called between objects.
 func (ix *indexer) aliveCheck() error {
+	if ix.hooks != nil && ix.hooks.alive != nil {
+		if err := ix.hooks.alive(); err != nil {
+			return err
+		}
+	}
 	return ctxError(ix.ctx)
 }
 
@@ -670,9 +677,7 @@ type kidIter struct {
 
 func (ix *indexer) kids(i int32) kidIter {
 	it := kidIter{ofs: ix.ents[i].firstOfs}
-	if !ix.ents[i].done {
-		return it // its id is not known yet: no REF_DELTA can name it
-	}
+	// Only registered entries (whose id is known) have kids asked for.
 	id := &ix.ents[i].id
 	it.lo = sort.Search(len(ix.refs), func(j int) bool {
 		return bytes.Compare(ix.ents[ix.refs[j]].baseID[:], id[:]) >= 0

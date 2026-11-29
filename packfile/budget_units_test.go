@@ -59,3 +59,18 @@ func TestLinkSinkChargesTheBytesOfTheLinks(t *testing.T) {
 		t.Fatalf("charged %d live bytes for %d links (%d bytes)", b.live, cap(s.links), want)
 	}
 }
+
+// The scratch buffer is kept when it is large enough, and replaced, charged
+// whole and with the old one released, when it is not.
+func TestGrowScratchKeepsWhatFits(t *testing.T) {
+	ix := &indexer{b: &budget{maxLive: 150, maxInfl: 1 << 20}}
+	ix.scratch = make([]byte, 0, 100)
+	ix.b.live = 100
+	if err := ix.growScratch(100); err != nil || cap(ix.scratch) != 100 || ix.b.live != 100 {
+		t.Fatalf("a buffer that fits: err %v cap %d live %d", err, cap(ix.scratch), ix.b.live)
+	}
+	ix.b.maxLive = 1 << 20
+	if err := ix.growScratch(300); err != nil || cap(ix.scratch) != 300 || ix.b.live != 300 {
+		t.Fatalf("a buffer that does not: err %v cap %d live %d", err, cap(ix.scratch), ix.b.live)
+	}
+}
