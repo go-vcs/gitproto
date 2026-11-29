@@ -146,11 +146,12 @@ func (f *folder) pipelineCGJ(s string) (string, bool) {
 // normalisation holds a U+034F (see pipelineCGJ) and (b) a name one of whose
 // FOLDED components is one the component rules refuse: a file system that folds
 // "main.LOCK" or "main.loc<U+212A>" onto "main.lock" makes it the lock file of
-// "main". It allocates, cumulatively over its steps, up to about 42 times
-// len(name) (measured: 41.9x for U+1F82, 32.7x for U+0390 and Hangul LVT; about
-// 2.7 MiB at the 65520-byte bound), of which at most transientFactor times is
-// live at once. None is retained and no budget is charged for it: CheckRefName
-// has none. An ASCII name allocates nothing.
+// "main". It allocates, cumulatively over its steps, up to about 49 times
+// len(name) (measured: 48.9x for U+16126 at 16383 bytes, 42.9x for U+1F82 at
+// 1022; the name is refused, but only after the allocation), of which about 9
+// times is live at once (TestCheckRefNameLiveBytesWithinDoc; transientFactor,
+// 24, is what a caller charges). None is retained and no budget is charged for
+// it: CheckRefName has none. An ASCII name allocates nothing.
 func foldRefusal(name string) error {
 	if isASCII(name) {
 		return nil

@@ -8,6 +8,11 @@
 // BEFORE a single byte of pack is read. It never reads the pack: after a
 // successful Parse the pktline.Reader's source is positioned on the first
 // byte of the pack (pktline.Reader does no read-ahead).
+//
+// A delete may name a one-level ref ("refs/stash"), as git's receive-pack
+// allows. A forge must treat the delete of such a ref that never existed as a
+// no-op, not as an error, and never as the removal of a directory; Parse
+// refuses "refs/@", "refs/heads" and "refs/tags" (any case) as such a delete.
 package receivepack
 
 import (
@@ -47,9 +52,10 @@ type Limits struct {
 	// slice), the index the conflict check sorts and the push options, then
 	// what Request.FoldCollision builds. Every allocation is charged in
 	// bytes to this one budget BEFORE it is made, except the transient copies
-	// CheckRefName makes of one ref name that is not ASCII (up to about 42
-	// times the name cumulatively, at most 24 times live at once; 42 KiB at the
-	// default MaxRefNameBytes, freed before the next name is read). A zero value is the
+	// CheckRefName makes of one ref name that is not ASCII (up to about 49
+	// times the name cumulatively, about 9 times live at once, the refusal of
+	// a name coming after that allocation; 49 KiB at the default
+	// MaxRefNameBytes, freed before the next name is read). A zero value is the
 	// default, 64 MiB (finite whatever MaxRequestBytes is: a caller who
 	// raises MaxRequestBytes raises this too).
 	MaxMemoryBytes int64
@@ -614,14 +620,21 @@ func unassigned(r rune) bool {
 // bytes. It refuses every blank and separator (Zs, Zl, Zp), every format
 // character (Cf), U+2800 and U+FFFC, which a file system keeps as a name that
 // looks like another. It allocates, for a name that is not ASCII, up to about
-// 42 times the name cumulatively (at most 24 times live at once), uncharged and
-// not retained.
+// 49 times the name cumulatively (48.9 measured, U+16126 at 16383 bytes; a name
+// it then refuses is refused AFTER the allocation), about 9 times at once (the
+// busiest step holds its input and two buffers of its output; 24 times is what
+// Parse charges), uncharged and not retained.
 //
 // Like git receive-pack, which checks the part after "refs/" as a ref name that
 // is not one-level, it refuses "refs/stash" and "refs/x": a ref lives in at
 // least a category and a name ("refs/heads/x"). Parse allows a one-level name
 // on a DELETE only, as git does (receive-pack.c, update(): check_refname_format
-// (name + 5, is_null_oid(new_oid) ? REFNAME_ALLOW_ONELEVEL : 0)).
+// (name + 5, is_null_oid(new_oid) ? REFNAME_ALLOW_ONELEVEL : 0)). Parse is
+// stricter than git on that delete: it refuses "refs/@" (git refuses a name that
+// is exactly "@") and the namespace roots "refs/heads" and "refs/tags", in any
+// case. A forge must treat a one-level delete of a ref that never existed
+// (refs/stash, say) as a no-op, not as an error and not as a request to remove
+// a directory.
 func CheckRefName(name string) error { return checkRefName(name, false) }
 
 func checkRefName(name string, allowOneLevel bool) error {
@@ -631,8 +644,20 @@ func checkRefName(name string, allowOneLevel bool) error {
 	if !strings.HasPrefix(name, "refs/") || name == "refs/" {
 		return errors.New("must start with refs/")
 	}
-	if !allowOneLevel && !strings.Contains(strings.TrimPrefix(name, "refs/"), "/") {
-		return errors.New("a ref directly under refs/ (one level)")
+	if rest := strings.TrimPrefix(name, "refs/"); !strings.Contains(rest, "/") {
+		if !allowOneLevel {
+			return errors.New("a ref directly under refs/ (one level)")
+		}
+		// git's check_or_sanitize_refname (refs.c) refuses a name that is
+		// exactly "@", with or without REFNAME_ALLOW_ONELEVEL.
+		if rest == "@" {
+			return errors.New(`"refs/@": a component that is exactly "@"`)
+		}
+		// Stricter than git: a lone delete of a namespace root would remove
+		// every ref under it on a forge that maps it to a directory.
+		if strings.EqualFold(rest, "heads") || strings.EqualFold(rest, "tags") {
+			return errors.New("a delete of a namespace root (refs/heads, refs/tags)")
+		}
 	}
 	if strings.HasSuffix(name, "/") || strings.HasSuffix(name, ".") {
 		return errors.New("ends with / or .")

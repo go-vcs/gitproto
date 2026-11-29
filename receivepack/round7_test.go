@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"strings"
 	"testing"
+	"unicode"
 
 	"github.com/go-vcs/gitproto/pktline"
 )
@@ -47,11 +48,20 @@ func TestR7BlanksAndSeparators(t *testing.T) {
 			t.Errorf("Parse accepted U+%04X", r)
 		}
 	}
-	// every Zs, Zl, Zp and Cf code point of the tables
-	for r := rune(0x80); r < 0x30000; r++ {
-		if lookalikeBlank(r) && CheckRefName("refs/heads/a"+string(r)+"b") == nil {
+	// every Zs, Zl, Zp and Cf code point of the unicode tables (the oracle is
+	// the tables, not lookalikeBlank), up to unicode.MaxRune
+	tried := 0
+	for r := rune(0x80); r <= unicode.MaxRune; r++ {
+		if !(r == 0x2800 || r == 0xfffc || unicode.In(r, unicode.Zs, unicode.Zl, unicode.Zp, unicode.Cf)) {
+			continue
+		}
+		tried++
+		if CheckRefName("refs/heads/a"+string(r)+"b") == nil {
 			t.Errorf("accepted U+%04X", r)
 		}
+	}
+	if tried < 100 {
+		t.Errorf("only %d code points tried", tried)
 	}
 	for _, s := range []string{"é", "日本", "ß", "á"} {
 		if err := CheckRefName("refs/heads/" + s); err != nil {
