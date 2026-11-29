@@ -162,6 +162,14 @@ func (f *folder) appendKey(dst []byte, ref string, charge func(int64) error, giv
 // folder.component). Two refs with the same FoldKey are one file there, and a
 // ref whose FoldKey is a directory of another's is a file and a directory
 // there. The key is at most three times as long as ref.
+//
+// FoldKey REFUSES NOTHING: it folds any string, and it folds with the Unicode
+// tables of the toolchain that built the binary (unicode.Version), so it is
+// blind to a code point added by a later Unicode, and x/text puts a U+034F
+// after 30 non-starters (Stream-Safe Text Format) where a file system may
+// reorder marks across them. The refusals that make its keys sound are
+// CheckRefName's (so Parse's): a code point unassigned in the build's tables,
+// and a run of more than 30 non-starters. Call FoldKey on names that passed it.
 func FoldKey(ref string) string {
 	f := newFolder()
 	key, _ := f.appendKey(make([]byte, 0, len(ref)), ref, nil, nil)
@@ -181,13 +189,17 @@ func FoldKey(ref string) string {
 // (Limits.MaxMemoryBytes, Limits.Timeout): it charges the keys (at most three
 // times the size of the refs), the index and its working copies BEFORE
 // allocating them, gives them back when it returns, and returns a
-// *ProtocolError when the budget or the time is out. Its time is that of a
-// sort. It is not safe to call from two goroutines at once.
+// *ProtocolError when the budget or the time is out (a deadline passed by the
+// time it has finished is an error too, never a late answer). A Request that
+// Parse did not make carries neither: it is refused with a *ProtocolError.
+// Its time is that of a sort. It is not safe to call from two goroutines at once.
 func (r *Request) FoldCollision() (a, b string, ok bool, err error) {
 	mem, deadline := r.mem, r.deadline
-	if mem == nil { // a Request that Parse did not make
-		mem = &budget{max: DefaultLimits.MaxMemoryBytes}
-		deadline = time.Now().Add(DefaultLimits.Timeout)
+	if mem == nil {
+		// A Request that Parse did not make carries no budget and no deadline.
+		// It used to be given a fresh 64 MiB and 30 s on every call, which
+		// slipped past the operator's limits: refused instead.
+		return "", "", false, protoErr("FoldCollision needs a Request made by Parse (it carries the request's budget and deadline)")
 	}
 	n := len(r.Commands)
 	// Charge everything that outlives a key: the key bytes (upper bound), a
@@ -209,8 +221,8 @@ func (r *Request) FoldCollision() (a, b string, ok bool, err error) {
 	idx := make([]int32, n)
 	buf := make([]byte, 0, 256)
 	for i, c := range r.Commands {
-		if !deadline.IsZero() && time.Now().After(deadline) {
-			return "", "", false, protoErr("fold check not done within the time limit")
+		if overdue(deadline) {
+			return "", "", false, errFoldTime
 		}
 		var kerr error
 		buf, kerr = f.appendKey(buf[:0], c.Ref, mem.charge, mem.release)
@@ -225,7 +237,7 @@ func (r *Request) FoldCollision() (a, b string, ok bool, err error) {
 		}
 		return cmp.Compare(x, y)
 	})
-	for k := 1; k < n; k++ {
+	for k := 1; k < n && !ok; k++ {
 		ia, ib := idx[k-1], idx[k]
 		ra, rb := r.Commands[ia].Ref, r.Commands[ib].Ref
 		if ra == rb {
@@ -235,8 +247,24 @@ func (r *Request) FoldCollision() (a, b string, ok bool, err error) {
 			if ia > ib {
 				ra, rb = rb, ra
 			}
-			return ra, rb, true, nil
+			a, b, ok = ra, rb, true
 		}
 	}
-	return "", "", false, nil
+	// A deadline overrun is an error, never a late answer (a collision found
+	// after the deadline included).
+	if overdue(deadline) {
+		return "", "", false, errFoldTime
+	}
+	return a, b, ok, nil
+}
+
+// clockNow is time.Now behind a variable: a test moves the deadline across the
+// phases of a call, which no real clock does reproducibly.
+var clockNow = time.Now
+
+var errFoldTime = protoErr("fold check not done within the time limit")
+
+// overdue reports a deadline that has passed (a zero deadline never does).
+func overdue(deadline time.Time) bool {
+	return !deadline.IsZero() && clockNow().After(deadline)
 }

@@ -120,8 +120,13 @@ stores as one file (canonical caseless match, Unicode D145, Unicode 17.0.0);
 Unicode tables of the Go toolchain that built the binary (`unicode.Version`), so
 `CheckRefName` fails closed: it refuses a ref name with a code point those
 tables leave unassigned (a Unicode 16 letter under Go 1.26, for instance), which
-could otherwise alias a protected name on a file system that knows it.
-`FuzzParse` has a committed corpus;
+could otherwise alias a protected name on a file system that knows it. It also
+refuses a run of more than 30 consecutive non-starters (combining marks): x/text
+cuts a run with a U+034F after 30 and does not reorder across it, APFS does.
+`FoldKey` itself refuses nothing; call it on names that passed `CheckRefName`.
+`FoldCollision` refuses a `Request` that `Parse` did not make (it carries the
+budget and the deadline), and a deadline overrun is an error, in `Parse` and in
+`FoldCollision`, never a late answer. `FuzzParse` has a committed corpus;
 `TestRealGitPush` runs the real `git push` against a server built on the
 package. The pack side (index, delta resolution, bounds) is a separate package.
 

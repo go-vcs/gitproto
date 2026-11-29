@@ -59,7 +59,9 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with: { go-version-file: go.mod, check-latest: true, cache: true }
-      - run: GOMEMLIMIT=64MiB go test -count=1 -run 'Bomb' ./...
+      # Bomb*, plus the receivepack allocation and charge-before-work tests
+      # (round 4: the lane ran 'Bomb' only, which matches none of them).
+      - run: GOMEMLIMIT=64MiB go test -count=1 -run 'Bomb|TestParseCharge|TestParseAllocation|TestFoldCollisionAllocation|TestFoldCollisionIsCharged|TestFoldCollisionCharges|TestDefaultMemoryIsFinite' ./...
 
   # Each fuzz target for 20 s; the committed corpus under testdata/fuzz is
   # always replayed by the test job.

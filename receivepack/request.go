@@ -23,6 +23,8 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"golang.org/x/text/unicode/norm"
+
 	"github.com/go-vcs/gitproto/pktline"
 )
 
@@ -198,10 +200,12 @@ func Parse(r *pktline.Reader, lim Limits) (*Request, error) {
 func ctxError(ctx context.Context) error {
 	err := ctx.Err()
 	if err != nil && errors.Is(err, context.DeadlineExceeded) {
-		return protoErr("request not received within the time limit")
+		return errRequestTime
 	}
 	return err
 }
+
+var errRequestTime = protoErr("request not received within the time limit")
 
 type readDeadliner interface{ SetReadDeadline(time.Time) error }
 
@@ -340,7 +344,7 @@ func ParseContext(ctx context.Context, r *pktline.Reader, lim Limits) (*Request,
 			return nil, err
 		}
 		if first {
-			if err := parseCaps(string(caps), &req.Caps); err != nil {
+			if err := capsParser(string(caps), &req.Caps); err != nil {
 				return nil, err
 			}
 		}
@@ -357,7 +361,7 @@ func ParseContext(ctx context.Context, r *pktline.Reader, lim Limits) (*Request,
 		}
 	}
 commandsDone:
-	if err := checkConflicts(req.Commands); err != nil {
+	if err := checkConflicts(req.Commands, req.deadline); err != nil {
 		return nil, err
 	}
 	if req.Caps.ReportStatus && req.Caps.ReportStatusV2 {
@@ -394,6 +398,11 @@ commandsDone:
 			}
 			req.PushOptions = append(req.PushOptions, string(opt))
 		}
+	}
+	// A deadline overrun is an error, never a late success: a source that
+	// cannot be interrupted may have returned its last packet long after it.
+	if err := ctxError(ctx); err != nil {
+		return nil, err
 	}
 	return req, nil
 }
@@ -432,12 +441,15 @@ func below(name, dir string) bool {
 // sorts an index of the commands (4 bytes each, charged with the command) and
 // looks at neighbours only: no per-prefix table, so what it holds does not
 // grow with the number of '/' in the names, and its time is that of the sort.
-func checkConflicts(cmds []Command) error {
+func checkConflicts(cmds []Command, deadline time.Time) error {
 	idx := make([]int32, len(cmds))
 	for i := range idx {
 		idx[i] = int32(i)
 	}
 	slices.SortFunc(idx, func(a, b int32) int { return cmpRef(cmds[a].Ref, cmds[b].Ref) })
+	if overdue(deadline) {
+		return errRequestTime
+	}
 	for k := 1; k < len(idx); k++ {
 		ia, ib := idx[k-1], idx[k]
 		a, b := cmds[ia].Ref, cmds[ib].Ref
@@ -462,6 +474,10 @@ func cutNUL(b []byte) (before, after []byte, found bool) {
 	}
 	return b, nil, false
 }
+
+// capsParser is parseCaps behind a variable so that a test can see WHEN it runs
+// (it must never run on a capability list the budget has not paid for).
+var capsParser = parseCaps
 
 func parseCaps(s string, c *Capabilities) error {
 	seen := map[string]bool{}
@@ -583,11 +599,54 @@ func unassigned(r rune) bool {
 	return unicode.Is(unicode.C, r) && !unicode.In(r, unicode.Cc, unicode.Cf, unicode.Co, unicode.Cs)
 }
 
+// maxNonStarters is the longest run of non-starters (canonical combining class
+// not 0, counted on the NFD decomposition) a ref name may hold: the Stream-Safe
+// limit of UAX #15.
+const maxNonStarters = 30
+
+// hasLongMarkRun reports a run of more than maxNonStarters non-starters in the
+// canonical decomposition of s. Default-ignorable code points do not end a run
+// (they are removed from a key), which only makes the refusal stricter.
+func hasLongMarkRun(s string) bool {
+	run := 0
+	var buf [utf8.UTFMax]byte
+	for _, r := range s {
+		if r < utf8.RuneSelf {
+			run = 0
+			continue
+		}
+		if unicode.Is(defaultIgnorable, r) {
+			continue
+		}
+		n := utf8.EncodeRune(buf[:], r)
+		d := norm.NFD.Properties(buf[:n]).Decomposition()
+		if d == nil {
+			d = buf[:n]
+		}
+		for len(d) > 0 {
+			c, size := utf8.DecodeRune(d)
+			d = d[size:]
+			var cb [utf8.UTFMax]byte
+			cn := utf8.EncodeRune(cb[:], c)
+			if norm.NFD.Properties(cb[:cn]).CCC() == 0 {
+				run = 0
+				continue
+			}
+			if run++; run > maxNonStarters {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // CheckRefName applies git-check-ref-format(1) to a full ref name that must
 // live under refs/: components are non-empty, do not start with "." and do not
 // end with ".lock"; the name has no "..", no "@{", no ASCII control byte, no
 // space, "~", "^", ":", "?", "*", "[" or "\", does not end with "/" or ".",
-// and is not "@".
+// and is not "@". It also refuses, to keep FoldKey sound, a code point
+// unassigned in the build's Unicode tables and a run of more than 30
+// non-starters (combining marks).
 //
 // Like git receive-pack, which checks the part after "refs/" as a ref name that
 // is not one-level, it refuses "refs/stash" and "refs/x": a ref lives in at
@@ -617,6 +676,13 @@ func CheckRefName(name string) error {
 	// could alias a protected ref on a file system that knows it: refuse it.
 	if strings.IndexFunc(name, unassigned) >= 0 {
 		return errors.New("code point unassigned in Unicode " + unicode.Version + " (this build's tables)")
+	}
+	// Fail closed on marks too: x/text inserts a U+034F after 30 non-starters
+	// (UAX #15, Stream-Safe Text Format) and does not reorder across it, while
+	// a file system (APFS) does: two orders of one run are one file there and
+	// two keys here. APFS refuses 32 and more, so the window is 31 exactly.
+	if hasLongMarkRun(name) {
+		return errors.New("more than 30 consecutive non-starters (combining marks)")
 	}
 	for i := 0; i < len(name); i++ {
 		c := name[i]

@@ -155,7 +155,7 @@ func TestFoldKeyRoundThreePairs(t *testing.T) {
 		if a != b {
 			t.Errorf("%+q and %+q: keys %+q / %+q", p[0], p[1], a, b)
 		}
-		req := &Request{Commands: []Command{{Ref: "refs/heads/x" + p[0]}, {Ref: "refs/heads/x" + p[1]}}}
+		req := foldReq("refs/heads/x"+p[0], "refs/heads/x"+p[1])
 		if _, _, ok, err := req.FoldCollision(); err != nil || !ok {
 			t.Errorf("%+q and %+q: FoldCollision %v %v", p[0], p[1], ok, err)
 		}
@@ -570,10 +570,15 @@ func TestFoldCollisionHonoursTheDeadline(t *testing.T) {
 	}
 }
 
-func TestFoldCollisionOnAHandBuiltRequest(t *testing.T) {
+// TestFoldCollisionRefusesAHandBuiltRequest: a Request that Parse did not make
+// carries no budget and no deadline; FoldCollision used to give it a fresh
+// 64 MiB and 30 s on every call. It is refused now (round 4).
+func TestFoldCollisionRefusesAHandBuiltRequest(t *testing.T) {
 	req := &Request{Commands: []Command{{Ref: "refs/heads/a"}, {Ref: "refs/heads/A"}}}
-	if _, _, ok, err := req.FoldCollision(); err != nil || !ok {
-		t.Fatalf("%v %v", ok, err)
+	_, _, ok, err := req.FoldCollision()
+	var pe *ProtocolError
+	if ok || !errors.As(err, &pe) {
+		t.Fatalf("a request Parse did not make: ok=%v err=%v", ok, err)
 	}
 }
 

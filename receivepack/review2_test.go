@@ -221,7 +221,7 @@ func TestFoldCollisionSpellings(t *testing.T) {
 		if FoldKey(p[0]) == "" {
 			t.Fatalf("empty key for %q", p[0])
 		}
-		req := &Request{Commands: []Command{{Ref: p[0]}, {Ref: p[1]}}}
+		req := foldReq(p[0], p[1])
 		a, b, ok, ferr := req.FoldCollision()
 		if ferr != nil {
 			t.Fatal(ferr)
@@ -245,13 +245,13 @@ func TestFoldCollisionSpellings(t *testing.T) {
 		{"refs/heads/a.b", "refs/heads/ab"},
 		{"refs/heads/a/b", "refs/heads/a/c"},
 	} {
-		req := &Request{Commands: []Command{{Ref: p[0]}, {Ref: p[1]}}}
+		req := foldReq(p[0], p[1])
 		if a, b, ok, _ := req.FoldCollision(); ok {
 			t.Errorf("%q and %q collide as %q %q", p[0], p[1], a, b)
 		}
 	}
 	// The same ref twice is not a collision; a third spelling is found.
-	req := &Request{Commands: []Command{{Ref: "refs/heads/x"}, {Ref: "refs/heads/x"}, {Ref: "refs/heads/X"}}}
+	req := foldReq("refs/heads/x", "refs/heads/x", "refs/heads/X")
 	if a, b, ok, _ := req.FoldCollision(); !ok || a != "refs/heads/x" || b != "refs/heads/X" {
 		t.Errorf("third spelling: %v %q %q", ok, a, b)
 	}
