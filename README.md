@@ -116,7 +116,12 @@ commands, push options and request bytes. `MaxMemoryBytes` is finite by default
 (64 MiB) and charged before each allocation. `FoldKey` and
 `Request.FoldCollision` find refs that a folding file system (APFS, NTFS)
 stores as one file (canonical caseless match, Unicode D145, Unicode 17.0.0);
-`FoldCollision` uses the request's budget and deadline. `FuzzParse` has a committed corpus;
+`FoldCollision` uses the request's budget and deadline. The fold follows the
+Unicode tables of the Go toolchain that built the binary (`unicode.Version`), so
+`CheckRefName` fails closed: it refuses a ref name with a code point those
+tables leave unassigned (a Unicode 16 letter under Go 1.26, for instance), which
+could otherwise alias a protected name on a file system that knows it.
+`FuzzParse` has a committed corpus;
 `TestRealGitPush` runs the real `git push` against a server built on the
 package. The pack side (index, delta resolution, bounds) is a separate package.
 

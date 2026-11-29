@@ -672,6 +672,42 @@ func TestDefaultMemoryIsFinite(t *testing.T) {
 
 // ---- refs Parse accepts and WriteReport refuses ----------------------------
 
+// TestRefNameWithACodePointOfALaterUnicodeIsRefused: FoldKey folds with the
+// tables of the toolchain, so a code point they do not assign is not folded and
+// could alias a protected name on a file system that knows it. CheckRefName
+// fails closed, whatever toolchain built the test: U+1C89 and U+A7CB came with
+// Unicode 16, and are refused exactly when unicode.Version is older.
+// Under GOTOOLCHAIN=go1.26.0 (Unicode 15.0.0) they MUST be refused.
+func TestRefNameWithACodePointOfALaterUnicodeIsRefused(t *testing.T) {
+	major, _, _ := strings.Cut(unicode.Version, ".")
+	v, err := strconv.Atoi(major)
+	if err != nil {
+		t.Fatalf("unicode.Version %q", unicode.Version)
+	}
+	for _, c := range []struct {
+		r     rune
+		added int
+	}{{0x1c89, 16}, {0xa7cb, 16}, {0x0378, 1 << 30}, {0x10ffff, 1 << 30}, {0xe0080, 1 << 30}} {
+		err := CheckRefName("refs/heads/x" + string(c.r) + "y")
+		if known := v >= c.added; known && err != nil {
+			t.Errorf("U+%04X is in Unicode %d and the build has %s: refused: %v", c.r, c.added, unicode.Version, err)
+		} else if !known && err == nil {
+			t.Errorf("U+%04X is unassigned in Unicode %s: accepted", c.r, unicode.Version)
+		}
+	}
+	// An assigned letter, a mark, a private use and a format character stay accepted.
+	for _, s := range []string{"é", "ß", "́", "", "‍", "日本"} {
+		if err := CheckRefName("refs/heads/" + s); err != nil {
+			t.Errorf("%+q refused: %v", s, err)
+		}
+	}
+	// And through Parse.
+	_, perr := Parse(pktline.NewReader(bytes.NewReader(pktCmdsRaw(t, "0000000000000000000000000000000000000000 "+strings.Repeat("1", 40)+" refs/heads/x͸y\x00report-status"))), DefaultLimits)
+	if perr == nil {
+		t.Errorf("Parse accepted an unassigned code point")
+	}
+}
+
 func TestParseRefusesWhatWriteReportRefuses(t *testing.T) {
 	for _, ref := range []string{
 		"refs/heads/a\u009bb", // C1: CSI

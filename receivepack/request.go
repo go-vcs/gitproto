@@ -20,6 +20,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/go-vcs/gitproto/pktline"
@@ -574,6 +575,14 @@ func isControl(r rune) bool {
 	return r < 32 || r == 127 || (r >= 0x80 && r <= 0x9f) || r == utf8.RuneError
 }
 
+// unassigned reports a code point that no general category of this build's
+// Unicode tables (unicode.Version) holds: a Cn code point, noncharacters
+// included.
+func unassigned(r rune) bool {
+	// unicode.C is "Other", which holds Cn (unassigned) with Cc, Cf, Co and Cs.
+	return unicode.Is(unicode.C, r) && !unicode.In(r, unicode.Cc, unicode.Cf, unicode.Co, unicode.Cs)
+}
+
 // CheckRefName applies git-check-ref-format(1) to a full ref name that must
 // live under refs/: components are non-empty, do not start with "." and do not
 // end with ".lock"; the name has no "..", no "@{", no ASCII control byte, no
@@ -601,6 +610,13 @@ func CheckRefName(name string) error {
 	// before the push, not after it with no report to send.
 	if strings.IndexFunc(name, isControl) >= 0 {
 		return errors.New("control character, U+FFFD or invalid UTF-8")
+	}
+	// Fail closed: FoldKey folds with tables of the Unicode version this binary
+	// was built with (unicode.Version). A code point those tables do not assign
+	// (a later Unicode's letter, say) would not be folded, so a name using it
+	// could alias a protected ref on a file system that knows it: refuse it.
+	if strings.IndexFunc(name, unassigned) >= 0 {
+		return errors.New("code point unassigned in Unicode " + unicode.Version + " (this build's tables)")
 	}
 	for i := 0; i < len(name); i++ {
 		c := name[i]
