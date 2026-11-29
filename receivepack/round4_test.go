@@ -278,7 +278,7 @@ func moveClock(t *testing.T, deadline time.Time, n int) *int {
 // when it never did.
 func TestFoldCollisionDeadlineAtEveryPhase(t *testing.T) {
 	var refs []string
-	for i := 0; i < 700; i++ { // more than 256 compares: the sort looks at the clock
+	for i := 0; i < 700; i++ { // many refs: the clock is read once per ref, then around the sort and the scan (the sort itself never reads it)
 		refs = append(refs, "refs/heads/b"+strings.Repeat("x", i%7)+string(rune('a'+i%26))+strings.Repeat("y", i/26))
 	}
 	deadline := time.Now().Add(time.Hour)

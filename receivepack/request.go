@@ -23,8 +23,6 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"golang.org/x/text/unicode/norm"
-
 	"github.com/go-vcs/gitproto/pktline"
 )
 
@@ -401,8 +399,8 @@ commandsDone:
 	}
 	// A deadline overrun is an error, never a late success: a source that
 	// cannot be interrupted may have returned its last packet long after it.
-	if err := ctxError(ctx); err != nil {
-		return nil, err
+	if overdue(req.deadline) {
+		return nil, errRequestTime
 	}
 	return req, nil
 }
@@ -599,47 +597,6 @@ func unassigned(r rune) bool {
 	return unicode.Is(unicode.C, r) && !unicode.In(r, unicode.Cc, unicode.Cf, unicode.Co, unicode.Cs)
 }
 
-// maxNonStarters is the longest run of non-starters (canonical combining class
-// not 0, counted on the NFD decomposition) a ref name may hold: the Stream-Safe
-// limit of UAX #15.
-const maxNonStarters = 30
-
-// hasLongMarkRun reports a run of more than maxNonStarters non-starters in the
-// canonical decomposition of s. Default-ignorable code points do not end a run
-// (they are removed from a key), which only makes the refusal stricter.
-func hasLongMarkRun(s string) bool {
-	run := 0
-	var buf [utf8.UTFMax]byte
-	for _, r := range s {
-		if r < utf8.RuneSelf {
-			run = 0
-			continue
-		}
-		if unicode.Is(defaultIgnorable, r) {
-			continue
-		}
-		n := utf8.EncodeRune(buf[:], r)
-		d := norm.NFD.Properties(buf[:n]).Decomposition()
-		if d == nil {
-			d = buf[:n]
-		}
-		for len(d) > 0 {
-			c, size := utf8.DecodeRune(d)
-			d = d[size:]
-			var cb [utf8.UTFMax]byte
-			cn := utf8.EncodeRune(cb[:], c)
-			if norm.NFD.Properties(cb[:cn]).CCC() == 0 {
-				run = 0
-				continue
-			}
-			if run++; run > maxNonStarters {
-				return true
-			}
-		}
-	}
-	return false
-}
-
 // CheckRefName applies git-check-ref-format(1) to a full ref name that must
 // live under refs/: components are non-empty, do not start with "." and do not
 // end with ".lock"; the name has no "..", no "@{", no ASCII control byte, no
@@ -677,12 +634,14 @@ func CheckRefName(name string) error {
 	if strings.IndexFunc(name, unassigned) >= 0 {
 		return errors.New("code point unassigned in Unicode " + unicode.Version + " (this build's tables)")
 	}
-	// Fail closed on marks too: x/text inserts a U+034F after 30 non-starters
+	// Fail closed on marks too: x/text inserts a U+034F in a long run of marks
 	// (UAX #15, Stream-Safe Text Format) and does not reorder across it, while
 	// a file system (APFS) does: two orders of one run are one file there and
-	// two keys here. APFS refuses 32 and more, so the window is 31 exactly.
-	if hasLongMarkRun(name) {
-		return errors.New("more than 30 consecutive non-starters (combining marks)")
+	// two keys here. What x/text counts is not only the non-starters (some
+	// starters count), so the rule does not mirror the count: a name is refused
+	// when any normalisation of the fold pipeline holds a U+034F.
+	if insertsCGJ(name) {
+		return errors.New("U+034F, or a run of marks long enough for the normaliser to insert one")
 	}
 	for i := 0; i < len(name); i++ {
 		c := name[i]

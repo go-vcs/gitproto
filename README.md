@@ -121,8 +121,11 @@ Unicode tables of the Go toolchain that built the binary (`unicode.Version`), so
 `CheckRefName` fails closed: it refuses a ref name with a code point those
 tables leave unassigned (a Unicode 16 letter under Go 1.26, for instance), which
 could otherwise alias a protected name on a file system that knows it. It also
-refuses a run of more than 30 consecutive non-starters (combining marks): x/text
-cuts a run with a U+034F after 30 and does not reorder across it, APFS does.
+refuses a name in which any normalisation of the fold holds a U+034F, in the
+input or inserted by x/text (UAX #15, Stream-Safe Text Format: it cuts a long
+run of marks and does not reorder across the cut, APFS does). It asks the
+normaliser itself, because its count also includes some starters (jamo, vowel
+signs, U+FF9E, compatibility decompositions, Hangul syllables).
 `FoldKey` itself refuses nothing; call it on names that passed `CheckRefName`.
 `FoldCollision` refuses a `Request` that `Parse` did not make (it carries the
 budget and the deadline), and a deadline overrun is an error, in `Parse` and in

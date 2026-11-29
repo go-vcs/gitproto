@@ -103,7 +103,25 @@ func (f *folder) component(c string) string {
 // alone, so it can run on a whole ref at once: the allocations are then those
 // of one ref, not of every component.
 func (f *folder) pipeline(s string) string {
+	s, _ = f.pipelineCGJ(s)
+	return s
+}
+
+// cgj is U+034F COMBINING GRAPHEME JOINER, which x/text inserts to keep a text
+// Stream-Safe (UAX #15, section 13) and which no later step reorders across.
+const cgj = "͏"
+
+// pipelineCGJ is pipeline, which also reports whether one of its normalisations
+// holds a U+034F: one in the input (an ignorable that blocks the reordering of
+// the marks around it) or one the normaliser inserted, which it does after 30
+// non-starters but also after a count that adds some starters (jamo V and T,
+// U+09BE-class vowel signs, U+FF9E, U+FF9F, compatibility decompositions,
+// precomposed Hangul), so that only the normaliser itself can say. Two orders
+// of a run are one name on a file system (APFS) and two keys when it did.
+func (f *folder) pipelineCGJ(s string) (string, bool) {
+	cg := false
 	s = norm.NFD.String(s)
+	cg = cg || strings.Contains(s, cgj)
 	s = strings.Map(func(r rune) rune {
 		if unicode.Is(defaultIgnorable, r) {
 			return -1
@@ -118,7 +136,17 @@ func (f *folder) pipeline(s string) string {
 	// changes anything here: folding maps a code point already in NFD to
 	// code points in NFD. It stays because the standard states it and a later
 	// Unicode may need it; no input can tell it from its absence today.
-	return norm.NFD.String(s)
+	s = norm.NFD.String(s)
+	return s, cg || strings.Contains(s, cgj)
+}
+
+// insertsCGJ reports a name the Stream-Safe rule of x/text would split.
+func insertsCGJ(name string) bool {
+	if isASCII(name) {
+		return false
+	}
+	_, cg := newFolder().pipelineCGJ(name)
+	return cg
 }
 
 // appendKey appends the key of ref to dst. charge, if not nil, is told the
