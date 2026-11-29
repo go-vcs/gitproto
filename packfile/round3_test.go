@@ -262,7 +262,7 @@ func TestWalkDeadlineAndBusy(t *testing.T) {
 	}
 }
 
-func chainPack(depth int) []byte {
+func deltaChainPack(depth int) []byte {
 	objs := []pobj{{typ: 3, data: []byte("AAAAAAAA")}}
 	for i := 1; i <= depth; i++ {
 		d := append(varint(8), varint(8)...)
@@ -277,7 +277,7 @@ func chainPack(depth int) []byte {
 // goroutine's stack with its depth, and one past it is refused.
 func TestDeepChainDoesNotGrowTheStack(t *testing.T) {
 	const depth = 20_000
-	pack := chainPack(depth)
+	pack := deltaChainPack(depth)
 	var m runtime.MemStats
 	runtime.ReadMemStats(&m)
 	base := m.StackInuse
@@ -309,7 +309,7 @@ func TestDeepChainDoesNotGrowTheStack(t *testing.T) {
 // F6: the resolver's stack is charged: a live limit too small for a deep
 // chain's frames is refused, not run on an unaccounted stack.
 func TestDeepChainStackIsCharged(t *testing.T) {
-	pack := chainPack(5000)
+	pack := deltaChainPack(5000)
 	gen := detRun(t, pack, nil, Limits{MaxDeltaDepth: 5000}, false)
 	if gen.err != nil {
 		t.Fatal(gen.err)
