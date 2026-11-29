@@ -109,12 +109,38 @@ func detRun(t testing.TB, pack []byte, st Store, lim Limits, sample bool) measur
 	if !sample {
 		return detRunOnce(t, pack, st, lim, sample)
 	}
+	return detRun3(t, pack, st, lim)[1]
+}
+
+// detRun3 makes the three sampled runs, in the order of their held heap.
+func detRun3(t testing.TB, pack []byte, st Store, lim Limits) [3]measure {
+	t.Helper()
 	var ms [3]measure
+	quiesce()
 	for i := range ms {
-		ms[i] = detRunOnce(t, pack, st, lim, sample)
+		ms[i] = detRunOnce(t, pack, st, lim, true)
 	}
 	sort.Slice(ms[:], func(a, b int) bool { return ms[a].heap < ms[b].heap })
-	return ms[1]
+	return ms
+}
+
+// quiesce waits (3 s at most) until the number of goroutines has not changed
+// for five looks 20 ms apart: the goroutines other tests left behind (a read
+// that outlasted its deadline, a timed-out call still unwinding) allocate and
+// release while a heap is being measured, and under load they were still
+// running when the detector started (held 2.8 MB against 412 kB charged, and
+// 1.4 MB on the next run, with nothing of the call itself changed).
+func quiesce() {
+	last, same := -1, 0
+	for deadline := time.Now().Add(3 * time.Second); same < 5 && time.Now().Before(deadline); {
+		time.Sleep(20 * time.Millisecond)
+		if n := runtime.NumGoroutine(); n == last {
+			same++
+		} else {
+			last, same = n, 0
+		}
+	}
+	runtime.GC()
 }
 
 func detRunOnce(t testing.TB, pack []byte, st Store, lim Limits, sample bool) measure {
@@ -434,7 +460,12 @@ func TestDetectorCatchesUndercharge(t *testing.T) {
 			t.Fatalf("%s: %v", s.name, gen.err)
 		}
 		lim := Limits{MaxLiveBytes: gen.b.peakLive, MaxTotalBytes: gen.b.inflated}
-		m := detRun(t, s.pack, s.st, lim, true)
+		// The LARGEST of the three readings: the sampler can miss the peak
+		// (under a load of 60 it read 1.6 MB where a quiet machine read 2.0 MB
+		// on the tree), never invent it, so for the question "is the heap
+		// larger than the claim" the largest is the faithful one. The accepted
+		// shapes keep the median.
+		m := detRun3(t, s.pack, s.st, lim)[2]
 		charged := min(gen.b.peakLive, int64(m.heap)) * 2 / 3
 		v := detHeldViolations(s.name, m, charged)
 		t.Logf("%s: held %d, charged %d (x2/3): heap ratio %.2f, %d violation(s)",
