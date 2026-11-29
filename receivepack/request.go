@@ -695,7 +695,8 @@ func checkRefName(name string, allowOneLevel bool) error {
 // lookalikeBlank reports a Zs, Zl, Zp or Cf code point, U+2800 (braille blank)
 // or U+FFFC (object replacement character).
 func lookalikeBlank(r rune) bool {
-	return r == 0x2800 || r == 0xfffc || unicode.In(r, unicode.Zs, unicode.Zl, unicode.Zp, unicode.Cf)
+	// ASCII is skipped: the space is refused with the other bytes of CheckRefName.
+	return r >= 0x80 && (r == 0x2800 || r == 0xfffc || unicode.In(r, unicode.Zs, unicode.Zl, unicode.Zp, unicode.Cf))
 }
 
 // maxCheckedRefName bounds the name CheckRefName takes: the largest pkt-line
