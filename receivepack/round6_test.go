@@ -109,7 +109,7 @@ func TestR6NTFSNames(t *testing.T) {
 			t.Errorf("CheckRefName accepted refs/heads/%+q", c)
 		}
 	}
-	accepted := []string{"console", "auxiliary", "com0", "com10", "com", "lpt", "lptx", "nulx", "connect", "prnt", "conin", "a.nul", "x.con", "my.aux"}
+	accepted := []string{"console", "auxiliary", "com10", "com", "lpt", "lptx", "nulx", "connect", "prnt", "conin", "a.nul", "x.con", "my.aux"}
 	for _, c := range accepted {
 		if err := CheckRefName("refs/heads/" + c); err != nil {
 			t.Errorf("CheckRefName refused refs/heads/%+q: %v", c, err)
@@ -251,7 +251,7 @@ func TestR6ReservedDeviceNameBoundaries(t *testing.T) {
 	}{
 		{"", false}, {"a", false}, {"au", false}, {"co", false}, {"nu", false},
 		{"aux", true}, {"com", false}, {"lpt", false}, {"com1", true}, {"lpt0", true},
-		{"com0", false}, {"com9", true}, {"lpt9", true}, {"com:", false}, {"lpt:", false},
+		{"com9", true}, {"lpt9", true}, {"com:", false}, {"lpt:", false}, {"com0", true},
 		{"coma", false}, {"lpta", false}, {"conin", false}, {"conin$", true}, {"conout$", true},
 		{"conout", false}, {"con.", true}, {"nul ", true},
 	} {

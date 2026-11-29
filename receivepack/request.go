@@ -47,9 +47,9 @@ type Limits struct {
 	// slice), the index the conflict check sorts and the push options, then
 	// what Request.FoldCollision builds. Every allocation is charged in
 	// bytes to this one budget BEFORE it is made, except the transient copies
-	// CheckRefName makes of one ref name that is not ASCII (up to 24 times
-	// the name, 24 KiB at the default MaxRefNameBytes, freed before the next
-	// name is read). A zero value is the
+	// CheckRefName makes of one ref name that is not ASCII (up to about 42
+	// times the name cumulatively, at most 24 times live at once; 42 KiB at the
+	// default MaxRefNameBytes, freed before the next name is read). A zero value is the
 	// default, 64 MiB (finite whatever MaxRequestBytes is: a caller who
 	// raises MaxRequestBytes raises this too).
 	MaxMemoryBytes int64
@@ -554,7 +554,7 @@ func parseCommand(s string, lim Limits) (Command, error) {
 	if len(c.Ref) > lim.MaxRefNameBytes {
 		return Command{}, protoErr("ref name longer than %d bytes", lim.MaxRefNameBytes)
 	}
-	if err := CheckRefName(c.Ref); err != nil {
+	if err := checkRefName(c.Ref, c.New == ZeroID); err != nil {
 		return Command{}, protoErr("invalid ref name %q: %v", clip(c.Ref), err)
 	}
 	return c, nil
@@ -611,20 +611,27 @@ func unassigned(r rune) bool {
 // component whose FOLDED form is empty, starts with ".", ends with ".lock" or
 // is a reserved Windows device name (see badComponent), so "main.LOCK" is
 // refused; the characters '"', '<', '>' and '|'; and a name longer than 65520
-// bytes. It allocates up to 24 times the name for a name that is not ASCII,
-// uncharged and not retained.
+// bytes. It refuses every blank and separator (Zs, Zl, Zp), every format
+// character (Cf), U+2800 and U+FFFC, which a file system keeps as a name that
+// looks like another. It allocates, for a name that is not ASCII, up to about
+// 42 times the name cumulatively (at most 24 times live at once), uncharged and
+// not retained.
 //
 // Like git receive-pack, which checks the part after "refs/" as a ref name that
 // is not one-level, it refuses "refs/stash" and "refs/x": a ref lives in at
-// least a category and a name ("refs/heads/x").
-func CheckRefName(name string) error {
+// least a category and a name ("refs/heads/x"). Parse allows a one-level name
+// on a DELETE only, as git does (receive-pack.c, update(): check_refname_format
+// (name + 5, is_null_oid(new_oid) ? REFNAME_ALLOW_ONELEVEL : 0)).
+func CheckRefName(name string) error { return checkRefName(name, false) }
+
+func checkRefName(name string, allowOneLevel bool) error {
 	if len(name) > maxCheckedRefName {
 		return errors.New("name longer than a pkt-line")
 	}
 	if !strings.HasPrefix(name, "refs/") || name == "refs/" {
 		return errors.New("must start with refs/")
 	}
-	if !strings.Contains(strings.TrimPrefix(name, "refs/"), "/") {
+	if !allowOneLevel && !strings.Contains(strings.TrimPrefix(name, "refs/"), "/") {
 		return errors.New("a ref directly under refs/ (one level)")
 	}
 	if strings.HasSuffix(name, "/") || strings.HasSuffix(name, ".") {
@@ -654,6 +661,13 @@ func CheckRefName(name string) error {
 	if strings.IndexFunc(name, func(r rune) bool { return unicode.Is(defaultIgnorable, r) }) >= 0 {
 		return errors.New("default-ignorable code point")
 	}
+	// Blanks, separators and format characters are not ignorable to a file
+	// system: "main<U+00A0>" is another file that reads as "main", and U+2028 and
+	// U+2029 break lines in a log. Zs, Zl, Zp, Cf, the braille blank and the
+	// object replacement character are refused.
+	if strings.IndexFunc(name, lookalikeBlank) >= 0 {
+		return errors.New("blank, separator or format code point")
+	}
 	for i := 0; i < len(name); i++ {
 		c := name[i]
 		switch c {
@@ -676,6 +690,12 @@ func CheckRefName(name string) error {
 	// The same rules on the FOLDED components, and the U+034F rule (see
 	// foldRefusal), last because it is the only step that allocates.
 	return foldRefusal(name)
+}
+
+// lookalikeBlank reports a Zs, Zl, Zp or Cf code point, U+2800 (braille blank)
+// or U+FFFC (object replacement character).
+func lookalikeBlank(r rune) bool {
+	return r == 0x2800 || r == 0xfffc || unicode.In(r, unicode.Zs, unicode.Zl, unicode.Zp, unicode.Cf)
 }
 
 // maxCheckedRefName bounds the name CheckRefName takes: the largest pkt-line
@@ -709,6 +729,20 @@ func badComponent(comp string) string {
 	return ""
 }
 
+// portDigit returns the byte length of the digit that opens s: 1 for '0'-'9',
+// 2 for a superscript one, two or three, 0 for anything else.
+func portDigit(s string) int {
+	switch {
+	case s == "":
+		return 0
+	case s[0] >= '0' && s[0] <= '9':
+		return 1
+	case strings.HasPrefix(s, "¹"), strings.HasPrefix(s, "²"), strings.HasPrefix(s, "³"):
+		return 2
+	}
+	return 0
+}
+
 // reservedDeviceName reports a component that starts with a reserved Windows
 // device name, as is_valid_win32_path reads it.
 func reservedDeviceName(comp string) bool {
@@ -728,16 +762,15 @@ func reservedDeviceName(comp string) bool {
 				n = 7
 			}
 		}
-	case strings.EqualFold(comp[:3], "com"):
-		if len(comp) < 4 || comp[3] < '1' || comp[3] > '9' {
+	case strings.EqualFold(comp[:3], "com"), strings.EqualFold(comp[:3], "lpt"):
+		// COM0-9 and LPT0-9, and the superscript digits U+00B9, U+00B2 and
+		// U+00B3 that Microsoft's naming documentation lists too (git lists
+		// COM1-9 and LPT0-9 only; COM0 and the superscripts go beyond git).
+		d := portDigit(comp[3:])
+		if d == 0 {
 			return false
 		}
-		n = 4
-	case strings.EqualFold(comp[:3], "lpt"):
-		if len(comp) < 4 || comp[3] < '0' || comp[3] > '9' {
-			return false
-		}
-		n = 4
+		n = 3 + d
 	default:
 		return false
 	}
