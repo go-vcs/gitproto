@@ -21,18 +21,29 @@ var ErrUnreferenced = errors.New("packfile: the pack carries an object no ref re
 // Call it before anything of the pack is kept, together with CheckConnectivity.
 //
 // The check's own tables (the adjacency map, the visited set, the stack) are
-// charged, before they are made, against the call's MaxLiveBytes in proportion
-// to what the pack holds, so the memory it takes follows the input and a push
-// whose tables would not fit is refused with ErrLimit, never answered partly.
+// charged, before they are made, to the push's own budget (the one Index
+// charged: what Index still holds, the types and links of the Result, counts
+// against the same MaxLiveBytes) in proportion to what the pack holds, and
+// given back when the check returns. The check runs under the push's deadline
+// (Index's start plus Limits.Timeout) whatever ctx says, and one at a time with
+// Walk and the other check (ErrBusy). A push whose tables would not fit is
+// refused with ErrLimit, never answered partly.
 func CheckReferenced(ctx context.Context, res *Result, tips []Tip) error {
+	ctx, release, err := res.begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
 	if err := res.alive(ctx); err != nil {
 		return err
 	}
-	b := res.connBudget()
+	b := res.ix.b
 	n, l := int64(len(res.Types)), int64(len(res.Links))
-	if err := b.chargeLive(n*(adjEntryBytes+visitedEntryBytes+2*idBytes) + l*2*idBytes); err != nil {
+	charged := n*(adjEntryBytes+visitedEntryBytes+2*idBytes) + l*2*idBytes
+	if err := b.chargeLive(charged); err != nil {
 		return err
 	}
+	defer b.releaseLive(charged) // the tables are garbage when the check returns
 	out := make(map[ID][]ID, len(res.Types))
 	for _, l := range res.Links {
 		if _, in := res.Types[l.To]; in {
@@ -82,21 +93,14 @@ const (
 	typeEntryBytes    = 48 // map[ID]Type
 )
 
-// connBudget is the account of one connectivity check: the call's
-// MaxLiveBytes (the defaults when the Result was not made by Index).
-func (r *Result) connBudget() *budget {
-	b := newBudget(r.lim.withDefaults())
-	if r.hooks != nil && r.hooks.budget != nil {
-		r.hooks.budget(b)
-	}
-	return b
-}
-
 // alive is the question "may the check go on?", asked at each of its loops; the
-// tests answer it themselves to cancel at one place in turn.
+// tests answer it themselves to cancel at one place in turn. ctx is the one
+// begin returned, bounded by the push's deadline.
 func (r *Result) alive(ctx context.Context) error {
-	if r.hooks != nil && r.hooks.alive != nil {
-		return r.hooks.alive()
+	if h := r.ix.hooks; h != nil && h.alive != nil {
+		if err := h.alive(); err != nil {
+			return err
+		}
 	}
 	return ctxError(ctx)
 }
@@ -126,14 +130,21 @@ type Tip struct {
 // ErrCorrupt. Lookups in st are made once per distinct id, so their number is
 // bounded by the pack's MaxLinks plus the tips.
 func CheckConnectivity(ctx context.Context, res *Result, st Store, tips []Tip) error {
+	ctx, release, err := res.begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
 	if err := res.alive(ctx); err != nil {
 		return err
 	}
 	// The store answers kept below are at most one per link and per tip: they
-	// are charged for that many before the table grows.
-	if err := res.connBudget().chargeLive((int64(len(res.Links)) + int64(len(tips))) * typeEntryBytes); err != nil {
+	// are charged for that many before the table grows, to the push's budget.
+	charged := (int64(len(res.Links)) + int64(len(tips))) * typeEntryBytes
+	if err := res.ix.b.chargeLive(charged); err != nil {
 		return err
 	}
+	defer res.ix.b.releaseLive(charged)
 	seen := map[ID]Type{} // store answers; 0 means absent
 	typeOf := func(id ID) (Type, bool, error) {
 		if t, ok := res.Types[id]; ok {

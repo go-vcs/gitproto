@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"runtime"
 	"testing"
+	"time"
 )
 
 // chainPack is n commits in a chain, each with its own tree and blob: 3n
@@ -29,18 +30,24 @@ func chainPack(n int) ([]byte, ID) {
 // charged.
 func connCharges(t *testing.T, res *Result, st Store, tips []Tip) (referenced, connectivity int64) {
 	t.Helper()
-	var got []*budget
-	res.hooks = &testHooks{budget: func(b *budget) { got = append(got, b) }}
+	// The checks charge the push's own budget (res.ix.b): the charge is what
+	// the watch seam sees, and it is given back when the check returns.
+	b := res.ix.b
+	var charge int64
+	b.watch = func(_, n int64) { charge = n }
+	defer func() { b.watch = nil }()
+	live := b.live
 	if err := CheckReferenced(context.Background(), res, tips); err != nil {
 		t.Fatalf("CheckReferenced refused an accepted push: %v", err)
 	}
+	referenced = charge
 	if err := CheckConnectivity(context.Background(), res, st, tips); err != nil {
 		t.Fatalf("CheckConnectivity refused an accepted push: %v", err)
 	}
-	if len(got) != 2 {
-		t.Fatalf("%d budgets made, want 2", len(got))
+	if b.live != live {
+		t.Fatalf("live bytes %d before the checks, %d after: the tables were not given back", live, b.live)
 	}
-	return got[0].live, got[1].live
+	return referenced, charge
 }
 
 // The charge follows the pack: twice the objects, twice the charge, and it is
@@ -87,15 +94,71 @@ func TestConnectivityRefusesWhenItsTablesDoNotFit(t *testing.T) {
 		"referenced":   {ref, func() error { return CheckReferenced(ctx, res, tips) }},
 		"connectivity": {conn, func() error { return CheckConnectivity(ctx, res, nil, tips) }},
 	}
+	// The limit is the push's: what Index still holds counts, so the checks fit
+	// at exactly live + charge (round 3, C1: each check had a fresh budget and
+	// could hold a full MaxLiveBytes on top of the push's).
+	b := res.ix.b
+	held := b.live
+	if held == 0 {
+		t.Fatal("Index left nothing charged: the Result's tables are not accounted")
+	}
 	for name, c := range check {
-		res.lim = Limits{MaxLiveBytes: c.charge}
+		b.maxLive = held + c.charge
 		if err := c.run(); err != nil {
 			t.Errorf("%s at its charge: %v", name, err)
 		}
-		res.lim = Limits{MaxLiveBytes: c.charge - 1}
+		b.maxLive = held + c.charge - 1
 		if err := c.run(); !errors.Is(err, ErrLimit) {
 			t.Errorf("%s one byte under its charge: %v", name, err)
 		}
+	}
+}
+
+// Round 3, C2: the checks run under the push's deadline (Limits.Timeout counted
+// from Index's start), whatever context they are given.
+func TestConnectivityChecksApplyTheTimeout(t *testing.T) {
+	pack, tip := chainPack(5)
+	res := mustIndex(t, pack, nil, Limits{Timeout: 100 * time.Millisecond})
+	tips := []Tip{{ID: tip, Want: Commit}}
+	ctx := context.Background()
+	if err := CheckReferenced(ctx, res, tips); err != nil {
+		t.Fatalf("inside the Timeout: %v", err)
+	}
+	time.Sleep(150 * time.Millisecond)
+	if err := CheckReferenced(ctx, res, tips); !errors.Is(err, ErrLimit) {
+		t.Errorf("CheckReferenced after the push's Timeout: %v, want ErrLimit", err)
+	}
+	if err := CheckConnectivity(ctx, res, nil, tips); !errors.Is(err, ErrLimit) {
+		t.Errorf("CheckConnectivity after the push's Timeout: %v, want ErrLimit", err)
+	}
+}
+
+// busyStore calls the check back from inside a store lookup.
+type busyStore struct {
+	mapStore
+	res  *Result
+	tips []Tip
+	err  error
+}
+
+func (s *busyStore) Type(ctx context.Context, id ID) (Type, bool, error) {
+	s.err = CheckReferenced(ctx, s.res, s.tips)
+	return s.mapStore.Type(ctx, id)
+}
+
+// Round 3, C1: the checks share the Result's account, so two at the same time
+// are refused rather than allowed to charge it unsynchronised.
+func TestConnectivityChecksAreOneAtATime(t *testing.T) {
+	pack, tip := chainPack(3)
+	res := mustIndex(t, pack, nil, Limits{})
+	st := &busyStore{mapStore: mapStore{}, res: res, tips: []Tip{{ID: tip, Want: Commit}}}
+	// A tip that is not in the pack makes the check ask the store.
+	_ = CheckConnectivity(context.Background(), res, st, []Tip{{ID: ID{1}}})
+	if !errors.Is(st.err, ErrBusy) {
+		t.Fatalf("a check started inside a check: %v, want ErrBusy", st.err)
+	}
+	if err := CheckReferenced(context.Background(), res, st.tips); err != nil {
+		t.Fatalf("the Result is not released after a check: %v", err)
 	}
 }
 
@@ -110,8 +173,10 @@ func TestConnectivityEveryChargeRefusalIsAnError(t *testing.T) {
 		"connectivity": func() error { return CheckConnectivity(ctx, res, nil, tips) },
 	} {
 		calls := 0
-		res.hooks = &testHooks{budget: func(b *budget) { b.inject = func() bool { calls++; return true } }}
-		if err := run(); !errors.Is(err, ErrLimit) || calls == 0 {
+		res.ix.b.inject = func() bool { calls++; return true }
+		err := run()
+		res.ix.b.inject = nil
+		if !errors.Is(err, ErrLimit) || calls == 0 {
 			t.Errorf("%s with every charge refused: err %v after %d charges", name, err, calls)
 		}
 	}
@@ -145,7 +210,7 @@ func TestConnectivityOfAThinPushIntoANonEmptyRepository(t *testing.T) {
 		t.Errorf("charges %d and %d", ref, conn)
 	}
 	// The same push refused under a budget one byte short of its charge.
-	res.lim = Limits{MaxLiveBytes: ref - 1}
+	res.ix.b.maxLive = res.ix.b.live + ref - 1
 	if err := CheckReferenced(context.Background(), res, tips); !errors.Is(err, ErrLimit) {
 		t.Errorf("thin push, budget short: %v", err)
 	}
@@ -164,7 +229,7 @@ func TestConnectivityEveryContextCheckIsHonoured(t *testing.T) {
 	}
 	for name, run := range runs {
 		count := &flakyCtx{Context: ctx}
-		res.hooks = &testHooks{alive: func() error { count.calls++; return nil }}
+		res.ix.hooks = &testHooks{alive: func() error { count.calls++; return nil }}
 		if err := run(); err != nil {
 			t.Fatalf("%s: the accepted push: %v", name, err)
 		}
@@ -173,7 +238,7 @@ func TestConnectivityEveryContextCheckIsHonoured(t *testing.T) {
 		}
 		for k := 1; k <= count.calls; k++ {
 			c := &flakyCtx{Context: ctx, k: k}
-			res.hooks = &testHooks{alive: c.Err}
+			res.ix.hooks = &testHooks{alive: c.Err}
 			if err := run(); !errors.Is(err, context.Canceled) {
 				t.Errorf("%s: cancelled at check %d of %d: %v", name, k, count.calls, err)
 			}

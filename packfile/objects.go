@@ -2,6 +2,7 @@ package packfile
 
 import (
 	"context"
+	"errors"
 )
 
 // Walk calls fn once for every object of the indexed pack (thin bases
@@ -11,25 +12,51 @@ import (
 // with. data is only valid during the call: fn must copy what it keeps. An
 // error from fn stops the walk and is returned.
 //
+// A Walk is part of the push that Index began: it draws on the SAME budget
+// (what it inflates and holds is charged to Index's MaxTotalBytes and
+// MaxLiveBytes, on top of what Index charged: size them for Index and the
+// walks that follow) and runs under the SAME deadline (Index's start plus
+// Limits.Timeout), whatever ctx says. There is no way to walk with a budget of
+// one's own: a fresh one per call let five walks deliver 47 MB beyond an
+// exhausted MaxTotalBytes. A Result is not for concurrent use; a call made
+// while another is running returns ErrBusy.
+//
 // This is the "stream in, verified objects out" form of the indexer: a
 // consumer that keeps objects in memory or in its own cache (rather than as a
 // pack and idx on disk) calls Index into a scratch directory, then Walk.
 func (r *Result) Walk(ctx context.Context, fn func(id ID, t Type, data []byte) error) error {
+	ctx, release, err := r.begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
 	f, err := openPack(r.PackPath)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
 	v := *r.ix
-	// The tables belong to the Result and were charged by Index; this walk is
-	// its own call, with a budget of its own for what it inflates and holds.
-	v.ctx, v.f, v.visit, v.zr, v.br, v.b = ctx, f, fn, nil, nil, newBudget(v.lim)
+	v.ctx, v.f, v.visit, v.zr, v.br, v.stack = ctx, f, fn, nil, nil, nil
 	return v.replay(fn)
+}
+
+// begin takes the Result for one call: it refuses a second at the same time,
+// and bounds ctx by the push's deadline. release gives both back.
+func (r *Result) begin(ctx context.Context) (context.Context, func(), error) {
+	if r.ix == nil {
+		return nil, nil, errors.New("packfile: Result not made by Index")
+	}
+	if !r.busy.CompareAndSwap(false, true) {
+		return nil, nil, ErrBusy
+	}
+	ctx, cancel := context.WithDeadline(ctx, r.ix.deadline)
+	return ctx, func() { cancel(); r.busy.Store(false) }, nil
 }
 
 // replay calls fn for every object of the entry table, deltas resolved, from
 // the pack file ix.f.
 func (v *indexer) replay(fn func(id ID, t Type, data []byte) error) error {
+	defer v.releaseStack()
 	for i := range v.ents {
 		if v.ents[i].delta != 0 {
 			continue
@@ -44,7 +71,7 @@ func (v *indexer) replay(fn func(id ID, t Type, data []byte) error) error {
 		if err := fn(v.ents[i].id, v.ents[i].typ, data); err != nil {
 			return err
 		}
-		if err := v.walk(int32(i), v.ents[i].typ, data, 0); err != nil {
+		if err := v.walk(int32(i), v.ents[i].typ, data); err != nil {
 			return err
 		}
 	}

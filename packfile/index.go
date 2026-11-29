@@ -15,6 +15,8 @@ import (
 	"io"
 	"os"
 	"sort"
+	"sync/atomic"
+	"time"
 	"unsafe"
 )
 
@@ -40,9 +42,15 @@ type Result struct {
 	// Bytes is the size of the pack stream that was read.
 	Bytes int64
 
-	ix    *indexer // the entry table, for Objects
-	lim   Limits   // the call's limits (defaults filled): the checks below are charged to them
-	hooks *testHooks
+	// ix is the indexer that made the Result: its tables, and the budget and
+	// deadline of the push, which Walk and the connectivity checks draw on.
+	// There is no way to make a Result with a budget of its own.
+	ix *indexer
+	// busy is set while Walk or a connectivity check uses the budget and the
+	// tables: a Result is not for concurrent use, and a second use at the
+	// same time is refused (ErrBusy) rather than allowed to share the account
+	// unsynchronised.
+	busy atomic.Bool
 }
 
 // Has reports whether id is an object of the pack.
@@ -91,7 +99,13 @@ type indexer struct {
 	declared int64 // the sum of the delta results the headers announce
 	reserved int64 // charged for finish, per entry
 	links    []Link
-	scratch  []byte // an object being checked; its capacity is charged
+	scratch  []byte  // an object being checked; its capacity is charged
+	stack    []frame // the resolver's explicit stack; its capacity is charged
+
+	// deadline is when the push ends: Index's start plus Limits.Timeout (or
+	// the caller's own deadline when it is sooner). Result.Walk and the
+	// connectivity checks run under it.
+	deadline time.Time
 
 	visit func(id ID, t Type, data []byte) error // Result.Objects replay only
 
@@ -137,10 +151,12 @@ type testHooks struct {
 // ErrMissingBase.
 //
 // The timeout and the context end a read of src that blocks, as far as src
-// allows: a src with SetReadDeadline (a net.Conn) has its deadline set to the
-// context's and moved to the past on cancellation, and is left with NO read
-// deadline when Index returns (the previous one cannot be read back: re-arm
-// yours); otherwise a src with Close (an io.PipeReader, a file) is CLOSED when
+// allows: a src with SetReadDeadline (a net.Conn) keeps the caller's read
+// deadline, which is never touched while the context lives (an idle deadline
+// of the caller's is an idle deadline of the call) and is what it was when
+// Index returns; when the context ends the deadline is moved to the past to
+// wake a blocked read, and cleared when Index returns (the caller's cannot be
+// read back, and that call has failed: re-arm yours); otherwise a src with Close (an io.PipeReader, a file) is CLOSED when
 // the context ends; a plain io.Reader cannot be interrupted, so it is only
 // checked between reads, and a Read that never returns never lets Index
 // return. Index starts no goroutine of its own that outlives it.
@@ -167,6 +183,7 @@ func indexWith(ctx context.Context, src io.Reader, dir string, st Store, lim Lim
 		}
 	}()
 	ix := &indexer{ctx: ctx, lim: lim, st: st, f: f, b: newBudget(lim), hooks: hooks}
+	ix.deadline, _ = ctx.Deadline() // always set: Timeout was applied above
 	if hooks != nil && hooks.budget != nil {
 		hooks.budget(ix.b)
 	}
@@ -175,6 +192,11 @@ func indexWith(ctx context.Context, src io.Reader, dir string, st Store, lim Lim
 	defer undo()
 	s := newStream(csrc, f, sum, lim.MaxPackBytes)
 	if err := ix.readPack(s, sum); err != nil {
+		return nil, err
+	}
+	// The received stream is in the quarantine file: it is the first charge
+	// against MaxQuarantineBytes, the thin bases appended later are the rest.
+	if err := ix.b.chargeDisk(s.read); err != nil {
 		return nil, err
 	}
 	// Pass one is over: its scratch buffer is released.
@@ -188,6 +210,12 @@ func indexWith(ctx context.Context, src io.Reader, dir string, st Store, lim Lim
 		return nil, err
 	}
 	if err := ix.compareWithStore(); err != nil {
+		return nil, err
+	}
+	// A deadline that passed while the last object was being read or checked
+	// is an error as well: the checks between objects never see it, and a
+	// pack that overran its Timeout must not be accepted.
+	if err := ix.aliveCheck(); err != nil {
 		return nil, err
 	}
 	return ix.finish(dir, s.read, want)
@@ -276,6 +304,7 @@ func (ix *indexer) compareWithStore() error {
 	}
 	v := *ix // the replay shares the budget: its work is this call's work
 	v.zr = nil
+	v.stack = nil // its own stack, charged and released by replay
 	same := func(id ID, t Type, data []byte) error {
 		i, ok := ix.ids.get(ix.ents, id)
 		if !ok || ix.ents[i].stType == 0 {
@@ -633,7 +662,7 @@ func (ix *indexer) hashEntry(zr io.Reader, e *entry) error {
 // budget).
 func (ix *indexer) check(id ID, t Type, data []byte) error {
 	n := len(ix.links)
-	s := &linkSink{b: ix.b, links: ix.links, max: ix.lim.MaxLinks}
+	s := &linkSink{b: ix.b, links: ix.links, max: ix.lim.MaxLinks, alive: ix.aliveCheck}
 	err := parseInto(t, data, s)
 	if err != nil {
 		ix.links = s.links[:n] // the links of a refused object are dropped
@@ -716,14 +745,31 @@ func (ix *indexer) nextKid(it *kidIter) int32 {
 // walk resolves every delta that depends on entry i, whose content is data.
 // It owns data: it is released (accounted) before the last child is entered,
 // so a chain holds two buffers, not its depth.
-func (ix *indexer) walk(i int32, typ Type, data []byte, depth int) error {
-	it := ix.kids(i)
-	for ix.hasNext(&it) {
-		k := ix.nextKid(&it)
+//
+// It is iterative: one frame per delta level on ix.stack, whose capacity is
+// charged to the budget like any table (a recursive walk used about 250 bytes
+// of goroutine stack per level, 1 MiB at the default depth of 4095, which
+// nothing charged and which grew linearly with MaxDeltaDepth).
+func (ix *indexer) walk(i int32, typ Type, data []byte) error {
+	var err error
+	if ix.stack, err = growTo(ix.b, ix.stack[:0], 1); err != nil {
+		return err
+	}
+	ix.stack = append(ix.stack, frame{it: ix.kids(i), data: data})
+	for len(ix.stack) > 0 {
+		top := len(ix.stack) - 1
+		f := &ix.stack[top]
+		if !ix.hasNext(&f.it) {
+			ix.b.releaseLive(int64(len(f.data)))
+			f.data = nil
+			ix.stack = ix.stack[:top]
+			continue
+		}
+		k := ix.nextKid(&f.it)
 		if err := ix.aliveCheck(); err != nil {
 			return err
 		}
-		if depth+1 > ix.lim.MaxDeltaDepth {
+		if len(ix.stack) > ix.lim.MaxDeltaDepth { // this level is the child's parent: depth+1
 			return limitErr("delta chain deeper than %d", ix.lim.MaxDeltaDepth)
 		}
 		d, err := ix.whole(k) // a delta's payload is inflated like any entry
@@ -737,14 +783,14 @@ func (ix *indexer) walk(i int32, typ Type, data []byte, depth int) error {
 		if err := ix.b.chargeInflated(rs); err != nil {
 			return err
 		}
-		res, err := ApplyDelta(data, d, int(rs))
+		res, err := ApplyDelta(f.data, d, int(rs))
 		ix.b.releaseLive(int64(len(d)))
 		if err != nil {
 			return err
 		}
 		e := &ix.ents[k]
 		if ix.visit != nil {
-			// Replay over an indexed pack (Result.Objects): ids and types
+			// Replay over an indexed pack (Result.Walk): ids and types
 			// are known and were checked.
 			if err := ix.visit(e.id, typ, res); err != nil {
 				return err
@@ -763,22 +809,36 @@ func (ix *indexer) walk(i int32, typ Type, data []byte, depth int) error {
 				return err
 			}
 		}
-		if !ix.hasNext(&it) {
-			ix.b.releaseLive(int64(len(data)))
-			data = nil
+		if !ix.hasNext(&f.it) {
+			ix.b.releaseLive(int64(len(f.data)))
+			f.data = nil
 		}
-		if err := ix.walk(k, typ, res, depth+1); err != nil {
+		// The child's frame: its capacity is charged before it is stored.
+		if ix.stack, err = growTo(ix.b, ix.stack, len(ix.stack)+1); err != nil {
 			return err
 		}
+		ix.stack = append(ix.stack, frame{it: ix.kids(k), data: res})
 	}
-	ix.b.releaseLive(int64(len(data)))
 	return nil
+}
+
+// frame is one level of walk: the delta children still to be applied to data.
+type frame struct {
+	it   kidIter
+	data []byte
+}
+
+// releaseStack gives back what the resolver's stack was charged.
+func (ix *indexer) releaseStack() {
+	ix.b.releaseLive(int64(cap(ix.stack)) * int64(unsafe.Sizeof(frame{})))
+	ix.stack = nil
 }
 
 // resolve resolves every delta: those whose base is in the pack first, then
 // those whose base is in the store (thin pack), whose bases are appended to
 // the pack by finish.
 func (ix *indexer) resolve() error {
+	defer ix.releaseStack()
 	n := int32(len(ix.ents))
 	for i := int32(0); i < n; i++ {
 		e := &ix.ents[i]
@@ -792,7 +852,7 @@ func (ix *indexer) resolve() error {
 		if err != nil {
 			return err
 		}
-		if err := ix.walk(i, e.typ, data, 0); err != nil {
+		if err := ix.walk(i, e.typ, data); err != nil {
 			return err
 		}
 	}
@@ -846,7 +906,7 @@ func (ix *indexer) resolve() error {
 			if err != nil {
 				return err
 			}
-			if err := ix.walk(idx, typ, data, 0); err != nil {
+			if err := ix.walk(idx, typ, data); err != nil {
 				return err
 			}
 			progress = true
@@ -869,9 +929,15 @@ func (ix *indexer) resolve() error {
 type offsetWriter struct {
 	f   io.WriterAt
 	off int64
+	b   *budget // when set, every write is charged to the quarantine first
 }
 
 func (w *offsetWriter) Write(p []byte) (int, error) {
+	if w.b != nil {
+		if err := w.b.chargeDisk(int64(len(p))); err != nil {
+			return 0, err
+		}
+	}
 	n, err := w.f.WriteAt(p, w.off)
 	w.off += int64(n)
 	return n, err
@@ -918,7 +984,9 @@ func (ix *indexer) appendBase(id ID, typ Type, data []byte) (int32, error) {
 	hdr = append(hdr, c)
 	off := ix.appendAt
 	crc := crc32.NewIEEE()
-	ow := &offsetWriter{f: ix.f, off: off}
+	// The bytes of the base go to the quarantine file and are charged to
+	// MaxQuarantineBytes before each write (a 768-byte thin pack wrote 67 MB).
+	ow := &offsetWriter{f: ix.f, off: off, b: ix.b}
 	bw := bufio.NewWriterSize(io.MultiWriter(ow, crc), 32<<10)
 	bw.Write(hdr)
 	zw, err := zlib.NewWriterLevel(bw, flate.BestSpeed)

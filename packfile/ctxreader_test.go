@@ -135,17 +135,55 @@ func (d *deadlineSpy) last() (time.Time, bool) {
 	return d.dl[len(d.dl)-1], true
 }
 
-func TestReadDeadlineIsClearedOnReturn(t *testing.T) {
+// The caller's read deadline is never touched while the context lives, and is
+// what it was when the call returns (round 3, F4: it was replaced by the
+// context's and cleared at the end).
+func TestCallersReadDeadlineIsLeftAlone(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
 	defer cancel()
 	spy := &deadlineSpy{Reader: eofReader{}}
 	_, undo := withContext(ctx, spy)
-	if dl, ok := spy.last(); !ok || dl.IsZero() {
-		t.Fatalf("the context's deadline was not set on the source: %v %v", dl, ok)
-	}
 	undo()
-	if dl, ok := spy.last(); !ok || !dl.IsZero() {
-		t.Fatalf("the read deadline was left at %v after the call, want cleared", dl)
+	if dl, ok := spy.last(); ok {
+		t.Fatalf("the source's read deadline was set to %v: it is the caller's", dl)
+	}
+}
+
+// F4 over a real conn: the caller's idle deadline ends a stalled call (it is
+// not the Timeout), and survives a call that succeeds.
+func TestCallersIdleDeadlineSurvivesIndex(t *testing.T) {
+	pack := buildPack(pobj{typ: 3, data: []byte("hello")})
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+	go c2.Write(pack[:14])
+	c1.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+	start := time.Now()
+	_, err := Index(context.Background(), c1, t.TempDir(), nil, Limits{Timeout: 30 * time.Second})
+	var te interface{ Timeout() bool }
+	if !errors.As(err, &te) || !te.Timeout() || errors.Is(err, ErrLimit) {
+		t.Fatalf("stalled client: err = %v, want the caller's own read timeout", err)
+	}
+	if el := time.Since(start); el > 5*time.Second {
+		t.Fatalf("returned after %v: the caller's 300ms idle deadline was ignored", el)
+	}
+
+	// A call that succeeds leaves the deadline armed.
+	d1, d2 := net.Pipe()
+	defer d1.Close()
+	defer d2.Close()
+	go d2.Write(pack)
+	d1.SetReadDeadline(time.Now().Add(400 * time.Millisecond))
+	if _, err := Index(context.Background(), d1, t.TempDir(), nil, Limits{}); err != nil {
+		t.Fatal(err)
+	}
+	start = time.Now()
+	_, err = d1.Read(make([]byte, 1))
+	if !errors.As(err, &te) || !te.Timeout() {
+		t.Fatalf("read after Index: %v, want the caller's timeout", err)
+	}
+	if el := time.Since(start); el > 2*time.Second {
+		t.Fatalf("read returned after %v: the caller's deadline was cleared", el)
 	}
 }
 

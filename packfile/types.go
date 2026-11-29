@@ -78,6 +78,9 @@ var (
 	ErrCorrupt = errors.New("packfile: corrupt pack")
 	// ErrMissingBase: a delta's base is neither in the pack nor in the store.
 	ErrMissingBase = errors.New("packfile: unresolved delta base")
+	// ErrBusy: a Result is in use by another call (Walk, a connectivity
+	// check): they share the push's budget, which is not for concurrent use.
+	ErrBusy = errors.New("packfile: result in use by another call")
 )
 
 func limitErr(format string, a ...any) error {
@@ -106,13 +109,21 @@ type Limits struct {
 	MaxDeltaDepth int
 	// MaxLiveBytes bounds what one call holds in memory at once, in bytes:
 	// the entry, id, link and index tables, the scratch buffer, delta
-	// streams, delta results and bases. A fixed overhead of under 1 MiB (the
-	// stream buffer, the inflater) is on top of it.
+	// streams, delta results and bases, and the resolver's stack, one frame
+	// per delta level). A fixed overhead of under 1 MiB (the stream buffer
+	// and the inflater's window) is on top of it.
 	MaxLiveBytes int64
 	// MaxLinks bounds the references (tree entries, parents, tag targets)
 	// collected for the connectivity check.
 	MaxLinks int
-	// Timeout bounds the whole call, on top of the context's deadline.
+	// MaxQuarantineBytes bounds what the call writes to its directory: the
+	// pack as received plus the thin bases appended to it (a few bytes of
+	// delta can name a base of any size in the store, and the base is written
+	// whole). The default is twice MaxPackBytes.
+	MaxQuarantineBytes int64
+	// Timeout bounds the whole call, on top of the context's deadline. It is
+	// the deadline of the push: Result.Walk and the connectivity checks run
+	// under the same one, which starts when Index starts.
 	Timeout time.Duration
 }
 
@@ -173,6 +184,9 @@ func (l Limits) withDefaults() Limits {
 	if l.MaxLinks == 0 {
 		l.MaxLinks = d.MaxLinks
 	}
+	if l.MaxQuarantineBytes == 0 {
+		l.MaxQuarantineBytes = mulSat(l.MaxPackBytes, 2)
+	}
 	if l.Timeout == 0 {
 		l.Timeout = d.Timeout
 	}
@@ -183,7 +197,7 @@ func (l Limits) withDefaults() Limits {
 // are held in 32 bits).
 func (l Limits) Validate() error {
 	if l.MaxObjects < 0 || l.MaxPackBytes < 0 || l.MaxObjectBytes < 0 || l.MaxTotalBytes < 0 ||
-		l.MaxDeltaDepth < 0 || l.MaxLiveBytes < 0 || l.MaxLinks < 0 || l.Timeout < 0 {
+		l.MaxDeltaDepth < 0 || l.MaxLiveBytes < 0 || l.MaxLinks < 0 || l.MaxQuarantineBytes < 0 || l.Timeout < 0 {
 		return errors.New("packfile: negative limit")
 	}
 	if int64(l.MaxObjectBytes) > math.MaxInt32 {

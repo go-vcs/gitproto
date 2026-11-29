@@ -256,6 +256,7 @@ func validIdent(b []byte) bool {
 func parseTree(b []byte, s *linkSink) error {
 	var prev []byte
 	var prevDir bool
+	defer s.releaseCands()
 	for len(b) > 0 {
 		sp := bytes.IndexByte(b, ' ')
 		if sp < 0 {
@@ -283,15 +284,24 @@ func parseTree(b []byte, s *linkSink) error {
 		default:
 			return corrupt("tree: bad mode %q", clipBytes(mode))
 		}
+		// The name checks read the name a few times: that work is charged and
+		// the deadline is looked at, before they run.
+		if err := s.scan(len(name)); err != nil {
+			return err
+		}
 		// No copy: a name may be as long as the object, and is only read.
 		if why := forbiddenTreeName(bstr(name), string(mode)); why != "" {
 			return corrupt("tree: %s: %q", why, clipBytes(name))
 		}
 		if prev != nil {
-			if c := compareTreeNames(prev, prevDir, name, isDir); c >= 0 {
-				if c == 0 {
-					return corrupt("tree: duplicate entry %q", clipBytes(name))
-				}
+			v, err := s.verifyOrdered(prev, prevDir, name, isDir)
+			if err != nil {
+				return err
+			}
+			switch v {
+			case treeHasDups:
+				return corrupt("tree: duplicate entry %q", clipBytes(name))
+			case treeUnordered:
 				return corrupt("tree: entries not sorted at %q", clipBytes(name))
 			}
 		}
@@ -321,30 +331,88 @@ func bstr(b []byte) string {
 	return unsafe.String(&b[0], len(b))
 }
 
-// compareTreeNames orders entries as git does: bytewise, a directory's name
-// being followed by an implicit '/'. It returns 0 for equal names whatever
-// their kind (a file and a directory of the same name are duplicates).
-func compareTreeNames(a []byte, aDir bool, b []byte, bDir bool) int {
-	if bytes.Equal(a, b) {
-		return 0
+const (
+	treeUnordered = -1
+	treeHasDups   = -2
+)
+
+func lessThanSlash(c byte) bool { return c > 0 && c < '/' }
+
+// verifyOrdered is fsck.c's verify_ordered, ported line for line (git/git
+// fsck.c, "static int verify_ordered"): entries are ordered bytewise with a
+// directory's name followed by an implicit '/', and a file and a directory of
+// the same name are duplicates even when they are not adjacent in that order
+// ("foo", "foo.bar", "foo/"): the non-directory candidates (a name followed by
+// a character below '/') are kept on a stack, and a directory is checked
+// against it. It returns 0, treeUnordered or treeHasDups.
+func (s *linkSink) verifyOrdered(n1 []byte, d1 bool, n2 []byte, d2 bool) (int, error) {
+	n := min(len(n1), len(n2))
+	if c := bytes.Compare(n1[:n], n2[:n]); c < 0 {
+		return 0, nil
+	} else if c > 0 {
+		return treeUnordered, nil
 	}
-	n := min(len(a), len(b))
-	if c := bytes.Compare(a[:n], b[:n]); c != 0 {
-		return c
+	// The first n bytes are the same: order the next one, a NUL (the end of
+	// the name) being a '/' for a directory.
+	var c1, c2 byte
+	if len(n1) > n {
+		c1 = n1[n]
 	}
-	var ca, cb byte
-	if len(a) > n {
-		ca = a[n]
-	} else if aDir {
-		ca = '/'
+	if len(n2) > n {
+		c2 = n2[n]
 	}
-	if len(b) > n {
-		cb = b[n]
-	} else if bDir {
-		cb = '/'
+	if c1 == 0 && c2 == 0 {
+		return treeHasDups, nil
 	}
-	if ca < cb {
-		return -1
+	if c1 == 0 && d1 {
+		c1 = '/'
 	}
-	return 1
+	if c2 == 0 && d2 {
+		c2 = '/'
+	}
+	if c1 == 0 && lessThanSlash(c2) {
+		if err := s.pushCand(n1); err != nil {
+			return 0, err
+		}
+	} else if c2 == '/' && lessThanSlash(c1) {
+		for len(s.cands) > 0 {
+			f := s.cands[len(s.cands)-1]
+			s.cands = s.cands[:len(s.cands)-1]
+			rest, ok := bytes.CutPrefix(n2, f)
+			if !ok {
+				continue
+			}
+			if len(rest) == 0 {
+				return treeHasDups, nil
+			}
+			if lessThanSlash(rest[0]) {
+				s.cands = append(s.cands, f) // within the capacity just popped
+				break
+			}
+		}
+	}
+	if c1 < c2 {
+		return 0, nil
+	}
+	return treeUnordered, nil
+}
+
+// pushCand puts a name on the candidates' stack, charging the stack's growth.
+func (s *linkSink) pushCand(name []byte) error {
+	if s.b != nil && len(s.cands) == cap(s.cands) {
+		var err error
+		if s.cands, err = growTo(s.b, s.cands, len(s.cands)+1); err != nil {
+			return err
+		}
+	}
+	s.cands = append(s.cands, name)
+	return nil
+}
+
+// releaseCands gives back what the candidates' stack was charged.
+func (s *linkSink) releaseCands() {
+	if s.b != nil {
+		s.b.releaseLive(int64(cap(s.cands)) * int64(unsafe.Sizeof([]byte(nil))))
+	}
+	s.cands = nil
 }
