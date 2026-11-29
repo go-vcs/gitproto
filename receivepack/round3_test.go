@@ -24,6 +24,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"golang.org/x/text/cases"
 	"golang.org/x/text/unicode/norm"
 
 	"github.com/go-vcs/gitproto/pktline"
@@ -163,9 +164,21 @@ func TestFoldKeyRoundThreePairs(t *testing.T) {
 
 // TestFoldKeyCaseFoldingTxt: every C and F entry of CaseFolding.txt folds to
 // its mapping, in any normalisation form of either side.
+//
+// FoldKey folds with golang.org/x/text/cases, whose tables follow the Unicode
+// version of the toolchain (CI's Go 1.26.0 predates the code points that
+// Unicode 16 and 17 added, U+1C89, U+A7CB...): on a toolchain whose own
+// unicode.Version is not the file's, an entry the tables do not know (they leave
+// the code point as it is) is skipped and logged, never an entry they know.
 func TestFoldKeyCaseFoldingTxt(t *testing.T) {
+	const fileVersion = "17.0.0"
+	skipped := 0
 	for _, e := range caseFolding(t) {
 		if !utf8.ValidRune(e.code) {
+			continue
+		}
+		if unicode.Version != fileVersion && cases.Fold().String(string(e.code)) == string(e.code) {
+			skipped++
 			continue
 		}
 		want := FoldKey("refs/heads/x" + e.mapping + "y")
@@ -175,6 +188,7 @@ func TestFoldKeyCaseFoldingTxt(t *testing.T) {
 			}
 		}
 	}
+	t.Logf("toolchain Unicode %s: %d entries unknown to the tables, skipped", unicode.Version, skipped)
 }
 
 // TestFoldKeyGrowthIsThreefold holds the documented bound (a key is at most
