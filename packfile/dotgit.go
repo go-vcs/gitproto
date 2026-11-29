@@ -92,7 +92,29 @@ func at(name string, i int) byte {
 // isNTFSDotGit is is_ntfs_dotgit: ".git" or the short name "git~1", followed
 // by nothing but spaces and dots up to the end of the name or a '\', '/' or
 // ':' (an alternate data stream).
-func isNTFSDotGit(name string) bool {
+func isNTFSDotGit(name string) bool { return ntfsAnyComponent(name, isNTFSDotGitHead) }
+
+// ntfsAnyComponent applies f to name and to what follows each '\': Windows
+// reads a backslash as a directory separator, so "a\.git" names ".git" (git
+// restarts its check after every backslash; found by the differential test).
+// A '/' ends the name, as it does a tree entry's.
+func ntfsAnyComponent(name string, f func(string) bool) bool {
+	for {
+		if f(name) {
+			return true
+		}
+		i := strings.IndexByte(name, '\\')
+		if i < 0 {
+			return false
+		}
+		if j := strings.IndexByte(name, '/'); j >= 0 && j < i {
+			return false
+		}
+		name = name[i+1:]
+	}
+}
+
+func isNTFSDotGitHead(name string) bool {
 	i := 0
 	switch c := at(name, 0); {
 	case c == '.':
@@ -169,7 +191,7 @@ func isNTFSDotGeneric(name, dotName, shortPrefix string) bool {
 }
 
 func isNTFSDotGitmodules(name string) bool {
-	return isNTFSDotGeneric(name, "gitmodules", "gi7eba")
+	return ntfsAnyComponent(name, func(n string) bool { return isNTFSDotGeneric(n, "gitmodules", "gi7eba") })
 }
 
 // isDotGit reports the names git refuses as ".git" in a tree: its HFS+ and

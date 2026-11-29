@@ -74,7 +74,14 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with: { go-version-file: go.mod, check-latest: true, cache: true }
-      - run: GOMEMLIMIT=64MiB go test -count=1 -run 'Bomb' ./...
+      # GOMEMLIMIT is a soft target for the collector; ulimit -v is the hard
+      # wall: an allocation past 3 GiB of address space fails the test run
+      # instead of growing until the runner dies. Everything is compiled
+      # first, outside the limit.
+      - run: |
+          go test -count=1 -run '^$' ./...
+          ulimit -v 3145728
+          GOMEMLIMIT=64MiB go test -count=1 -run 'Bomb' ./...
 
   # Each fuzz target for 20 s; the committed corpus under testdata/fuzz is
   # always replayed by the test job.

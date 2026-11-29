@@ -51,6 +51,13 @@ func (c *ctxReader) Read(p []byte) (int, error) {
 		if cerr := ctxError(c.ctx); cerr != nil {
 			return n, cerr
 		}
+		// The source's deadline IS the context's, and the source's timer may
+		// fire a moment before the context's own: that timeout is the
+		// context's deadline, not an error of the source.
+		var te interface{ Timeout() bool }
+		if dl, ok := c.ctx.Deadline(); ok && errors.As(err, &te) && te.Timeout() && time.Until(dl) < 50*time.Millisecond {
+			return n, limitErr("timeout")
+		}
 	}
 	return n, err
 }

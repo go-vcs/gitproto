@@ -69,10 +69,13 @@ func objHeader(t Type, n int) []byte {
 // line; a tree with a malformed entry, a mode other than 100644, 100755,
 // 120000, 40000 or 160000, an empty name or one containing "/", the names
 // ".", ".." and ".git" (in any case, with the NTFS spellings "git~1", trailing
-// spaces or dots and ":stream", and the HFS+ spellings with ignorable code
-// points), a symbolic link named ".gitmodules" (same spellings), entries out
-// of git's order, or duplicate names. The content of a .gitmodules blob is
-// not checked.
+// spaces or dots, ":stream" and a '\' before the name, and the HFS+
+// spellings with ignorable code points), a symbolic link named ".gitmodules"
+// (same spellings, with the short names "gitmod~1" to "gitmod~4" and
+// "gi7eba~N"), entries out of git's order, or duplicate names. The spellings
+// are ported from git's is_hfs_dotgit and is_ntfs_dotgit, and a test runs
+// `git fsck --strict` on every one. The content of a .gitmodules blob is not
+// checked.
 func ParseObject(t Type, data []byte) ([]Link, error) {
 	return parseObject(t, data, math.MaxInt)
 }
