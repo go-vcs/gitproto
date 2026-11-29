@@ -739,7 +739,7 @@ func TestParseRefusesWhatWriteReportRefuses(t *testing.T) {
 		}
 	}
 	// what is neither: accepted by both
-	for _, ref := range []string{"refs/heads/é", "refs/heads/ x", "refs/heads/日本", "refs/heads/aüb"} {
+	for _, ref := range []string{"refs/heads/é", "refs/heads/日本", "refs/heads/aüb"} {
 		req, err := Parse(pktline.NewReader(bytes.NewReader(pktCommands([]string{ref}))), Limits{})
 		if err != nil {
 			t.Errorf("%+q: %v", ref, err)

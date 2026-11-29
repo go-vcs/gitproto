@@ -67,7 +67,7 @@ func FuzzParse(f *testing.F) {
 		}
 		seen := map[string]bool{}
 		for _, c := range req.Commands {
-			if !validID(c.Old) || !validID(c.New) || CheckRefName(c.Ref) != nil || seen[c.Ref] || (c.Create() && c.Delete()) {
+			if !validID(c.Old) || !validID(c.New) || checkRefName(c.Ref, c.Delete()) != nil || seen[c.Ref] || (c.Create() && c.Delete()) {
 				t.Fatalf("accepted bad command %+v", c)
 			}
 			seen[c.Ref] = true
