@@ -6,8 +6,10 @@ package packfile
 import (
 	"bytes"
 	"context"
+	"crypto/sha1"
 	"encoding/binary"
 	"errors"
+	"hash"
 	"io"
 	"os/exec"
 	"runtime"
@@ -141,6 +143,111 @@ func TestCtxReaderErrors(t *testing.T) {
 	}
 	if n, err := r.Read(p); n != 0 || err != io.EOF {
 		t.Fatalf("n=%d err=%v", n, err)
+	}
+}
+
+// An ended context never reaches the source, and a source error that arrives
+// with the end of the context is reported as the context's, every time.
+func TestCtxReaderEndedContext(t *testing.T) {
+	var calls atomic.Int64
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	r := &ctxReader{ctx: ctx, r: readerFunc(func([]byte) (int, error) { calls.Add(1); return 0, io.EOF })}
+	for i := 0; i < 20; i++ {
+		if _, err := r.Read(make([]byte, 4)); !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v", err)
+		}
+	}
+	time.Sleep(10 * time.Millisecond)
+	if calls.Load() != 0 {
+		t.Fatalf("the source was read %d times after the context ended", calls.Load())
+	}
+	boom := errors.New("boom")
+	for i := 0; i < 50; i++ {
+		ctx2, cancel2 := context.WithCancel(context.Background())
+		r := &ctxReader{ctx: ctx2, r: readerFunc(func([]byte) (int, error) { cancel2(); return 0, boom })}
+		if _, err := r.Read(make([]byte, 4)); !errors.Is(err, context.Canceled) {
+			t.Fatalf("round %d: %v", i, err)
+		}
+	}
+}
+
+// ErrCollision is what a detected collision attack becomes.
+type collidingHash struct{ hash.Hash }
+
+func (collidingHash) CollisionResistantSum([]byte) ([]byte, bool) { return make([]byte, 20), true }
+
+func TestObjectIDCollision(t *testing.T) {
+	if _, err := objectID(collidingHash{sha1.New()}); !errors.Is(err, ErrCollision) {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+// A store that fails because the context ended reports the context.
+type cancelingStore struct {
+	mapStore
+	cancel     func()
+	onType     bool
+	typeCalled bool
+}
+
+func (c *cancelingStore) Type(ctx context.Context, id ID) (Type, bool, error) {
+	if c.onType {
+		c.cancel()
+		return 0, false, errBoom
+	}
+	return c.mapStore.Type(ctx, id)
+}
+
+func (c *cancelingStore) Read(ctx context.Context, id ID, max int) (Type, []byte, error) {
+	c.cancel()
+	return 0, nil, errBoom
+}
+
+func TestStoreFailureAfterContextEnds(t *testing.T) {
+	data := []byte("already stored")
+	pack := buildPack(pobj{typ: 3, data: data})
+	for _, onType := range []bool{true, false} {
+		ctx, cancel := context.WithCancel(context.Background())
+		st := &cancelingStore{mapStore: mapStore{}, cancel: cancel, onType: onType}
+		st.add(Blob, data)
+		_, err := Index(ctx, bytes.NewReader(pack), t.TempDir(), st, Limits{})
+		if !errors.Is(err, context.Canceled) || errors.Is(err, errBoom) {
+			t.Fatalf("onType %v: err = %v", onType, err)
+		}
+	}
+}
+
+// The context is checked between the store lookups, and the scratch buffer of
+// a parsed object counts against MaxLiveBytes.
+func TestStoreLoopChecksContext(t *testing.T) {
+	pack := buildPack(pobj{typ: 3, data: []byte("one")}, pobj{typ: 3, data: []byte("two")})
+	ctx, cancel := context.WithCancel(context.Background())
+	var calls int
+	st := &typeFunc{mapStore: mapStore{}, f: func() { calls++; cancel() }}
+	_, err := Index(ctx, bytes.NewReader(pack), t.TempDir(), st, Limits{})
+	if !errors.Is(err, context.Canceled) || calls != 1 {
+		t.Fatalf("err = %v after %d lookups", err, calls)
+	}
+}
+
+type typeFunc struct {
+	mapStore
+	f func()
+}
+
+func (s *typeFunc) Type(ctx context.Context, id ID) (Type, bool, error) {
+	s.f()
+	return s.mapStore.Type(ctx, id)
+}
+
+func TestScratchCountsAgainstLiveBound(t *testing.T) {
+	pack := buildPack(pobj{typ: 2, data: bigTree(100)})
+	if _, _, err := index(t, pack, nil, Limits{MaxLiveBytes: 2000}); !errors.Is(err, ErrLimit) {
+		t.Fatalf("err = %v", err)
+	}
+	if _, _, err := index(t, pack, nil, Limits{}); err != nil {
+		t.Fatal(err)
 	}
 }
 
