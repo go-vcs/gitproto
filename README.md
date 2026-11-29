@@ -100,6 +100,48 @@ dangling symbolic ref), and `Refs` is compared with `git for-each-ref` on nine; 
 `git index-pack --strict --fix-thin` and `git fsck`; `git clone` and
 `git fetch` run through the built binary.
 
+## Push (receive-pack), request side: `receivepack`
+
+`receivepack.Parse(pktline.NewReader(conn), limits)` reads the command list
+and the push options, and returns a plain `*Request` (commands, capabilities,
+push options, `WantsPack`) so a forge can decide policy BEFORE one byte of
+pack is read; the source is left on the first byte of the pack.
+`receivepack.WriteReport` writes `report-status` / `report-status-v2`
+(side-band-64k wrapped when negotiated); `Advertise` writes the v0 ref
+advertisement. Refused, each with a test: `shallow`, push certificates,
+`side-band` (small), unknown capabilities, `object-format` other than sha1,
+malformed ids, bad ref names (git-check-ref-format, plus C1 controls, U+FFFD and
+invalid UTF-8, which `WriteReport` cannot print), duplicate refs, bounds on
+commands, push options and request bytes. `MaxMemoryBytes` is finite by default
+(64 MiB) and charged before each allocation. `FoldKey` and
+`Request.FoldCollision` find refs that a folding file system (APFS, NTFS)
+stores as one file (canonical caseless match, Unicode D145, Unicode 17.0.0);
+`FoldCollision` uses the request's budget and deadline. The fold follows the
+Unicode tables of the Go toolchain that built the binary (`unicode.Version`), so
+`CheckRefName` fails closed: it refuses a ref name with a code point those
+tables leave unassigned (a Unicode 16 letter under Go 1.26, for instance), which
+could otherwise alias a protected name on a file system that knows it. It also
+refuses a name in which any normalisation of the fold holds a U+034F, in the
+input or inserted by x/text (UAX #15, Stream-Safe Text Format: it cuts a long
+run of marks and does not reorder across the cut, APFS does). It asks the
+normaliser itself, because its count also includes some starters (jamo, vowel
+signs, U+FF9E, compatibility decompositions, Hangul syllables).
+`CheckRefName` also applies the component rules to the FOLDED component
+(`main.LOCK` and `main.loc` + Kelvin sign are the lock file of `main` on APFS, so
+they are refused), refuses default-ignorable code points outright, the
+characters `"`, `<`, `>` and `|`, a component ending with `.`, the Windows
+device names (`nul`, `con`, `aux`, `prn`, `com1`-`com9`, `lpt0`-`lpt9`, `conin$`,
+`conout$`, with any extension, in any case: git's `is_valid_win32_path`,
+`compat/mingw.c`, under `core.protectNTFS`) and a name longer than 65520 bytes.
+`FoldKey` itself refuses nothing; call it on names that passed `CheckRefName`.
+A key depends on the toolchain's Unicode tables: never persist it, and check
+stored refs again with `CheckRefName`.
+`FoldCollision` refuses a `Request` that `Parse` did not make (it carries the
+budget and the deadline), and a deadline overrun is an error, in `Parse` and in
+`FoldCollision`, never a late answer. `FuzzParse` has a committed corpus;
+`TestRealGitPush` runs the real `git push` against a server built on the
+package. The pack side (index, delta resolution, bounds) is a separate package.
+
 ## Benchmark
 
 See [BENCHMARK.md](BENCHMARK.md).
@@ -113,7 +155,10 @@ Opened and used (git v2.47.0, `Documentation/`):
 - `gitprotocol-common` — pkt-line format, the 65520 / 65516 bounds, flush-pkt
   versus empty pkt-line;
 - `gitprotocol-pack` — side-band(-64k) framing of the packfile (lines 472–490);
-- `gitprotocol-capabilities` — `side-band-64k` (lines 135–168).
+- `gitprotocol-capabilities` — `side-band-64k` (lines 135–168);
+- `CaseFolding.txt` 17.0.0 (`receivepack/testdata/ucd`), The Unicode Standard
+  section 3.13 (D145, canonical caseless matching), UAX #15 (normalization
+  forms) — the fold of `receivepack.FoldKey`.
 
 Opened and used for reading refs without a process (`refs_files.go`):
 
@@ -141,6 +186,14 @@ file does not say whether it names a tag); git refuses to write a non-commit
 under `refs/heads/`, so those are taken as commits. Bounds, refused with an
 error: packed-refs 256 MiB, 8 KiB per line or loose file, a million refs, 64
 directory levels under `refs/`. `FuzzParsePackedRefs` covers the parser.
+
+Push, opened and used (git-scm.com/docs, read 2026-11-28): `gitprotocol-pack`
+(update-requests grammar, "packfile MUST NOT be sent if the only command is
+delete", push-options after the flush, `report-status` and
+`report-status-v2` grammars). The page does not say the report is wrapped in
+side-band; that is git's observed behaviour (the real client accepts our
+wrapped report in `TestRealGitPush`). `gitprotocol-capabilities` is the
+capability list.
 
 `gitprotocol-v2` also describes `shallow`, `filter`, `ref-in-want`,
 `sideband-all`, `packfile-uris`, `wait-for-done`, `object-info`, `bundle-uri`
