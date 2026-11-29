@@ -2,6 +2,7 @@ package packfile
 
 import (
 	"hash/maphash"
+	"math"
 	"unsafe"
 )
 
@@ -32,6 +33,11 @@ type budget struct {
 	maxDisk int64
 	disk    int64
 
+	// auto says which of the three limits above are caps that grow with recv,
+	// the bytes received so far (the stream's counter), not fixed numbers.
+	auto uint8
+	recv *int64
+
 	// watch is the tests' seam: it is called with the live bytes charged so
 	// far and the charge about to be accepted, on the caller's goroutine,
 	// before the allocation that charge pays for.
@@ -44,8 +50,58 @@ type budget struct {
 }
 
 // newBudget makes the account of one call (lim has its defaults filled).
+//
+// A limit the caller left at zero is not a constant: it is autoFloor plus a
+// multiple of the bytes RECEIVED so far (b.recv), computed at every charge and
+// capped by the formula of MaxPackBytes. A push of 158 bytes therefore has a
+// budget of a few megabytes, not of the gigabytes a 2 GiB MaxPackBytes would
+// allow; a limit the caller sets is exact and never changes. newBudget is
+// called only by indexWith (the one entry point); the tests make theirs there
+// too, through the hooks.
 func newBudget(lim Limits) *budget {
-	return &budget{maxLive: lim.MaxLiveBytes, maxInfl: lim.MaxTotalBytes, maxDisk: lim.MaxQuarantineBytes}
+	return &budget{
+		maxLive: lim.MaxLiveBytes, maxInfl: lim.MaxTotalBytes, maxDisk: lim.MaxQuarantineBytes,
+		auto: lim.auto,
+	}
+}
+
+// grown is floor + k*received, saturating, at most max.
+func (b *budget) grown(max int64, k int64) int64 {
+	var r int64
+	if b.recv != nil {
+		r = *b.recv
+	}
+	return min(max, satAdd(autoFloor, mulSat(r, k)))
+}
+
+func satAdd(a, b int64) int64 {
+	if a > math.MaxInt64-b {
+		return math.MaxInt64
+	}
+	return a + b
+}
+
+func (b *budget) liveLimit() int64 {
+	if b.auto&autoLive != 0 {
+		return b.grown(b.maxLive, autoLiveK)
+	}
+	return b.maxLive
+}
+
+func (b *budget) inflLimit() int64 {
+	if b.auto&autoTotal != 0 {
+		return b.grown(b.maxInfl, autoTotalK)
+	}
+	return b.maxInfl
+}
+
+// diskLimit counts the received stream itself (charged first) and then K
+// times it for the thin bases appended.
+func (b *budget) diskLimit() int64 {
+	if b.auto&autoDisk != 0 {
+		return b.grown(b.maxDisk, 1+autoDiskK)
+	}
+	return b.maxDisk
 }
 
 // chargeDisk accounts n bytes about to be written to the quarantine pack file.
@@ -53,8 +109,8 @@ func (b *budget) chargeDisk(n int64) error {
 	if n < 0 {
 		panic("packfile: negative charge")
 	}
-	if n > b.maxDisk-b.disk || b.inject != nil && b.inject() {
-		return limitErr("more than %d bytes written to the quarantine", b.maxDisk)
+	if lim := b.diskLimit(); n > lim-b.disk || b.inject != nil && b.inject() {
+		return limitErr("more than %d bytes written to the quarantine", lim)
 	}
 	b.disk += n
 	return nil
@@ -65,8 +121,8 @@ func (b *budget) chargeLive(n int64) error {
 	if n < 0 {
 		panic("packfile: negative charge")
 	}
-	if n > b.maxLive-b.live || b.inject != nil && b.inject() { // overflow-free
-		return limitErr("more than %d bytes held while resolving deltas", b.maxLive)
+	if lim := b.liveLimit(); n > lim-b.live || b.inject != nil && b.inject() { // overflow-free
+		return limitErr("more than %d bytes held while resolving deltas", lim)
 	}
 	if b.watch != nil {
 		b.watch(b.live, n)
@@ -86,8 +142,8 @@ func (b *budget) chargeInflated(n int64) error {
 	if n < 0 {
 		panic("packfile: negative charge")
 	}
-	if n > b.maxInfl-b.inflated || b.inject != nil && b.inject() {
-		return limitErr("objects total more than %d bytes", b.maxInfl)
+	if lim := b.inflLimit(); n > lim-b.inflated || b.inject != nil && b.inject() {
+		return limitErr("objects total more than %d bytes", lim)
 	}
 	b.inflated += n
 	return nil

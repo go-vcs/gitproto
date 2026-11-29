@@ -206,7 +206,7 @@ func walkPack(t *testing.T) (pack []byte, lim Limits) {
 		p.ofs(b, tag(k, 16))
 	}
 	pack = fastPack(p.objs)
-	gen := detRun(t, pack, nil, Limits{}, false)
+	gen := detRun(t, pack, nil, detGenLimits(Limits{}), false)
 	if gen.err != nil {
 		t.Fatal(gen.err)
 	}
@@ -236,7 +236,7 @@ func TestWalkDeadlineAndBusy(t *testing.T) {
 	pack, lim := walkPack(t)
 	lim.MaxTotalBytes *= 10
 	lim.MaxLiveBytes *= 10
-	lim.Timeout = 300 * time.Millisecond
+	lim.Timeout = 2 * time.Second // Index must finish well inside it, even under -race and load
 	res, err := Index(context.Background(), bytes.NewReader(pack), t.TempDir(), nil, lim)
 	if err != nil {
 		t.Fatal(err)
@@ -247,7 +247,7 @@ func TestWalkDeadlineAndBusy(t *testing.T) {
 		if first {
 			first = false
 			inner = res.Walk(context.Background(), func(ID, Type, []byte) error { return nil })
-			time.Sleep(500 * time.Millisecond)
+			time.Sleep(2500 * time.Millisecond)
 		}
 		return nil
 	})
@@ -336,15 +336,17 @@ func TestThinBasesAreChargedToTheQuarantine(t *testing.T) {
 	}
 	pack := fastPack(objs)
 	dir := t.TempDir()
-	_, err := Index(context.Background(), bytes.NewReader(pack), dir, st, Limits{MaxPackBytes: 1 << 20})
+	// At the DEFAULTS (round 4: this passed only with MaxPackBytes of 1 MiB, and
+	// a push of 158 bytes wrote 75.5 MB at the defaults).
+	_, err := Index(context.Background(), bytes.NewReader(pack), dir, st, Limits{})
 	if !errors.Is(err, ErrLimit) {
-		t.Fatalf("%d bytes received, 64 MiB of bases appended under MaxPackBytes 1 MiB: %v, want ErrLimit", len(pack), err)
+		t.Fatalf("%d bytes received, 64 MiB of bases appended at the defaults: %v, want ErrLimit", len(pack), err)
 	}
 	if ents, _ := os.ReadDir(dir); len(ents) != 0 {
 		t.Fatalf("%d files left in the quarantine", len(ents))
 	}
 	if _, err := Index(context.Background(), bytes.NewReader(pack), t.TempDir(), st,
-		Limits{MaxPackBytes: 1 << 20, MaxQuarantineBytes: 80 << 20}); err != nil {
+		Limits{MaxTotalBytes: 512 << 20, MaxLiveBytes: 64 << 20, MaxQuarantineBytes: 80 << 20}); err != nil {
 		t.Fatalf("with MaxQuarantineBytes raised: %v", err)
 	}
 	if err := (Limits{MaxQuarantineBytes: -1}).Validate(); err == nil {

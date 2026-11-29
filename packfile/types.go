@@ -103,7 +103,9 @@ type Limits struct {
 	MaxObjectBytes int
 	// MaxTotalBytes bounds the work of one call: every byte inflated (entries
 	// and delta streams, in both passes), every delta result produced and
-	// every thin base read from the store.
+	// every thin base read from the store, and every byte a Walk produces.
+	// Left at zero it is autoFloor plus 256 times the bytes received so far
+	// (never more than the formula of MaxPackBytes).
 	MaxTotalBytes int64
 	// MaxDeltaDepth bounds a delta chain.
 	MaxDeltaDepth int
@@ -111,7 +113,9 @@ type Limits struct {
 	// the entry, id, link and index tables, the scratch buffer, delta
 	// streams, delta results and bases, and the resolver's stack, one frame
 	// per delta level). A fixed overhead of under 1 MiB (the stream buffer
-	// and the inflater's window) is on top of it.
+	// and the inflater's window) is on top of it. Left at zero it is
+	// autoFloor plus 32 times the bytes received so far (never more than the
+	// formula of MaxPackBytes).
 	MaxLiveBytes int64
 	// MaxLinks bounds the references (tree entries, parents, tag targets)
 	// collected for the connectivity check.
@@ -119,12 +123,17 @@ type Limits struct {
 	// MaxQuarantineBytes bounds what the call writes to its directory: the
 	// pack as received plus the thin bases appended to it (a few bytes of
 	// delta can name a base of any size in the store, and the base is written
-	// whole). The default is twice MaxPackBytes.
+	// whole). Left at zero it is autoFloor plus 9 times the bytes received so
+	// far, at most twice MaxPackBytes; a thin base above that needs it set.
 	MaxQuarantineBytes int64
 	// Timeout bounds the whole call, on top of the context's deadline. It is
 	// the deadline of the push: Result.Walk and the connectivity checks run
 	// under the same one, which starts when Index starts.
 	Timeout time.Duration
+
+	// auto records which of the limits above were left at zero and so follow
+	// the bytes received (see autoFloor); withDefaults sets it.
+	auto uint8
 }
 
 // DefaultLimits are used for every zero field of Limits.
@@ -148,6 +157,50 @@ const (
 	liveDivisor      = 4
 	minTotalBytes    = 256 << 20
 	minLiveBytes     = 64 << 20
+)
+
+// A limit left at zero is a budget that grows with the bytes RECEIVED, computed
+// at every charge: autoFloor plus K times the bytes read so far, never more than
+// the formula of MaxPackBytes above (the most a pack of that size may use).
+// The constants, and where they come from:
+//
+//   - autoFloor, 8 MiB: the one constant that does not scale. It is what a push
+//     of a few hundred bytes may read from the repository, hold and write: a thin
+//     base (a few bytes of delta name a base of any size, and git's index-pack
+//     --fix-thin copies the whole base into the pack with no bound but the
+//     disk) above it is refused unless the caller sets MaxTotalBytes,
+//     MaxLiveBytes and MaxQuarantineBytes itself, which is the decision of
+//     whoever knows the repository.
+//   - autoTotalK, 256: real packs measured by TestCalibrateBudgetRatios (65 to
+//     705 MB, from this machine's clones) cost 1.6 to 28.4 times their size
+//     inflated by Index, and as much again by one Walk (26.3 for the worst),
+//     so 256 is 4.7 times the worst Index plus Walk of the sample, and a zlib
+//     bomb (about 1000:1) is still cut at a quarter of its ratio.
+//   - autoLiveK, 32: the peak held was 1.135 times the pack on real packs (one
+//     large object in a pack of 65 MB), 0.012 to 0.195 for the others, but the
+//     tables cost about 241 bytes per object whatever its size, and the smallest
+//     entry a pack can hold (an empty blob: a header byte and an 8-byte zlib
+//     stream) is 9 bytes, so 241/9 = 26.8 times the pack is the worst case (200,000
+//     tiny objects: 3.69 MB received, 48.2 MB peak, 13.1 times); 32 covers it.
+//   - autoDiskK, 8: on top of the pack itself, the quarantine gets 8 times the
+//     received bytes for appended bases (compressed in the pack, so a base the
+//     size of the push costs about its own size); more is refused as above.
+//
+// A single object that inflates to more than autoFloor + K times what was
+// received before its header is refused too (the charge is made before the
+// inflate): a legitimate 100 MiB zero-filled file needs explicit limits.
+const (
+	autoFloor  = 8 << 20
+	autoTotalK = 256
+	autoLiveK  = 32
+	autoDiskK  = 8
+)
+
+// The bits of Limits.auto.
+const (
+	autoTotal uint8 = 1 << iota
+	autoLive
+	autoDisk
 )
 
 // mulSat is a*k, saturating at MaxInt64.
@@ -174,18 +227,21 @@ func (l Limits) withDefaults() Limits {
 	// budgets, so a legitimate large pack is never refused by a fixed number.
 	if l.MaxTotalBytes == 0 {
 		l.MaxTotalBytes = max(minTotalBytes, mulSat(l.MaxPackBytes, totalPerPackByte))
+		l.auto |= autoTotal
 	}
 	if l.MaxDeltaDepth == 0 {
 		l.MaxDeltaDepth = d.MaxDeltaDepth
 	}
 	if l.MaxLiveBytes == 0 {
 		l.MaxLiveBytes = max(minLiveBytes, l.MaxPackBytes/liveDivisor)
+		l.auto |= autoLive
 	}
 	if l.MaxLinks == 0 {
 		l.MaxLinks = d.MaxLinks
 	}
 	if l.MaxQuarantineBytes == 0 {
 		l.MaxQuarantineBytes = mulSat(l.MaxPackBytes, 2)
+		l.auto |= autoDisk
 	}
 	if l.Timeout == 0 {
 		l.Timeout = d.Timeout
