@@ -98,14 +98,15 @@ func (d *deadlineSource) SetReadDeadline(t time.Time) error {
 	return nil
 }
 
-// A source with a read deadline is given the context's, and released from it.
+// A source with a read deadline keeps the caller's: a call that succeeds sets
+// and clears nothing.
 func TestSourceReadDeadline(t *testing.T) {
 	src := &deadlineSource{Reader: bytes.NewReader(buildPack(pobj{typ: 3, data: []byte("x")}))}
 	_, err := Index(context.Background(), src, t.TempDir(), nil, Limits{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if src.set.Load() != 1 || src.reset.Load() != 1 {
+	if src.set.Load() != 0 || src.reset.Load() != 0 {
 		t.Fatalf("deadline set %d, reset %d", src.set.Load(), src.reset.Load())
 	}
 }

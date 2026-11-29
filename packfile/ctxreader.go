@@ -51,13 +51,8 @@ func (c *ctxReader) Read(p []byte) (int, error) {
 		if cerr := ctxError(c.ctx); cerr != nil {
 			return n, cerr
 		}
-		// The source's deadline IS the context's, and the source's timer may
-		// fire a moment before the context's own: that timeout is the
-		// context's deadline, not an error of the source.
-		var te interface{ Timeout() bool }
-		if dl, ok := c.ctx.Deadline(); ok && errors.As(err, &te) && te.Timeout() && time.Until(dl) < 50*time.Millisecond {
-			return n, limitErr("timeout")
-		}
+		// Anything else is the source's own, including a read deadline the
+		// caller armed on it: that is the caller's idle timeout, not ours.
 	}
 	return n, err
 }
@@ -68,17 +63,18 @@ type readDeadliner interface{ SetReadDeadline(time.Time) error }
 // arrangement: it stops the wake-up, waits for it if it already started, and
 // clears the read deadline that was set on the source.
 //
-// The source's previous deadline cannot be read back (net.Conn has no getter),
-// so it is not restored: the deadline is left cleared, and a caller that had
-// one re-arms it after Index returns (documented on Index).
+// The source's own read deadline is never touched while ctx lives: the
+// caller's idle deadline keeps working during the call, and is exactly what it
+// was when the call returns. (It used to be replaced by ctx's deadline and
+// cleared at the end: an idle deadline of 300 ms became the whole call's
+// Timeout, and the caller's was lost.) The wake-up moves the deadline to the
+// past when ctx ends, which is the one case where the caller's deadline is
+// gone: it cannot be read back (net.Conn has no getter), so it is cleared and
+// the call has failed anyway.
 func withContext(ctx context.Context, r io.Reader) (io.Reader, func()) {
 	var wake func()
-	armed := false
 	switch s := r.(type) {
 	case readDeadliner:
-		if dl, ok := ctx.Deadline(); ok && s.SetReadDeadline(dl) == nil {
-			armed = true
-		}
 		wake = func() { _ = s.SetReadDeadline(time.Unix(1, 0)) }
 	case io.Closer:
 		wake = func() { _ = s.Close() }
@@ -92,12 +88,12 @@ func withContext(ctx context.Context, r io.Reader) (io.Reader, func()) {
 	stop := context.AfterFunc(ctx, func() { defer wg.Done(); wake() })
 	return cr, func() {
 		if stop() {
-			wg.Done() // never ran, never will
-		} else {
-			wg.Wait() // running or done: its goroutine ends with the wake
+			wg.Done() // never ran, never will: the caller's deadline is untouched
+			return
 		}
-		if d, ok := r.(readDeadliner); ok && (armed || ctx.Err() != nil) {
-			_ = d.SetReadDeadline(time.Time{})
+		wg.Wait() // running or done: its goroutine ends with the wake
+		if d, ok := r.(readDeadliner); ok {
+			_ = d.SetReadDeadline(time.Time{}) // the wake moved it to the past
 		}
 	}
 }

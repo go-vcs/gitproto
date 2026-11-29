@@ -74,6 +74,10 @@ func (ix *indexer) finish(dir string, read int64, sum ID) (*Result, error) {
 	for i := range ix.ents {
 		types[ix.ents[i].id] = ix.ents[i].typ
 	}
+	// The sort order and the idx are garbage now; what the Result keeps (the
+	// types map) stays charged, for the walks and checks that draw on this
+	// budget after Index.
+	ix.b.releaseLive(n*4 + idxSize(n, nbig))
 	return &Result{PackPath: base + ".pack", IdxPath: base + ".idx", Checksum: sum,
 		Objects: len(ix.ents), Appended: ix.appended, Types: types, Links: ix.links, Bytes: read, ix: ix}, nil
 }

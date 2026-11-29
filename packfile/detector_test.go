@@ -9,6 +9,7 @@ import (
 	"hash/adler32"
 	"io"
 	"runtime"
+	"sort"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -39,7 +40,26 @@ import (
 
 // detSlack is the fixed overhead that is not charged (the stream buffer, the
 // inflater, the sampler's own allocations), see Index.
-const detSlack = 2 << 20
+//
+// It is proportional to the shape (round 3, F8: a flat 2 MiB let a 1.5x
+// undercharge pass on two of the four shapes): a floor for the buffers that
+// are not charged (the stream buffer, the inflater), no more.
+//
+// The floor is measured: the accepted twins of the reproductions, which charge
+// 0.4 to 1.7 MB, held up to 417 KB beyond what they charged; 448 KB is that
+// plus a margin, and the 1.5x mutant of TestDetectorCatchesUndercharge is
+// caught on every shape under it.
+//
+// A call that charges under 1 MiB carries the same fixed overhead against a
+// smaller charge (the 2000-stream twin held 1.03 MB for 412 KB charged inside
+// the full suite), so it gets 768 KB; every shape of the mutant proof charges
+// more than 1 MiB.
+func detSlackFor(live int64) int64 {
+	if live < 1<<20 {
+		return 768 << 10
+	}
+	return 448 << 10
+}
 
 type measure struct {
 	err     error
@@ -79,28 +99,22 @@ func (s *askStore) Read(ctx context.Context, id ID, max int) (Type, []byte, erro
 
 // detRun indexes pack under lim and measures the call from outside.
 //
-// A sampled run is repeated (at most four times) while it reads above its
-// bounds, and the quietest run is kept: garbage allocated between a collection
-// and its reading only ever ADDS to a reading, so on a loaded machine the
-// minimum is the honest one, while an uncharged allocation is held in EVERY
-// run and survives the minimum (the mutant proofs show it).
+// A sampled run is made three times, always, and the MEDIAN by held heap is
+// the reading (round 3, F8: keeping the quietest of up to four, and only
+// re-running when over, hid an overrun behind one lucky run). One run disturbed
+// by load is outvoted; an uncharged allocation is held in every run and is in
+// the median.
 func detRun(t testing.TB, pack []byte, st Store, lim Limits, sample bool) measure {
 	t.Helper()
-	best := detRunOnce(t, pack, st, lim, sample)
 	if !sample {
-		return best
+		return detRunOnce(t, pack, st, lim, sample)
 	}
-	l := lim.withDefaults()
-	over := func(m measure) bool {
-		return m.heap > uint64(l.MaxLiveBytes)/10*11+detSlack || m.excess > int64(detSlack)+l.MaxLiveBytes/10
+	var ms [3]measure
+	for i := range ms {
+		ms[i] = detRunOnce(t, pack, st, lim, sample)
 	}
-	for i := 0; i < 3 && over(best); i++ {
-		m := detRunOnce(t, pack, st, lim, sample)
-		if m.heap < best.heap || (m.heap == best.heap && m.excess < best.excess) {
-			best = m
-		}
-	}
-	return best
+	sort.Slice(ms[:], func(a, b int) bool { return ms[a].heap < ms[b].heap })
+	return ms[1]
 }
 
 func detRunOnce(t testing.TB, pack []byte, st Store, lim Limits, sample bool) measure {
@@ -191,11 +205,8 @@ func detRunOnce(t testing.TB, pack []byte, st Store, lim Limits, sample bool) me
 func detCheck(t testing.TB, name string, m measure, lim Limits) {
 	t.Helper()
 	lim = lim.withDefaults()
-	if bound := uint64(lim.MaxLiveBytes)/10*11 + detSlack; m.heap > bound {
-		t.Errorf("%s: held %d bytes, MaxLiveBytes %d (bound %d): something is held and not charged", name, m.heap, lim.MaxLiveBytes, bound)
-	}
-	if bound := int64(detSlack) + lim.MaxLiveBytes/10; m.excess > bound {
-		t.Errorf("%s: %d bytes held beyond what was charged at a charge point (bound %d): an allocation nobody charged", name, m.excess, bound)
+	for _, v := range detHeldViolations(name, m, lim.MaxLiveBytes) {
+		t.Error(v)
 	}
 	if m.b.peakLive > lim.MaxLiveBytes {
 		t.Errorf("%s: charged %d live bytes past the limit %d", name, m.b.peakLive, lim.MaxLiveBytes)
@@ -206,6 +217,21 @@ func detCheck(t testing.TB, name string, m measure, lim Limits) {
 	if m.counted > m.b.inflated+4096 {
 		t.Errorf("%s: inflated %d bytes, charged %d: an inflate nobody charged", name, m.counted, m.b.inflated)
 	}
+}
+
+// detHeldViolations compares what a run held with what the budget claims to
+// have charged (live): the peak held heap, and the held-minus-charged seen at
+// charge points.
+func detHeldViolations(name string, m measure, live int64) []string {
+	var out []string
+	slack := detSlackFor(live)
+	if bound := uint64(live/10*11 + slack); m.heap > bound {
+		out = append(out, fmt.Sprintf("%s: held %d bytes, charged %d (bound %d): something is held and not charged", name, m.heap, live, bound))
+	}
+	if bound := slack + live/10; m.excess > bound {
+		out = append(out, fmt.Sprintf("%s: %d bytes held beyond what was charged at a charge point (bound %d): an allocation nobody charged", name, m.excess, bound))
+	}
+	return out
 }
 
 // ---- building packs fast: stored (uncompressed) zlib streams ---------------
@@ -390,6 +416,31 @@ func TestDetectorAcceptedPacks(t *testing.T) {
 		tight.MaxTotalBytes--
 		if m := detRun(t, s.pack, s.st, tight, false); !errors.Is(m.err, ErrLimit) {
 			t.Errorf("%s: one inflated byte less is not refused: %v", s.name, m.err)
+		}
+	}
+}
+
+// A budget that charges two thirds of what is held (a 1.5x undercharge) is
+// caught on EVERY shape, with the same bounds the accepted packs pass
+// (round 3, F8: two of the four shapes passed under the flat slack). The
+// mutant claims two thirds of the smaller of what the real budget charged and
+// what was held (some shapes are charged at twice what they hold: an
+// undercharge is measured against the heap, not against a conservative
+// charge).
+func TestDetectorCatchesUndercharge(t *testing.T) {
+	for _, s := range detShapes() {
+		gen := detRun(t, s.pack, s.st, Limits{}, false)
+		if gen.err != nil {
+			t.Fatalf("%s: %v", s.name, gen.err)
+		}
+		lim := Limits{MaxLiveBytes: gen.b.peakLive, MaxTotalBytes: gen.b.inflated}
+		m := detRun(t, s.pack, s.st, lim, true)
+		charged := min(gen.b.peakLive, int64(m.heap)) * 2 / 3
+		v := detHeldViolations(s.name, m, charged)
+		t.Logf("%s: held %d, charged %d (x2/3): heap ratio %.2f, %d violation(s)",
+			s.name, m.heap, charged, float64(m.heap)/float64(charged), len(v))
+		if len(v) == 0 {
+			t.Errorf("%s: a 1.5x undercharge passes the detector", s.name)
 		}
 	}
 }

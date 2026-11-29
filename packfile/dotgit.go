@@ -96,19 +96,26 @@ func isNTFSDotGit(name string) bool { return ntfsAnyComponent(name, isNTFSDotGit
 // reads a backslash as a directory separator, so "a\.git" names ".git" (git
 // restarts its check after every backslash; found by the differential test).
 // A '/' ends the name, as it does a tree entry's.
+//
+// One pass: the end of the name (its first '/') is found once, and the search
+// for the next backslash runs inside name[start:end] only, so the total work
+// is linear in len(name) (it was quadratic: a name of backslashes rescanned
+// the rest of itself for '/' after each one). f itself stops at the first
+// backslash, so every call reads its own component only.
 func ntfsAnyComponent(name string, f func(string) bool) bool {
-	for {
-		if f(name) {
+	end := strings.IndexByte(name, '/')
+	if end < 0 {
+		end = len(name)
+	}
+	for start := 0; ; {
+		if f(name[start:]) {
 			return true
 		}
-		i := strings.IndexByte(name, '\\')
+		i := strings.IndexByte(name[start:end], '\\')
 		if i < 0 {
 			return false
 		}
-		if j := strings.IndexByte(name, '/'); j >= 0 && j < i {
-			return false
-		}
-		name = name[i+1:]
+		start += i + 1
 	}
 }
 
