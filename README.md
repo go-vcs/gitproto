@@ -12,10 +12,16 @@ forge: it takes an `io.Reader`, an `io.Writer` and a `Repository`, so a forge
 can mount it on SSH and on smart HTTP. Part of [go-vcs](https://github.com/go-vcs),
 a light, secure Git forge.
 
-Status: **milestone 1**, released as v0.1.0 — serving `ls-refs` and `fetch`
-from an on-disk repository. No push, no shallow, no filters. A full clone takes
-0.93 to 0.96 of the time of `git upload-pack` (six interleaved runs on one
-reference repository, see [BENCHMARK.md](BENCHMARK.md)).
+Status: **v0.2.0** adds the `receivepack` package, the request side of a push:
+it parses the receive-pack command list and push options, checks ref names
+(`CheckRefName`), finds refs that a case-folding file system would store as one
+file (`FoldKey`, `Request.FoldCollision`) and writes the status report (see
+[Push](#push-receive-pack-request-side-receivepack)). The fetch side, released
+as v0.1.0, serves `ls-refs` and `fetch` from an on-disk repository; there is
+no shallow and no filters. A full clone takes 0.93 to 0.96 of the time of
+`git upload-pack` (six interleaved runs on one reference repository, v0.1.0,
+see [BENCHMARK.md](BENCHMARK.md)). You can try `receivepack` in the
+[browser playground](https://go-vcs.github.io/playground/).
 
 ## Use
 
@@ -194,7 +200,13 @@ they are refused), refuses default-ignorable code points outright, the
 characters `"`, `<`, `>` and `|`, a component ending with `.`, the Windows
 device names (`nul`, `con`, `aux`, `prn`, `com1`-`com9`, `lpt0`-`lpt9`, `conin$`,
 `conout$`, with any extension, in any case: git's `is_valid_win32_path`,
-`compat/mingw.c`, under `core.protectNTFS`) and a name longer than 65520 bytes.
+`compat/mingw.c`, under `core.protectNTFS`; plus `com0` and the superscript
+digits of `com`/`lpt`, which Microsoft's naming documentation lists and git
+does not), every blank, separator and format code point (Zs, Zl, Zp, Cf, U+2800,
+U+FFFC) and a name longer than 65520 bytes. `Parse` allows a one-level name
+(`refs/stash`) on a delete only, as git's `receive-pack.c` does (`update()`:
+`check_refname_format(name + 5, is_null_oid(new_oid) ? REFNAME_ALLOW_ONELEVEL : 0)`);
+`CheckRefName` itself still refuses it.
 `FoldKey` itself refuses nothing; call it on names that passed `CheckRefName`.
 A key depends on the toolchain's Unicode tables: never persist it, and check
 stored refs again with `CheckRefName`.
