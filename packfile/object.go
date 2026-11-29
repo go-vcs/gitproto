@@ -6,8 +6,7 @@ import (
 	"hash"
 	"math"
 	"strconv"
-	"strings"
-	"unicode/utf8"
+	"unsafe"
 
 	"github.com/pjbgf/sha1cd"
 )
@@ -30,7 +29,10 @@ var ErrCollision = fmt.Errorf("%w: SHA-1 collision", ErrCorrupt)
 
 // newObjectHash starts the collision-detecting SHA-1 of an object (SHA-1DC,
 // github.com/pjbgf/sha1cd, as `git` is built by default).
-func newObjectHash(t Type, n int) hash.Hash {
+//
+// It is a variable only so that a test can stand a hash that reports a
+// collision in its place: no real collision is committed to the repository.
+var newObjectHash = func(t Type, n int) hash.Hash {
 	h := sha1cd.New()
 	h.Write(objHeader(t, n))
 	return h
@@ -72,10 +74,13 @@ func objHeader(t Type, n int) []byte {
 // line; a tree with a malformed entry, a mode other than 100644, 100755,
 // 120000, 40000 or 160000, an empty name or one containing "/", the names
 // ".", ".." and ".git" (in any case, with the NTFS spellings "git~1", trailing
-// spaces or dots and ":stream", and the HFS+ spellings with ignorable code
-// points), a symbolic link named ".gitmodules" (same spellings), entries out
-// of git's order, or duplicate names. The content of a .gitmodules blob is
-// not checked.
+// spaces or dots, ":stream" and a '\' before the name, and the HFS+
+// spellings with ignorable code points), a symbolic link named ".gitmodules"
+// (same spellings, with the short names "gitmod~1" to "gitmod~4" and
+// "gi7eba~N"), entries out of git's order, or duplicate names. The spellings
+// are ported from git's is_hfs_dotgit and is_ntfs_dotgit, and a test runs
+// `git fsck --strict` on every one. The content of a .gitmodules blob is not
+// checked.
 func ParseObject(t Type, data []byte) ([]Link, error) {
 	return parseObject(t, data, math.MaxInt)
 }
@@ -84,17 +89,27 @@ func ParseObject(t Type, data []byte) ([]Link, error) {
 // ErrLimit before the link that crosses it is stored, so a hostile tree costs
 // at most max links of memory, not one per 24 bytes of the object.
 func parseObject(t Type, data []byte, max int) ([]Link, error) {
+	s := &linkSink{max: max}
+	if err := parseInto(t, data, s); err != nil {
+		return nil, err
+	}
+	return s.links, nil
+}
+
+// parseInto parses an object, adding its links to s (which charges them to the
+// budget as it grows). On an error s may hold the links found before it.
+func parseInto(t Type, data []byte, s *linkSink) error {
 	switch t {
 	case Blob:
-		return nil, nil
+		return nil
 	case Commit:
-		return parseCommit(data, max)
+		return parseCommit(data, s)
 	case Tag:
-		return parseTag(data, max)
+		return parseTag(data, s)
 	case Tree:
-		return parseTree(data, max)
+		return parseTree(data, s)
 	}
-	return nil, corrupt("unknown object type %d", uint8(t))
+	return corrupt("unknown object type %d", uint8(t))
 }
 
 func hexID(b []byte) (ID, bool) {
@@ -114,21 +129,19 @@ func nextLine(b []byte) (line, rest []byte, ok bool) {
 
 func errLinks() error { return limitErr("more references between objects than the limit") }
 
-func parseCommit(b []byte, max int) ([]Link, error) {
-	var links []Link
-	if max < 1 {
-		return nil, errLinks()
-	}
+func parseCommit(b []byte, s *linkSink) error {
 	line, b, ok := nextLine(b)
 	v, has := bytes.CutPrefix(line, []byte("tree "))
 	if !ok || !has {
-		return nil, corrupt("commit: first line is not a tree line")
+		return corrupt("commit: first line is not a tree line")
 	}
 	id, ok := hexID(v)
 	if !ok {
-		return nil, corrupt("commit: malformed tree id")
+		return corrupt("commit: malformed tree id")
 	}
-	links = append(links, Link{To: id, Want: Tree})
+	if err := s.add(Link{To: id, Want: Tree}); err != nil {
+		return err
+	}
 	for {
 		line, b, ok = nextLine(b)
 		v, has = bytes.CutPrefix(line, []byte("parent "))
@@ -137,42 +150,38 @@ func parseCommit(b []byte, max int) ([]Link, error) {
 		}
 		id, ok := hexID(v)
 		if !ok {
-			return nil, corrupt("commit: malformed parent id")
+			return corrupt("commit: malformed parent id")
 		}
-		if len(links) >= max {
-			return nil, errLinks()
+		if err := s.add(Link{To: id, Want: Commit}); err != nil {
+			return err
 		}
-		links = append(links, Link{To: id, Want: Commit})
 	}
 	v, has = bytes.CutPrefix(line, []byte("author "))
 	if !ok || !has || !validIdent(v) {
-		return nil, corrupt("commit: missing or malformed author line")
+		return corrupt("commit: missing or malformed author line")
 	}
 	line, _, ok = nextLine(b)
 	v, has = bytes.CutPrefix(line, []byte("committer "))
 	if !ok || !has || !validIdent(v) {
-		return nil, corrupt("commit: missing or malformed committer line")
+		return corrupt("commit: missing or malformed committer line")
 	}
-	return links, nil
+	return nil
 }
 
-func parseTag(b []byte, max int) ([]Link, error) {
-	if max < 1 {
-		return nil, errLinks()
-	}
+func parseTag(b []byte, s *linkSink) error {
 	line, b, ok := nextLine(b)
 	v, has := bytes.CutPrefix(line, []byte("object "))
 	if !ok || !has {
-		return nil, corrupt("tag: first line is not an object line")
+		return corrupt("tag: first line is not an object line")
 	}
 	id, ok := hexID(v)
 	if !ok {
-		return nil, corrupt("tag: malformed object id")
+		return corrupt("tag: malformed object id")
 	}
 	line, b, ok = nextLine(b)
 	v, has = bytes.CutPrefix(line, []byte("type "))
 	if !ok || !has {
-		return nil, corrupt("tag: missing type line")
+		return corrupt("tag: missing type line")
 	}
 	var want Type
 	switch string(v) {
@@ -185,26 +194,26 @@ func parseTag(b []byte, max int) ([]Link, error) {
 	case "tag":
 		want = Tag
 	default:
-		return nil, corrupt("tag: unknown target type")
+		return corrupt("tag: unknown target type")
 	}
 	line, b, ok = nextLine(b)
 	v, has = bytes.CutPrefix(line, []byte("tag "))
 	if !ok || !has || len(v) == 0 {
-		return nil, corrupt("tag: missing tag line")
+		return corrupt("tag: missing tag line")
 	}
 	for _, c := range v {
 		if c < 32 || c == 127 {
-			return nil, corrupt("tag: control byte in the tag name")
+			return corrupt("tag: control byte in the tag name")
 		}
 	}
 	// "tagger" is optional (very old tags have none); when present it must
 	// be well formed.
 	if line, _, ok = nextLine(b); ok {
 		if v, has = bytes.CutPrefix(line, []byte("tagger ")); has && !validIdent(v) {
-			return nil, corrupt("tag: malformed tagger line")
+			return corrupt("tag: malformed tagger line")
 		}
 	}
-	return []Link{{To: id, Want: want}}, nil
+	return s.add(Link{To: id, Want: want})
 }
 
 // validIdent checks "Name <email> <digits> <+|-hhmm>".
@@ -244,20 +253,19 @@ func validIdent(b []byte) bool {
 	return true
 }
 
-func parseTree(b []byte, max int) ([]Link, error) {
-	var links []Link
+func parseTree(b []byte, s *linkSink) error {
 	var prev []byte
 	var prevDir bool
 	for len(b) > 0 {
 		sp := bytes.IndexByte(b, ' ')
 		if sp < 0 {
-			return nil, corrupt("tree: entry without a mode")
+			return corrupt("tree: entry without a mode")
 		}
 		mode := b[:sp]
 		b = b[sp+1:]
 		nul := bytes.IndexByte(b, 0)
 		if nul < 0 || len(b) < nul+1+20 {
-			return nil, corrupt("tree: truncated entry")
+			return corrupt("tree: truncated entry")
 		}
 		name := b[:nul]
 		var id ID
@@ -273,34 +281,28 @@ func parseTree(b []byte, max int) ([]Link, error) {
 		case "160000":
 			want = 0 // a gitlink names a commit of another repository
 		default:
-			return nil, corrupt("tree: bad mode %q", clipBytes(mode))
+			return corrupt("tree: bad mode %q", clipBytes(mode))
 		}
-		if len(name) == 0 || bytes.IndexByte(name, '/') >= 0 {
-			return nil, corrupt("tree: empty entry name or one containing '/'")
-		}
-		if s := string(name); s == "." || s == ".." || isDotGit(s) {
-			return nil, corrupt("tree: forbidden entry name %q", clipBytes(name))
-		}
-		if string(mode) == "120000" && isDotGitmodules(string(name)) {
-			return nil, corrupt("tree: %q is a symbolic link", clipBytes(name))
+		// No copy: a name may be as long as the object, and is only read.
+		if why := forbiddenTreeName(bstr(name), string(mode)); why != "" {
+			return corrupt("tree: %s: %q", why, clipBytes(name))
 		}
 		if prev != nil {
 			if c := compareTreeNames(prev, prevDir, name, isDir); c >= 0 {
 				if c == 0 {
-					return nil, corrupt("tree: duplicate entry %q", clipBytes(name))
+					return corrupt("tree: duplicate entry %q", clipBytes(name))
 				}
-				return nil, corrupt("tree: entries not sorted at %q", clipBytes(name))
+				return corrupt("tree: entries not sorted at %q", clipBytes(name))
 			}
 		}
-		prev, prevDir = append(prev[:0], name...), isDir
+		prev, prevDir = name, isDir // a view of the object: no copy of a long name
 		if string(mode) != "160000" {
-			if len(links) >= max {
-				return nil, errLinks()
+			if err := s.add(Link{To: id, Want: want}); err != nil {
+				return err
 			}
-			links = append(links, Link{To: id, Want: want})
 		}
 	}
-	return links, nil
+	return nil
 }
 
 func clipBytes(b []byte) string {
@@ -310,62 +312,13 @@ func clipBytes(b []byte) string {
 	return string(b)
 }
 
-// hfsIgnorable reports the code points HFS+ ignores when comparing names.
-func hfsIgnorable(r rune) bool {
-	return r >= 0x200c && r <= 0x200f || r >= 0x202a && r <= 0x202e ||
-		r >= 0x206a && r <= 0x206f || r == 0xfeff
-}
-
-// hfsFold strips the HFS+ ignorable code points and folds ASCII case.
-func hfsFold(s string) string {
-	var b strings.Builder
-	for _, r := range s {
-		if r == utf8.RuneError || hfsIgnorable(r) {
-			if r == utf8.RuneError {
-				b.WriteRune(r)
-			}
-			continue
-		}
-		b.WriteRune(r)
+// bstr views b as a string without copying it: a name may be as long as the
+// object and is only read.
+func bstr(b []byte) string {
+	if len(b) == 0 {
+		return ""
 	}
-	return strings.ToLower(b.String())
-}
-
-// ntfsTrim removes what NTFS drops at the end of a name: spaces and dots.
-func ntfsTrim(s string) string { return strings.TrimRight(s, " .") }
-
-// isDotGit is git fsck's verify_path for ".git": the name in any case, with
-// NTFS spellings (trailing spaces or dots, an alternate data stream
-// ".git:x", the short name "git~1") and HFS+ spellings (ignorable code points
-// inside).
-func isDotGit(s string) bool {
-	if i := strings.IndexByte(s, ':'); i >= 0 {
-		s = s[:i] // NTFS alternate data stream
-	}
-	for _, v := range []string{s, hfsFold(s)} {
-		v = ntfsTrim(strings.ToLower(v))
-		if v == ".git" || v == "git~1" {
-			return true
-		}
-	}
-	return false
-}
-
-// isDotGitmodules is the same for ".gitmodules" (short names "gitmod~1" and
-// the checksum-based "gi7eba~1"). Only the name is checked here: the blob a
-// .gitmodules entry names is not parsed, so a hostile submodule URL or path
-// in it is the caller's to refuse.
-func isDotGitmodules(s string) bool {
-	if i := strings.IndexByte(s, ':'); i >= 0 {
-		s = s[:i]
-	}
-	for _, v := range []string{s, hfsFold(s)} {
-		v = ntfsTrim(strings.ToLower(v))
-		if v == ".gitmodules" || v == "gitmod~1" || v == "gi7eba~1" {
-			return true
-		}
-	}
-	return false
+	return unsafe.String(&b[0], len(b))
 }
 
 // compareTreeNames orders entries as git does: bytewise, a directory's name

@@ -5,16 +5,11 @@ import (
 	"bytes"
 	"crypto/sha1"
 	"encoding/binary"
-	"hash/crc32"
 	"io"
 	"os"
 	"path/filepath"
 	"sort"
 )
-
-func entry0(off int64, id ID, typ Type, raw []byte) entry {
-	return entry{off: off, id: id, typ: typ, crc: crc32.ChecksumIEEE(raw)}
-}
 
 // finish completes a thin pack (appended bases change the object count, so
 // the trailer is recomputed over the whole file), writes the idx and moves
@@ -39,9 +34,23 @@ func (ix *indexer) finish(dir string, read int64, sum ID) (*Result, error) {
 			return nil, err
 		}
 	}
-	order := make([]int, len(ix.ents))
+	// What was reserved for these tables as the entries were read is released
+	// and the real sizes are charged, before they are allocated.
+	n := int64(len(ix.ents))
+	ix.b.releaseLive(ix.reserved)
+	ix.reserved = 0
+	nbig := int64(0)
+	for i := range ix.ents {
+		if ix.ents[i].off >= 1<<31 {
+			nbig++
+		}
+	}
+	if err := ix.b.chargeLive(n*4 + idxSize(n, nbig) + n*typesEntryBytes); err != nil {
+		return nil, err
+	}
+	order := make([]int32, len(ix.ents))
 	for i := range order {
-		order[i] = i
+		order[i] = int32(i)
 	}
 	sort.Slice(order, func(a, b int) bool { return bytes.Compare(ix.ents[order[a]].id[:], ix.ents[order[b]].id[:]) < 0 })
 
@@ -66,7 +75,8 @@ func (ix *indexer) finish(dir string, read int64, sum ID) (*Result, error) {
 		types[ix.ents[i].id] = ix.ents[i].typ
 	}
 	return &Result{PackPath: base + ".pack", IdxPath: base + ".idx", Checksum: sum,
-		Objects: len(ix.ents), Appended: ix.appended, Bases: ix.bases, Types: types, Links: ix.links, Bytes: read, ix: ix}, nil
+		Objects: len(ix.ents), Appended: ix.appended, Bases: ix.bases, Types: types, Links: ix.links, Bytes: read, ix: ix,
+		lim: ix.lim, hooks: ix.hooks}, nil
 }
 
 func writeFileSync(dir, final string, data []byte) error {
@@ -90,13 +100,30 @@ func writeFileSync(dir, final string, data []byte) error {
 	return err
 }
 
+// typesEntryBytes is what a map[ID]Type costs per entry (measured 40 to 57).
+const typesEntryBytes = 64
+
+// idxSize is the exact size of a version 2 index of n objects, nbig of which
+// have an offset of 2 GiB or more: magic and version, fanout, names, CRCs,
+// offsets, the 8-byte offsets, the two checksums. The slice of the 8-byte
+// offsets (8 bytes each) is included.
+func idxSize(n, nbig int64) int64 {
+	return 8 + 1024 + n*28 + nbig*8*2 + 40
+}
+
 // buildIdx lays out a version 2 index (gitformat-pack: magic, version, fanout,
 // sorted names, CRC32s, 4-byte offsets with the MSB marking an index into the
 // 8-byte table, the 8-byte table, pack checksum, index checksum).
-func buildIdx(ents []entry, order []int, pack ID) []byte {
+func buildIdx(ents []entry, order []int32, pack ID) []byte {
 	n := len(ents)
-	var big []uint64
-	b := make([]byte, 0, 8+1024+n*28+len(pack)*2)
+	nbig := 0
+	for i := range ents {
+		if ents[i].off >= 1<<31 {
+			nbig++
+		}
+	}
+	big := make([]uint64, 0, nbig)
+	b := make([]byte, 0, idxSize(int64(n), int64(nbig)))
 	b = append(b, 0xff, 't', 'O', 'c', 0, 0, 0, 2)
 	var fan [256]uint32
 	for _, i := range order {

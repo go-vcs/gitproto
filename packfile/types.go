@@ -98,13 +98,16 @@ type Limits struct {
 	// MaxObjectBytes bounds one object's inflated size, and one delta
 	// payload's, and one delta result. It is at most math.MaxInt32.
 	MaxObjectBytes int
-	// MaxTotalBytes bounds the sum of every object's inflated size, delta
-	// results and thin bases included.
+	// MaxTotalBytes bounds the work of one call: every byte inflated (entries
+	// and delta streams, in both passes), every delta result produced and
+	// every thin base read from the store.
 	MaxTotalBytes int64
 	// MaxDeltaDepth bounds a delta chain.
 	MaxDeltaDepth int
-	// MaxLiveBytes bounds the object data held in memory at once while
-	// deltas are resolved.
+	// MaxLiveBytes bounds what one call holds in memory at once, in bytes:
+	// the entry, id, link and index tables, the scratch buffer, delta
+	// streams, delta results and bases. A fixed overhead of under 1 MiB (the
+	// stream buffer, the inflater) is on top of it.
 	MaxLiveBytes int64
 	// MaxLinks bounds the references (tree entries, parents, tag targets)
 	// collected for the connectivity check.
@@ -125,6 +128,25 @@ var DefaultLimits = Limits{
 	Timeout:        10 * time.Minute,
 }
 
+// Default budgets as a function of MaxPackBytes: MaxTotalBytes is
+// totalPerPackByte times it and MaxLiveBytes is 1/liveDivisor of it, each with
+// a floor for small packs. At the default MaxPackBytes (2 GiB) they are the
+// DefaultLimits values (4 GiB and 512 MiB).
+const (
+	totalPerPackByte = 2
+	liveDivisor      = 4
+	minTotalBytes    = 256 << 20
+	minLiveBytes     = 64 << 20
+)
+
+// mulSat is a*k, saturating at MaxInt64.
+func mulSat(a, k int64) int64 {
+	if a > math.MaxInt64/k {
+		return math.MaxInt64
+	}
+	return a * k
+}
+
 func (l Limits) withDefaults() Limits {
 	d := DefaultLimits
 	if l.MaxObjects == 0 {
@@ -136,14 +158,17 @@ func (l Limits) withDefaults() Limits {
 	if l.MaxObjectBytes == 0 {
 		l.MaxObjectBytes = d.MaxObjectBytes
 	}
+	// The work and memory budgets follow the input the caller accepts, not a
+	// constant: a deployment that allows a larger pack gets proportionally larger
+	// budgets, so a legitimate large pack is never refused by a fixed number.
 	if l.MaxTotalBytes == 0 {
-		l.MaxTotalBytes = d.MaxTotalBytes
+		l.MaxTotalBytes = max(minTotalBytes, mulSat(l.MaxPackBytes, totalPerPackByte))
 	}
 	if l.MaxDeltaDepth == 0 {
 		l.MaxDeltaDepth = d.MaxDeltaDepth
 	}
 	if l.MaxLiveBytes == 0 {
-		l.MaxLiveBytes = d.MaxLiveBytes
+		l.MaxLiveBytes = max(minLiveBytes, l.MaxPackBytes/liveDivisor)
 	}
 	if l.MaxLinks == 0 {
 		l.MaxLinks = d.MaxLinks

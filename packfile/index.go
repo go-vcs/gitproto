@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"hash"
+	"hash/crc32"
 	"io"
 	"os"
 	"sort"
@@ -39,51 +40,80 @@ type Result struct {
 	// Bytes is the size of the pack stream that was read.
 	Bytes int64
 
-	ix *indexer // the entry table, for Objects
+	ix    *indexer // the entry table, for Objects
+	lim   Limits   // the call's limits (defaults filled): the checks below are charged to them
+	hooks *testHooks
 }
 
 // Has reports whether id is an object of the pack.
 func (r *Result) Has(id ID) bool { _, ok := r.Types[id]; return ok }
 
 type entry struct {
-	off     int64 // offset of the entry header in the pack
-	dataOff int64 // offset of the compressed data
-	crc     uint32
-	size    int32 // inflated size (the delta payload's, for a delta)
-	rsize   int32 // delta result size
-	typ     Type  // the object type; for a delta, set when resolved
-	delta   uint8 // 0, typeOfsDelta or typeRefDelta
-	done    bool  // id known
-	baseIdx int32 // OFS_DELTA: index of the base entry
-	baseID  ID    // REF_DELTA: the base
-	id      ID
+	off      int64 // offset of the entry header in the pack
+	dataOff  int64 // offset of the compressed data
+	crc      uint32
+	size     int32 // inflated size (the delta payload's, for a delta)
+	rsize    int32 // delta result size
+	baseIdx  int32 // OFS_DELTA: index of the base entry
+	firstOfs int32 // index+1 of the first OFS_DELTA whose base is this entry
+	nextOfs  int32 // index+1 of the next OFS_DELTA of the same base
+	typ      Type  // the object type; for a delta, set when resolved
+	delta    uint8 // 0, typeOfsDelta or typeRefDelta
+	done     bool  // id known
+	absent   bool  // REF_DELTA: its base is in neither the pack nor the store
+	stType   Type  // the type the store holds this object as, 0 if it does not
+	baseID   ID    // REF_DELTA: the base
+	id       ID
 }
+
+const (
+	entryBytes = int64(unsafe.Sizeof(entry{}))
+	linkBytes  = int64(unsafe.Sizeof(Link{}))
+	// perEntryReserve is what each entry costs at the end, charged as the
+	// entry is read so that a pack too large for finish is refused before the
+	// work: the sort order (4), the idx (28) and the Types map (measured at
+	// 40 to 57 bytes per entry, rounded up).
+	perEntryReserve = 4 + 28 + 64
+	// compressorBytes is what the deflater that writes a thin base holds.
+	compressorBytes = 1 << 20
+)
 
 type indexer struct {
 	ctx  context.Context
 	lim  Limits
 	st   Store
 	f    packFile
+	b    *budget
 	ents []entry
-	ids  map[ID]int32
+	ids  idTable
+	refs []int32 // the REF_DELTA entries; sorted by base id once pass one ends
 
-	ofsKids map[int32][]int32
-	refKids map[ID][]int32
-
-	total int64 // bytes of every object, deltas' results included
-	live  int64
-	links []Link
-	// scratchLive is what the scratch buffer's capacity added to live.
-	scratchLive int64
+	declared int64 // the sum of the delta results the headers announce
+	reserved int64 // charged for finish, per entry
+	links    []Link
+	scratch  []byte // an object being checked; its capacity is charged
 
 	visit func(id ID, t Type, data []byte) error // Result.Objects replay only
 
 	zr       io.ReadCloser
-	scratch  []byte
+	br       *bufio.Reader // pass two's reader of the pack file
 	trailer  []byte
 	appendAt int64 // where thin bases are appended: the end of the received entries
 	appended int
 	bases    []ID
+
+	hooks *testHooks
+}
+
+// testHooks are the seams the tests use to watch Index from outside.
+type testHooks struct {
+	// inflate wraps every zlib reader: an independent counter of the bytes
+	// really inflated.
+	inflate func(io.Reader) io.Reader
+	// budget receives the call's budget when it is made.
+	budget func(*budget)
+	// alive is asked at every check of the context, and may refuse it.
+	alive func() error
 }
 
 // Index reads a pack from src, verifies it, resolves its deltas (completing a
@@ -94,20 +124,31 @@ type indexer struct {
 // further, but it is read in buffered chunks: the pack must be the last thing
 // in the stream.
 //
-// The announced object count, every size, the chain depth, the live memory,
-// the stream length and the elapsed time are bounded by lim; a pack that
-// exceeds one is refused with an error wrapping ErrLimit. A pack that is not
-// a valid, complete pack is refused with ErrCorrupt or ErrMissingBase.
+// One budget, made here and charged in bytes before every allocation and every
+// inflate, bounds the call: MaxLiveBytes bounds what is held in memory at once
+// (the tables of entries, ids and links, the scratch buffer, the delta
+// streams, results and bases; a fixed overhead of under a MiB for the stream
+// buffer and the inflater is on top) and MaxTotalBytes bounds the work (every
+// byte inflated in either pass, delta streams included, every delta result
+// produced and every thin base read). The announced object count, every size,
+// the chain depth, the stream length and the elapsed time are bounded too; a
+// pack that exceeds one is refused with an error wrapping ErrLimit. A pack
+// that is not a valid, complete pack is refused with ErrCorrupt or
+// ErrMissingBase.
 //
-// The timeout and the context interrupt a read of src that blocks: Index
-// returns as soon as ctx ends, with ErrLimit ("timeout") or ctx's error. The
-// blocked Read of an io.Reader cannot be cancelled and is abandoned: src must
-// not be used after Index returned an error from the context (a src with a
-// SetReadDeadline, as a net.Conn, is given the deadline too and its read
-// returns). The memory held is MaxLiveBytes, which also counts the scratch
-// buffer and the collected links; the per-object tables are bounded by
-// MaxObjects.
+// The timeout and the context end a read of src that blocks, as far as src
+// allows: a src with SetReadDeadline (a net.Conn) has its deadline set to the
+// context's and moved to the past on cancellation, and is left with NO read
+// deadline when Index returns (the previous one cannot be read back: re-arm
+// yours); otherwise a src with Close (an io.PipeReader, a file) is CLOSED when
+// the context ends; a plain io.Reader cannot be interrupted, so it is only
+// checked between reads, and a Read that never returns never lets Index
+// return. Index starts no goroutine of its own that outlives it.
 func Index(ctx context.Context, src io.Reader, dir string, st Store, lim Limits) (res *Result, err error) {
+	return indexWith(ctx, src, dir, st, lim, nil)
+}
+
+func indexWith(ctx context.Context, src io.Reader, dir string, st Store, lim Limits, hooks *testHooks) (res *Result, err error) {
 	if err := lim.Validate(); err != nil {
 		return nil, err
 	}
@@ -125,8 +166,10 @@ func Index(ctx context.Context, src io.Reader, dir string, st Store, lim Limits)
 			os.Remove(f.Name())
 		}
 	}()
-	ix := &indexer{ctx: ctx, lim: lim, st: st, f: f, ids: map[ID]int32{},
-		ofsKids: map[int32][]int32{}, refKids: map[ID][]int32{}}
+	ix := &indexer{ctx: ctx, lim: lim, st: st, f: f, b: newBudget(lim), hooks: hooks}
+	if hooks != nil && hooks.budget != nil {
+		hooks.budget(ix.b)
+	}
 	sum := sha1.New()
 	csrc, undo := withContext(ctx, src)
 	defer undo()
@@ -135,11 +178,12 @@ func Index(ctx context.Context, src io.Reader, dir string, st Store, lim Limits)
 		return nil, err
 	}
 	// Pass one is over: its scratch buffer is released.
-	ix.scratch = nil
-	ix.live -= ix.scratchLive
-	ix.scratchLive = 0
+	ix.releaseScratch()
 	want := ID{}
 	copy(want[:], ix.trailer)
+	sort.Slice(ix.refs, func(a, b int) bool {
+		return bytes.Compare(ix.ents[ix.refs[a]].baseID[:], ix.ents[ix.refs[b]].baseID[:]) < 0
+	})
 	if err := ix.resolve(); err != nil {
 		return nil, err
 	}
@@ -147,6 +191,57 @@ func Index(ctx context.Context, src io.Reader, dir string, st Store, lim Limits)
 		return nil, err
 	}
 	return ix.finish(dir, s.read, want)
+}
+
+func (ix *indexer) releaseScratch() {
+	ix.b.releaseLive(int64(cap(ix.scratch)))
+	ix.scratch = nil
+}
+
+// growScratch makes the scratch buffer hold size bytes. The new buffer is
+// charged whole while the old one still is, then the old one is released.
+func (ix *indexer) growScratch(size int) error {
+	if size <= cap(ix.scratch) {
+		return nil
+	}
+	if err := ix.b.chargeLive(int64(size)); err != nil {
+		return err
+	}
+	ix.b.releaseLive(int64(cap(ix.scratch)))
+	ix.scratch = make([]byte, 0, size) // exact: no append doubling
+	return nil
+}
+
+// headroom is the most one more allocation or inflate may take: what is left
+// of both budgets, and of MaxObjectBytes.
+func (ix *indexer) headroom() int {
+	return int(min(int64(ix.lim.MaxObjectBytes), ix.b.maxLive-ix.b.live, ix.b.maxInfl-ix.b.inflated))
+}
+
+// readStore reads an object of the store, asking for no more than the budgets
+// leave: the store does not hold more than that to answer.
+func (ix *indexer) readStore(id ID) (Type, []byte, error) {
+	room := ix.headroom()
+	typ, data, err := ix.st.Read(ix.ctx, id, max(room, 0))
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return 0, nil, err
+		}
+		if cerr := ctxError(ix.ctx); cerr != nil {
+			return 0, nil, cerr
+		}
+		if room < ix.lim.MaxObjectBytes {
+			return 0, nil, limitErr("object %s: %v, with %d bytes left in the budget", id, err, max(room, 0))
+		}
+		return 0, nil, err
+	}
+	if err := ix.b.chargeInflated(int64(len(data))); err != nil {
+		return 0, nil, err
+	}
+	if err := ix.b.chargeLive(int64(len(data))); err != nil {
+		return 0, nil, err
+	}
+	return typ, data, nil
 }
 
 // compareWithStore refuses a pack object whose id the store already holds with
@@ -159,13 +254,12 @@ func (ix *indexer) compareWithStore() error {
 		return nil
 	}
 	n := len(ix.ents) - ix.appended
-	present := map[ID]Type{}
+	any := false
 	for i := 0; i < n; i++ {
 		if err := ix.aliveCheck(); err != nil {
 			return err
 		}
-		id := ix.ents[i].id
-		t, ok, err := ix.st.Type(ix.ctx, id)
+		t, ok, err := ix.st.Type(ix.ctx, ix.ents[i].id)
 		if err != nil {
 			if cerr := ctxError(ix.ctx); cerr != nil {
 				return cerr
@@ -173,26 +267,26 @@ func (ix *indexer) compareWithStore() error {
 			return err
 		}
 		if ok {
-			present[id] = t
+			ix.ents[i].stType = t
+			any = true
 		}
 	}
-	if len(present) == 0 {
+	if !any {
 		return nil
 	}
-	v := *ix
-	v.live, v.zr = 0, nil
+	v := *ix // the replay shares the budget: its work is this call's work
+	v.zr = nil
 	same := func(id ID, t Type, data []byte) error {
-		pt, ok := present[id]
-		if !ok {
+		i, ok := ix.ids.get(ix.ents, id)
+		if !ok || ix.ents[i].stType == 0 {
 			return nil
 		}
-		st, sd, err := ix.st.Read(ix.ctx, id, ix.lim.MaxObjectBytes)
+		pt := ix.ents[i].stType
+		st, sd, err := ix.readStore(id)
 		if err != nil {
-			if cerr := ctxError(ix.ctx); cerr != nil {
-				return cerr
-			}
 			return err
 		}
+		defer ix.b.releaseLive(int64(len(sd)))
 		if pt != t || st != t || !bytes.Equal(sd, data) {
 			return fmt.Errorf("%w: object %s differs from the one in the store", ErrCollision, id)
 		}
@@ -204,38 +298,33 @@ func (ix *indexer) compareWithStore() error {
 
 // aliveCheck is called between objects.
 func (ix *indexer) aliveCheck() error {
+	if ix.hooks != nil && ix.hooks.alive != nil {
+		if err := ix.hooks.alive(); err != nil {
+			return err
+		}
+	}
 	return ctxError(ix.ctx)
 }
 
-func (ix *indexer) addTotal(n int64) error {
-	ix.total += n
-	if ix.total > ix.lim.MaxTotalBytes {
-		return limitErr("objects total more than %d bytes", ix.lim.MaxTotalBytes)
-	}
-	return nil
-}
-
-func (ix *indexer) addLive(n int64) error {
-	ix.live += n
-	if ix.live > ix.lim.MaxLiveBytes {
-		return limitErr("more than %d bytes held while resolving deltas", ix.lim.MaxLiveBytes)
-	}
-	return nil
-}
-
 func (ix *indexer) inflater(r io.Reader) (io.Reader, error) {
+	var zr io.Reader
 	if ix.zr == nil {
-		zr, err := zlib.NewReader(r)
+		z, err := zlib.NewReader(r)
 		if err != nil {
 			return nil, zlibHeaderErr(err)
 		}
-		ix.zr = zr
-		return zr, nil
+		ix.zr = z
+		zr = z
+	} else {
+		// A failed Reset leaves its error in the reader, and the first read
+		// returns it, to be classified like any other inflate failure.
+		_ = ix.zr.(zlib.Resetter).Reset(r, nil)
+		zr = ix.zr
 	}
-	// A failed Reset leaves its error in the reader, and the first read
-	// returns it, to be classified like any other inflate failure.
-	_ = ix.zr.(zlib.Resetter).Reset(r, nil)
-	return ix.zr, nil
+	if ix.hooks != nil && ix.hooks.inflate != nil {
+		zr = ix.hooks.inflate(zr)
+	}
+	return zr, nil
 }
 
 // zlibHeaderErr: a bad or truncated header is a corrupt pack; any other error
@@ -251,7 +340,7 @@ func zlibHeaderErr(err error) error {
 // inflateExact reads exactly size bytes from zr into w and requires the
 // stream to end there (which also verifies zlib's checksum): an entry that
 // inflates to more or less than announced is refused, so a zlib bomb costs at
-// most the announced, already bounded, size.
+// most the announced, already charged, size.
 func inflateExact(zr io.Reader, size int, w io.Writer) error {
 	n, err := io.CopyN(w, zr, int64(size))
 	if err != nil {
@@ -309,7 +398,6 @@ func (ix *indexer) readPack(s *stream, sum hash.Hash) error {
 	if int64(count) > int64(ix.lim.MaxObjects) {
 		return limitErr("pack announces %d objects, the limit is %d", count, ix.lim.MaxObjects)
 	}
-	ix.ents = make([]entry, 0, min(int(count), 1<<16))
 	for i := uint32(0); i < count; i++ {
 		if err := ix.aliveCheck(); err != nil {
 			return err
@@ -363,6 +451,15 @@ func (ix *indexer) readEntry(s *stream) error {
 	if size > uint64(ix.lim.MaxObjectBytes) {
 		return limitErr("entry of %d bytes, the limit is %d", size, ix.lim.MaxObjectBytes)
 	}
+	// The entry's row, and what finish will need for it, are charged before
+	// anything of the entry is read.
+	if ix.ents, err = growTo(ix.b, ix.ents, len(ix.ents)+1); err != nil {
+		return err
+	}
+	if err := ix.b.chargeLive(perEntryReserve); err != nil {
+		return err
+	}
+	ix.reserved += perEntryReserve
 	e := entry{off: off, size: int32(size)}
 	switch typ {
 	case byte(Commit), byte(Tree), byte(Blob), byte(Tag):
@@ -404,25 +501,32 @@ func (ix *indexer) readEntry(s *stream) error {
 	e.crc = s.endEntry()
 	// A failure of the source is sticky in s and reported by drain.
 	idx := int32(len(ix.ents))
-	ix.ents = append(ix.ents, e)
 	if e.delta == typeOfsDelta {
-		ix.ofsKids[e.baseIdx] = append(ix.ofsKids[e.baseIdx], idx)
+		b := &ix.ents[e.baseIdx]
+		e.nextOfs, b.firstOfs = b.firstOfs, idx+1
 	} else if e.delta == typeRefDelta {
-		ix.refKids[e.baseID] = append(ix.refKids[e.baseID], idx)
-	} else if err := ix.register(idx); err != nil {
-		return err
+		if ix.refs, err = growTo(ix.b, ix.refs, len(ix.refs)+1); err != nil {
+			return err
+		}
+		ix.refs = append(ix.refs, idx)
+	}
+	ix.ents = append(ix.ents, e)
+	if e.delta == 0 {
+		return ix.register(idx)
 	}
 	return nil
 }
 
 // register records the id of resolved entry idx; a duplicate is refused.
 func (ix *indexer) register(idx int32) error {
-	e := &ix.ents[idx]
-	if _, dup := ix.ids[e.id]; dup {
-		return corrupt("object %s appears twice in the pack", e.id)
+	dup, err := ix.ids.put(ix.b, ix.ents, idx)
+	if err != nil {
+		return err
 	}
-	ix.ids[e.id] = idx
-	e.done = true
+	if dup {
+		return corrupt("object %s appears twice in the pack", ix.ents[idx].id)
+	}
+	ix.ents[idx].done = true
 	return nil
 }
 
@@ -452,9 +556,6 @@ func (ix *indexer) findOffset(off int64) int {
 	return -1
 }
 
-// readDeltaHead inflates a delta payload without keeping it, reading only
-// its two size varints (a delta result larger than the object limit is
-// refused here, before pass two allocates anything).
 // headWriter keeps the first bytes written to it, enough for two size varints.
 type headWriter struct {
 	b [2 * 6]byte
@@ -466,7 +567,15 @@ func (h *headWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+// readDeltaHead inflates a delta payload without keeping it, reading only
+// its two size varints (a delta result larger than the object limit is
+// refused here, before pass two allocates anything). The stream is inflated,
+// so it is charged, like any other; so is the announced result, which pass two
+// will produce, against the total.
 func (ix *indexer) readDeltaHead(zr io.Reader, e *entry) error {
+	if err := ix.b.chargeInflated(int64(e.size)); err != nil {
+		return err
+	}
 	var head headWriter
 	if err := inflateExact(zr, int(e.size), &head); err != nil {
 		return err
@@ -478,13 +587,17 @@ func (ix *indexer) readDeltaHead(zr io.Reader, e *entry) error {
 		return limitErr("delta result of %d bytes, the limit is %d", rs, ix.lim.MaxObjectBytes)
 	}
 	e.rsize = int32(rs)
-	return ix.addTotal(int64(rs))
+	ix.declared += int64(rs)
+	if ix.declared > ix.lim.MaxTotalBytes {
+		return limitErr("objects total more than %d bytes", ix.lim.MaxTotalBytes)
+	}
+	return nil
 }
 
 // hashEntry computes the id of a whole object and, for commits, trees and
 // tags, checks it strictly and collects its links. A blob is streamed.
 func (ix *indexer) hashEntry(zr io.Reader, e *entry) error {
-	if err := ix.addTotal(int64(e.size)); err != nil {
+	if err := ix.b.chargeInflated(int64(e.size)); err != nil {
 		return err
 	}
 	h := newObjectHash(e.typ, int(e.size))
@@ -493,20 +606,13 @@ func (ix *indexer) hashEntry(zr io.Reader, e *entry) error {
 			return err
 		}
 	} else {
-		// The object is held in scratch, which counts against MaxLiveBytes
-		// (the whole of its capacity, until pass one ends).
-		if need := int64(e.size) - int64(cap(ix.scratch)); need > 0 {
-			if err := ix.addLive(need); err != nil {
-				return err
-			}
-			ix.scratchLive += need
-			ix.scratch = make([]byte, 0, e.size) // exact: no append doubling
+		if err := ix.growScratch(int(e.size)); err != nil {
+			return err
 		}
 		w := &sliceWriter{b: ix.scratch[:0]}
 		if err := inflateExact(zr, int(e.size), io.MultiWriter(h, w)); err != nil {
 			return err
 		}
-		ix.scratch = w.b[:0]
 		id, err := objectID(h)
 		if err != nil {
 			return err
@@ -522,55 +628,48 @@ func (ix *indexer) hashEntry(zr io.Reader, e *entry) error {
 	return nil
 }
 
-const linkBytes = int64(unsafe.Sizeof(Link{}))
-
+// check parses an object strictly and keeps its links, which are charged as
+// they are stored (a parse stops at the first link past MaxLinks or past the
+// budget).
 func (ix *indexer) check(id ID, t Type, data []byte) error {
-	// The parse is bounded: it stops at the first link past MaxLinks, before
-	// the slice of an object that is mostly links is built.
-	links, err := parseObject(t, data, ix.lim.MaxLinks-len(ix.links))
+	n := len(ix.links)
+	s := &linkSink{b: ix.b, links: ix.links, max: ix.lim.MaxLinks}
+	err := parseInto(t, data, s)
 	if err != nil {
+		ix.links = s.links[:n] // the links of a refused object are dropped
 		return err
 	}
-	for i := range links {
-		links[i].From = id
+	for i := n; i < len(s.links); i++ {
+		s.links[i].From = id
 	}
-	// The collected links stay until the end: count their capacity, and the
-	// transient slice just built, against MaxLiveBytes.
-	grow := int64(cap(ix.links)) * linkBytes
-	ix.links = append(ix.links, links...)
-	grow = int64(cap(ix.links))*linkBytes - grow
-	if err := ix.addLive(grow + int64(cap(links))*linkBytes); err != nil {
-		return err
-	}
-	ix.live -= int64(cap(links)) * linkBytes
+	ix.links = s.links
 	return nil
 }
 
 // ---- pass two: deltas ----------------------------------------------------
 
-// payload inflates the delta payload of entry i (a delta) from the pack file.
-func (ix *indexer) payload(i int32) ([]byte, error) {
-	e := &ix.ents[i]
-	if err := ix.addLive(int64(e.size)); err != nil {
-		return nil, err
+// reader reads the pack file from off, with one buffer for the whole call.
+func (ix *indexer) reader(off int64) *bufio.Reader {
+	sr := io.NewSectionReader(ix.f, off, 1<<62)
+	if ix.br == nil {
+		ix.br = bufio.NewReaderSize(sr, 4096)
+	} else {
+		ix.br.Reset(sr)
 	}
-	// The reader exists: the base of this delta was inflated before it, or
-	// pass one inflated the delta itself. A failed Reset is the first read's.
-	ix.zr.(zlib.Resetter).Reset(bufio.NewReaderSize(io.NewSectionReader(ix.f, e.dataOff, 1<<62), 4096), nil)
-	w := &sliceWriter{b: make([]byte, 0, e.size)}
-	if err := inflateExact(ix.zr, int(e.size), w); err != nil {
-		return nil, err
-	}
-	return w.b, nil
+	return ix.br
 }
 
-// whole inflates the non-delta entry i into memory.
+// whole inflates the entry i (a whole object, or the payload of a delta) into
+// memory, charging it before it is allocated.
 func (ix *indexer) whole(i int32) ([]byte, error) {
 	e := &ix.ents[i]
-	if err := ix.addLive(int64(e.size)); err != nil {
+	if err := ix.b.chargeInflated(int64(e.size)); err != nil {
 		return nil, err
 	}
-	zr, err := ix.inflater(bufio.NewReaderSize(io.NewSectionReader(ix.f, e.dataOff, 1<<62), 4096))
+	if err := ix.b.chargeLive(int64(e.size)); err != nil {
+		return nil, err
+	}
+	zr, err := ix.inflater(ix.reader(e.dataOff))
 	if err != nil {
 		return nil, err
 	}
@@ -581,11 +680,36 @@ func (ix *indexer) whole(i int32) ([]byte, error) {
 	return w.b, nil
 }
 
-func (ix *indexer) kids(i int32) []int32 {
-	k := ix.ofsKids[i]
-	if r := ix.refKids[ix.ents[i].id]; len(r) > 0 {
-		k = append(append([]int32(nil), k...), r...)
+// kidIter walks the deltas that depend on one entry: its OFS_DELTA list, then
+// the run of ix.refs whose base id is its id.
+type kidIter struct {
+	ofs    int32 // index+1 of the next OFS_DELTA
+	lo, hi int   // the rest of the run in ix.refs
+}
+
+func (ix *indexer) kids(i int32) kidIter {
+	it := kidIter{ofs: ix.ents[i].firstOfs}
+	// Only registered entries (whose id is known) have kids asked for.
+	id := &ix.ents[i].id
+	it.lo = sort.Search(len(ix.refs), func(j int) bool {
+		return bytes.Compare(ix.ents[ix.refs[j]].baseID[:], id[:]) >= 0
+	})
+	it.hi = it.lo + sort.Search(len(ix.refs)-it.lo, func(j int) bool {
+		return bytes.Compare(ix.ents[ix.refs[it.lo+j]].baseID[:], id[:]) > 0
+	})
+	return it
+}
+
+func (ix *indexer) hasNext(it *kidIter) bool { return it.ofs != 0 || it.lo < it.hi }
+
+func (ix *indexer) nextKid(it *kidIter) int32 {
+	if it.ofs != 0 {
+		k := it.ofs - 1
+		it.ofs = ix.ents[k].nextOfs
+		return k
 	}
+	k := ix.refs[it.lo]
+	it.lo++
 	return k
 }
 
@@ -593,23 +717,28 @@ func (ix *indexer) kids(i int32) []int32 {
 // It owns data: it is released (accounted) before the last child is entered,
 // so a chain holds two buffers, not its depth.
 func (ix *indexer) walk(i int32, typ Type, data []byte, depth int) error {
-	kids := ix.kids(i)
-	for n, k := range kids {
+	it := ix.kids(i)
+	for ix.hasNext(&it) {
+		k := ix.nextKid(&it)
 		if err := ix.aliveCheck(); err != nil {
 			return err
 		}
 		if depth+1 > ix.lim.MaxDeltaDepth {
 			return limitErr("delta chain deeper than %d", ix.lim.MaxDeltaDepth)
 		}
-		d, err := ix.payload(k)
+		d, err := ix.whole(k) // a delta's payload is inflated like any entry
 		if err != nil {
 			return err
 		}
-		if err := ix.addLive(int64(ix.ents[k].rsize)); err != nil {
+		rs := int64(ix.ents[k].rsize)
+		if err := ix.b.chargeLive(rs); err != nil {
 			return err
 		}
-		res, err := ApplyDelta(data, d, ix.lim.MaxObjectBytes)
-		ix.live -= int64(len(d))
+		if err := ix.b.chargeInflated(rs); err != nil {
+			return err
+		}
+		res, err := ApplyDelta(data, d, int(rs))
+		ix.b.releaseLive(int64(len(d)))
 		if err != nil {
 			return err
 		}
@@ -630,19 +759,19 @@ func (ix *indexer) walk(i int32, typ Type, data []byte, depth int) error {
 			if err := ix.register(k); err != nil {
 				return err
 			}
-			if err := ix.check(e.id, typ, res); err != nil {
+			if err := ix.check(id, typ, res); err != nil {
 				return err
 			}
 		}
-		if n == len(kids)-1 {
-			ix.live -= int64(len(data))
+		if !ix.hasNext(&it) {
+			ix.b.releaseLive(int64(len(data)))
 			data = nil
 		}
 		if err := ix.walk(k, typ, res, depth+1); err != nil {
 			return err
 		}
 	}
-	ix.live -= int64(len(data))
+	ix.b.releaseLive(int64(len(data)))
 	return nil
 }
 
@@ -653,7 +782,10 @@ func (ix *indexer) resolve() error {
 	n := int32(len(ix.ents))
 	for i := int32(0); i < n; i++ {
 		e := &ix.ents[i]
-		if e.delta != 0 || !(len(ix.ofsKids[i]) > 0 || len(ix.refKids[e.id]) > 0) {
+		if e.delta != 0 {
+			continue
+		}
+		if it := ix.kids(i); !ix.hasNext(&it) {
 			continue
 		}
 		data, err := ix.whole(i)
@@ -667,49 +799,47 @@ func (ix *indexer) resolve() error {
 	// What is left depends on a base outside the pack, or on a cycle.
 	// A base from the store may itself be the base of a delta whose own id
 	// is the base of another: each round fetches what is still missing and
-	// walks it, until a round fetches nothing.
-	absent := map[ID]bool{}
+	// walks it, until a round fetches nothing. ix.refs is sorted by base id,
+	// so the missing bases come out of it in order, once each.
 	for {
-		var missing []ID
-		seen := map[ID]bool{}
-		for i := range ix.ents {
-			e := &ix.ents[i]
-			if e.done || e.delta != typeRefDelta || seen[e.baseID] || absent[e.baseID] {
+		progress := false
+		for j := 0; j < len(ix.refs); {
+			first := &ix.ents[ix.refs[j]]
+			id := first.baseID
+			end := j
+			pending := false
+			for end < len(ix.refs) && ix.ents[ix.refs[end]].baseID == id {
+				if e := &ix.ents[ix.refs[end]]; !e.done && !e.absent {
+					pending = true
+				}
+				end++
+			}
+			run := ix.refs[j:end]
+			j = end
+			if !pending {
 				continue
 			}
-			if _, ok := ix.ids[e.baseID]; !ok {
-				seen[e.baseID] = true
-				missing = append(missing, e.baseID)
-			}
-		}
-		sort.Slice(missing, func(a, b int) bool { return bytes.Compare(missing[a][:], missing[b][:]) < 0 })
-		progress := false
-		for _, id := range missing {
 			if err := ix.aliveCheck(); err != nil {
 				return err
 			}
-			if _, ok := ix.ids[id]; ok {
+			if _, ok := ix.ids.get(ix.ents, id); ok {
 				continue // an earlier base of this round resolved it
 			}
+			missing := func() {
+				for _, k := range run {
+					ix.ents[k].absent = true
+				}
+			}
 			if ix.st == nil {
-				absent[id] = true
+				missing()
 				continue
 			}
-			typ, data, err := ix.st.Read(ix.ctx, id, ix.lim.MaxObjectBytes)
+			typ, data, err := ix.readStore(id)
 			if err != nil {
 				if errors.Is(err, ErrNotFound) {
-					absent[id] = true
+					missing()
 					continue
 				}
-				if cerr := ctxError(ix.ctx); cerr != nil {
-					return cerr
-				}
-				return err
-			}
-			if err := ix.addTotal(int64(len(data))); err != nil {
-				return err
-			}
-			if err := ix.addLive(int64(len(data))); err != nil {
 				return err
 			}
 			idx, err := ix.appendBase(id, typ, data)
@@ -735,13 +865,28 @@ func (ix *indexer) resolve() error {
 
 // ---- thin bases ------------------------------------------------------------
 
+// offsetWriter writes at an increasing offset of the pack file.
+type offsetWriter struct {
+	f   io.WriterAt
+	off int64
+}
+
+func (w *offsetWriter) Write(p []byte) (int, error) {
+	n, err := w.f.WriteAt(p, w.off)
+	w.off += int64(n)
+	return n, err
+}
+
 // appendBase writes a store object as a whole entry at the end of the pack
 // file (after the received trailer, which finish rewrites), and registers it.
+// The entry is deflated straight into the file, with its CRC computed on the
+// way: only the deflater's own state is held beside the object.
 func (ix *indexer) appendBase(id ID, typ Type, data []byte) (int32, error) {
-	if got, err := hashObjectCD(typ, data); err != nil || got != id {
-		if err != nil {
-			return 0, err
-		}
+	got, err := hashObjectCD(typ, data)
+	if err != nil {
+		return 0, err
+	}
+	if got != id {
 		return 0, errors.New("packfile: the store returned an object that does not match its id")
 	}
 	if ix.appendAt == 0 {
@@ -751,6 +896,16 @@ func (ix *indexer) appendBase(id ID, typ Type, data []byte) (int32, error) {
 		}
 		ix.appendAt = fi.Size() - sha1.Size
 	}
+	if ix.ents, err = growTo(ix.b, ix.ents, len(ix.ents)+1); err != nil {
+		return 0, err
+	}
+	// The entry's share of what finish needs is reserved, as for a received one.
+	if err := ix.b.chargeLive(perEntryReserve + compressorBytes); err != nil {
+		return 0, err
+	}
+	ix.reserved += perEntryReserve
+	defer ix.b.releaseLive(compressorBytes)
+
 	var hdr []byte
 	n := uint64(len(data))
 	c := byte(typ)<<4 | byte(n&15)
@@ -761,20 +916,24 @@ func (ix *indexer) appendBase(id ID, typ Type, data []byte) (int32, error) {
 		n >>= 7
 	}
 	hdr = append(hdr, c)
-	var z bytes.Buffer
-	zw := zlib.NewWriter(&z)
-	zw.Write(data)
-	zw.Close()
-	entry := append(hdr, z.Bytes()...)
 	off := ix.appendAt
-	if _, err := ix.f.WriteAt(entry, off); err != nil {
+	crc := crc32.NewIEEE()
+	ow := &offsetWriter{f: ix.f, off: off}
+	bw := bufio.NewWriterSize(io.MultiWriter(ow, crc), 32<<10)
+	bw.Write(hdr)
+	zw, err := zlib.NewWriterLevel(bw, flate.BestSpeed)
+	if err != nil {
+		panic(err) // the level is a constant of the package
+	}
+	// Every failure is the file's, and sticks in bw: one check says it.
+	_, werr := zw.Write(data)
+	if err := errors.Join(werr, zw.Close(), bw.Flush()); err != nil {
 		return 0, err
 	}
-	ix.appendAt += int64(len(entry))
+	ix.appendAt = ow.off
 	idx := int32(len(ix.ents))
-	be := entry0(off, id, typ, entry)
-	be.dataOff, be.size = off+int64(len(hdr)), int32(len(data))
-	ix.ents = append(ix.ents, be)
+	ix.ents = append(ix.ents, entry{off: off, id: id, typ: typ, crc: crc.Sum32(),
+		dataOff: off + int64(len(hdr)), size: int32(len(data))})
 	if err := ix.register(idx); err != nil {
 		return 0, err
 	}

@@ -19,7 +19,20 @@ var ErrUnreferenced = errors.New("packfile: the pack carries an object no ref re
 // ballast: a hostile push could otherwise fill a store with large unrelated
 // objects that a connectivity check, which only looks at links, lets through.
 // Call it before anything of the pack is kept, together with CheckConnectivity.
+//
+// The check's own tables (the adjacency map, the visited set, the stack) are
+// charged, before they are made, against the call's MaxLiveBytes in proportion
+// to what the pack holds, so the memory it takes follows the input and a push
+// whose tables would not fit is refused with ErrLimit, never answered partly.
 func CheckReferenced(ctx context.Context, res *Result, tips []Tip) error {
+	if err := ctxError(ctx); err != nil {
+		return err
+	}
+	b := res.connBudget()
+	n, l := int64(len(res.Types)), int64(len(res.Links))
+	if err := b.chargeLive(n*(adjEntryBytes+visitedEntryBytes+2*idBytes) + l*2*idBytes); err != nil {
+		return err
+	}
 	out := make(map[ID][]ID, len(res.Types))
 	for _, l := range res.Links {
 		if _, in := res.Types[l.To]; in {
@@ -42,7 +55,7 @@ func CheckReferenced(ctx context.Context, res *Result, tips []Tip) error {
 	}
 	for n := 0; len(stack) > 0; n++ {
 		if n%4096 == 0 {
-			if err := ctx.Err(); err != nil {
+			if err := ctxError(ctx); err != nil {
 				return err
 			}
 		}
@@ -58,6 +71,25 @@ func CheckReferenced(ctx context.Context, res *Result, tips []Tip) error {
 		}
 	}
 	return nil
+}
+
+// Bytes the checks charge per element, rounded up from a map entry (key,
+// value, bucket overhead): the charge must never be below what is allocated.
+const (
+	idBytes           = 20
+	adjEntryBytes     = 96 // map[ID][]ID: key, slice header, overhead
+	visitedEntryBytes = 48 // map[ID]bool
+	typeEntryBytes    = 48 // map[ID]Type
+)
+
+// connBudget is the account of one connectivity check: the call's
+// MaxLiveBytes (the defaults when the Result was not made by Index).
+func (r *Result) connBudget() *budget {
+	b := newBudget(r.lim.withDefaults())
+	if r.hooks != nil && r.hooks.budget != nil {
+		r.hooks.budget(b)
+	}
+	return b
 }
 
 // Tip is a ref's new value.
@@ -85,6 +117,14 @@ type Tip struct {
 // ErrCorrupt. Lookups in st are made once per distinct id, so their number is
 // bounded by the pack's MaxLinks plus the tips.
 func CheckConnectivity(ctx context.Context, res *Result, st Store, tips []Tip) error {
+	if err := ctxError(ctx); err != nil {
+		return err
+	}
+	// The store answers kept below are at most one per link and per tip: they
+	// are charged for that many before the table grows.
+	if err := res.connBudget().chargeLive((int64(len(res.Links)) + int64(len(tips))) * typeEntryBytes); err != nil {
+		return err
+	}
 	seen := map[ID]Type{} // store answers; 0 means absent
 	typeOf := func(id ID) (Type, bool, error) {
 		if t, ok := res.Types[id]; ok {

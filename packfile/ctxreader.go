@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"sync"
 	"time"
 )
 
@@ -18,26 +19,22 @@ func ctxError(ctx context.Context) error {
 	return err
 }
 
-// readChunk bounds what one source read may take: the buffer a read that was
-// abandoned keeps writing into.
-const readChunk = 64 << 10
-
-// ctxReader makes a blocking Read of the source return when ctx ends. The
-// read itself cannot be interrupted for a plain io.Reader: it runs in its own
-// goroutine, into a buffer of its own, and is abandoned when ctx ends (the
-// goroutine ends when the source's read returns; a source with a
-// SetReadDeadline, as a net.Conn, is also given the context's deadline so that
-// it returns). The source must not be used again after a Read returned an
-// error from the context.
+// ctxReader reads the source in the caller's goroutine, so a Read never
+// outlives the call that made it and no goroutine is ever abandoned. What
+// makes a blocked Read return when ctx ends is the source itself:
+//
+//   - a source with SetReadDeadline (a net.Conn) is given the context's
+//     deadline, and its deadline is moved to the past when ctx is cancelled;
+//   - otherwise a source with Close (an io.PipeReader, an os.File, a
+//     net.Conn without deadlines) is closed when ctx ends;
+//   - a plain io.Reader cannot be interrupted: ctx is checked between reads,
+//     and a Read that blocks forever blocks Index (documented on Index).
+//
+// The one goroutine involved is context.AfterFunc's, which exists only when
+// ctx ends, and stop (called by Index before it returns) waits for it.
 type ctxReader struct {
 	ctx context.Context
 	r   io.Reader
-	buf []byte
-}
-
-type readResult struct {
-	n   int
-	err error
 }
 
 func (c *ctxReader) Read(p []byte) (int, error) {
@@ -47,41 +44,60 @@ func (c *ctxReader) Read(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
-	if c.buf == nil {
-		c.buf = make([]byte, readChunk)
-	}
-	buf := c.buf[:min(len(p), readChunk)]
-	ch := make(chan readResult, 1)
-	go func() {
-		n, err := c.r.Read(buf)
-		ch <- readResult{n, err}
-	}()
-	select {
-	case res := <-ch:
-		if res.err != nil && res.err != io.EOF {
-			if err := ctxError(c.ctx); err != nil {
-				return 0, err
-			}
+	n, err := c.r.Read(p)
+	if err != nil && err != io.EOF {
+		// A read that failed because ctx ended (the deadline, the close) is
+		// the context's error, not the source's.
+		if cerr := ctxError(c.ctx); cerr != nil {
+			return n, cerr
 		}
-		copy(p, buf[:res.n])
-		return res.n, res.err
-	case <-c.ctx.Done():
-		// The abandoned read still owns buf: never hand it out again.
-		c.buf = nil
-		return 0, ctxError(c.ctx)
+		// The source's deadline IS the context's, and the source's timer may
+		// fire a moment before the context's own: that timeout is the
+		// context's deadline, not an error of the source.
+		var te interface{ Timeout() bool }
+		if dl, ok := c.ctx.Deadline(); ok && errors.As(err, &te) && te.Timeout() && time.Until(dl) < 50*time.Millisecond {
+			return n, limitErr("timeout")
+		}
 	}
+	return n, err
 }
 
-// withContext returns r bounded by ctx, and a function that undoes the read
-// deadline set on a source that has one.
+type readDeadliner interface{ SetReadDeadline(time.Time) error }
+
+// withContext returns r bounded by ctx and the function that ends the
+// arrangement: it stops the wake-up, waits for it if it already started, and
+// clears the read deadline that was set on the source.
+//
+// The source's previous deadline cannot be read back (net.Conn has no getter),
+// so it is not restored: the deadline is left cleared, and a caller that had
+// one re-arms it after Index returns (documented on Index).
 func withContext(ctx context.Context, r io.Reader) (io.Reader, func()) {
-	undo := func() {}
-	if d, ok := r.(interface{ SetReadDeadline(time.Time) error }); ok {
-		if dl, ok := ctx.Deadline(); ok {
-			if d.SetReadDeadline(dl) == nil {
-				undo = func() { _ = d.SetReadDeadline(time.Time{}) }
-			}
+	var wake func()
+	armed := false
+	switch s := r.(type) {
+	case readDeadliner:
+		if dl, ok := ctx.Deadline(); ok && s.SetReadDeadline(dl) == nil {
+			armed = true
+		}
+		wake = func() { _ = s.SetReadDeadline(time.Unix(1, 0)) }
+	case io.Closer:
+		wake = func() { _ = s.Close() }
+	}
+	cr := &ctxReader{ctx: ctx, r: r}
+	if wake == nil {
+		return cr, func() {}
+	}
+	var wg sync.WaitGroup
+	wg.Add(1)
+	stop := context.AfterFunc(ctx, func() { defer wg.Done(); wake() })
+	return cr, func() {
+		if stop() {
+			wg.Done() // never ran, never will
+		} else {
+			wg.Wait() // running or done: its goroutine ends with the wake
+		}
+		if d, ok := r.(readDeadliner); ok && (armed || ctx.Err() != nil) {
+			_ = d.SetReadDeadline(time.Time{})
 		}
 	}
-	return &ctxReader{ctx: ctx, r: r}, undo
 }
