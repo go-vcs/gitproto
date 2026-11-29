@@ -139,17 +139,21 @@ func (f *folder) appendKey(dst []byte, ref string, charge func(int64) error, giv
 		}
 	}
 	for rest := whole; ; {
-		comp, tail, more := strings.Cut(rest, "/")
-		if ascii {
+		end := strings.IndexByte(rest, '/')
+		last := end < 0
+		if last {
+			end = len(rest)
+		}
+		if comp := rest[:end]; ascii {
 			dst = asciiFold(dst, comp)
 		} else {
 			dst = append(dst, strings.TrimRight(comp, ". ")...)
 		}
-		if !more {
+		if last {
 			return dst, nil
 		}
 		dst = append(dst, '/')
-		rest = tail
+		rest = rest[end+1:]
 	}
 }
 
