@@ -67,7 +67,7 @@ func TestCollisionIsReportedWhereverAnObjectIsHashed(t *testing.T) {
 	}{
 		{"a received object", fastPack(received.objs), nil},
 		{"a received commit", fastPack(commit.objs), nil},
-		{"a delta result",fastPack(delta.objs), nil},
+		{"a delta result", fastPack(delta.objs), nil},
 		{"a base read from the store", fastPack(thin.objs), st},
 	} {
 		res, _, err := index(t, c.pack, c.st, Limits{})
