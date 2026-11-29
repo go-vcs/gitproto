@@ -143,6 +143,13 @@ func quiesce() {
 	runtime.GC()
 }
 
+func subClamp(a, b uint64) uint64 {
+	if b >= a {
+		return 0
+	}
+	return a - b
+}
+
 func detRunOnce(t testing.TB, pack []byte, st Store, lim Limits, sample bool) measure {
 	t.Helper()
 	var counted atomic.Int64
@@ -196,12 +203,20 @@ func detRunOnce(t testing.TB, pack []byte, st Store, lim Limits, sample bool) me
 				// What is left after a full collection is held. An object
 				// allocated during a cycle survives it, so take the lower of
 				// two consecutive readings.
+				//
+				// Each reading also gives back what the call allocated during
+				// its own cycle, which is all the floating garbage it can hold:
+				// on a fast allocator (2000 delta streams, a flate reader each)
+				// it was 1-3 MB against 412 kB charged, run after run, while the
+				// synchronous check at the charge points read no excess.
+				runtime.ReadMemStats(&m)
+				ta0 := m.TotalAlloc
 				runtime.GC()
 				runtime.ReadMemStats(&m)
-				h := m.HeapAlloc
+				h, ta1 := subClamp(m.HeapAlloc, m.TotalAlloc-ta0), m.TotalAlloc
 				runtime.GC()
 				runtime.ReadMemStats(&m)
-				h = min(h, m.HeapAlloc)
+				h = min(h, subClamp(m.HeapAlloc, m.TotalAlloc-ta1))
 				if h > peak.Load() {
 					peak.Store(h)
 				}
