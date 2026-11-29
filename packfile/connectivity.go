@@ -25,7 +25,7 @@ var ErrUnreferenced = errors.New("packfile: the pack carries an object no ref re
 // to what the pack holds, so the memory it takes follows the input and a push
 // whose tables would not fit is refused with ErrLimit, never answered partly.
 func CheckReferenced(ctx context.Context, res *Result, tips []Tip) error {
-	if err := ctxError(ctx); err != nil {
+	if err := res.alive(ctx); err != nil {
 		return err
 	}
 	b := res.connBudget()
@@ -55,7 +55,7 @@ func CheckReferenced(ctx context.Context, res *Result, tips []Tip) error {
 	}
 	for n := 0; len(stack) > 0; n++ {
 		if n%4096 == 0 {
-			if err := ctxError(ctx); err != nil {
+			if err := res.alive(ctx); err != nil {
 				return err
 			}
 		}
@@ -92,6 +92,15 @@ func (r *Result) connBudget() *budget {
 	return b
 }
 
+// alive is the question "may the check go on?", asked at each of its loops; the
+// tests answer it themselves to cancel at one place in turn.
+func (r *Result) alive(ctx context.Context) error {
+	if r.hooks != nil && r.hooks.alive != nil {
+		return r.hooks.alive()
+	}
+	return ctxError(ctx)
+}
+
 // Tip is a ref's new value.
 type Tip struct {
 	ID ID
@@ -117,7 +126,7 @@ type Tip struct {
 // ErrCorrupt. Lookups in st are made once per distinct id, so their number is
 // bounded by the pack's MaxLinks plus the tips.
 func CheckConnectivity(ctx context.Context, res *Result, st Store, tips []Tip) error {
-	if err := ctxError(ctx); err != nil {
+	if err := res.alive(ctx); err != nil {
 		return err
 	}
 	// The store answers kept below are at most one per link and per tip: they
@@ -165,15 +174,12 @@ func CheckConnectivity(ctx context.Context, res *Result, st Store, tips []Tip) e
 		}
 		return nil
 	}
-	if err := ctxError(ctx); err != nil {
-		return err
-	}
 	for i, tip := range tips {
 		if err := check(tip.ID, tip.Want, "ref tip"); err != nil {
 			return err
 		}
 		if i%1024 == 0 {
-			if err := ctxError(ctx); err != nil {
+			if err := res.alive(ctx); err != nil {
 				return err
 			}
 		}
@@ -183,11 +189,11 @@ func CheckConnectivity(ctx context.Context, res *Result, st Store, tips []Tip) e
 			return err
 		}
 		if i%4096 == 0 {
-			if err := ctxError(ctx); err != nil {
+			if err := res.alive(ctx); err != nil {
 				return err
 			}
 		}
 	}
 	// Never "connected" on a context that has ended.
-	return ctxError(ctx)
+	return res.alive(ctx)
 }

@@ -150,3 +150,33 @@ func TestConnectivityOfAThinPushIntoANonEmptyRepository(t *testing.T) {
 		t.Errorf("thin push, budget short: %v", err)
 	}
 }
+
+// Each place the checks ask whether the context is alive is honoured: the
+// answer is "cancelled" at one of them in turn, and the check says so.
+func TestConnectivityEveryContextCheckIsHonoured(t *testing.T) {
+	pack, tip := chainPack(5)
+	res := mustIndex(t, pack, nil, Limits{})
+	tips := []Tip{{ID: tip, Want: Commit}}
+	ctx := context.Background()
+	runs := map[string]func() error{
+		"referenced":   func() error { return CheckReferenced(ctx, res, tips) },
+		"connectivity": func() error { return CheckConnectivity(ctx, res, nil, tips) },
+	}
+	for name, run := range runs {
+		count := &flakyCtx{Context: ctx}
+		res.hooks = &testHooks{alive: func() error { count.calls++; return nil }}
+		if err := run(); err != nil {
+			t.Fatalf("%s: the accepted push: %v", name, err)
+		}
+		if count.calls < 2 {
+			t.Fatalf("%s: only %d context checks", name, count.calls)
+		}
+		for k := 1; k <= count.calls; k++ {
+			c := &flakyCtx{Context: ctx, k: k}
+			res.hooks = &testHooks{alive: c.Err}
+			if err := run(); !errors.Is(err, context.Canceled) {
+				t.Errorf("%s: cancelled at check %d of %d: %v", name, k, count.calls, err)
+			}
+		}
+	}
+}
