@@ -125,10 +125,13 @@ func TestParseChargesBytesBeforeAllocating(t *testing.T) {
 	in := pktCommands(slashRefs(100, 600))
 	// The lines alone are 60 kB: a memory limit under that is refused, and a
 	// limit of the lines plus the Commands is not.
-	_, err := Parse(pktline.NewReader(bytes.NewReader(in)), Limits{MaxMemoryBytes: 20_000})
+	req, err := Parse(pktline.NewReader(bytes.NewReader(in)), Limits{MaxMemoryBytes: 20_000})
 	var pe *ProtocolError
 	if !errors.As(err, &pe) || !strings.Contains(pe.Msg, "memory") {
 		t.Fatalf("under the limit: %v", err)
+	}
+	if req != nil {
+		t.Fatalf("a refused request came back with a partial result: %d commands", len(req.Commands))
 	}
 	need := int64(100) * (600 + 90 + 2*commandBytes + 4)
 	if _, err := Parse(pktline.NewReader(bytes.NewReader(in)), Limits{MaxMemoryBytes: need}); err != nil {
