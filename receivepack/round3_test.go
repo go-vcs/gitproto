@@ -449,6 +449,9 @@ func TestFoldCollisionAllocationIsBounded(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
+		// This test counts bytes, not seconds: Parse's own time limit would
+		// otherwise expire during the slow shapes under -race and fail the call.
+		req.deadline = time.Now().Add(time.Hour)
 		before := req.mem.used
 		var ferr error
 		alloc := allocOf(func() { _, _, _, ferr = req.FoldCollision() })
@@ -478,17 +481,24 @@ func TestFoldCollisionIsChargedBeforeItAllocates(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The budget is asserted here, not the time: a deadline that expired during
+	// a slow run (-race) would also be a *ProtocolError and hide a missing charge.
+	req.deadline = time.Now().Add(time.Hour)
 	// leave the budget 1 MiB: the keys alone need 3x the request
 	req.mem.max = req.mem.used + 1<<20
 	var ferr error
 	alloc := allocOf(func() { _, _, _, ferr = req.FoldCollision() })
 	var pe *ProtocolError
-	if !errors.As(ferr, &pe) {
+	if !errors.As(ferr, &pe) || !strings.Contains(ferr.Error(), "bytes of memory") {
 		t.Fatalf("a budget of 1 MiB: %v", ferr)
 	}
-	if alloc > 1<<20 {
+	// A refused call allocates nothing of its own: the tables (keys, index, 9000
+	// entries, about 180 kB) are made only after the charge. 32 kB leaves room for
+	// the error value and the runtime's own bookkeeping.
+	if alloc > 32<<10 {
 		t.Errorf("refused after allocating %d bytes", alloc)
 	}
+	t.Logf("refused call allocated %d bytes", alloc)
 	// and the exact edge: the charge of the keys is made in one step, so the
 	// first byte over refuses and the last under does not
 	req.mem.used = 0
