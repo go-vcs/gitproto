@@ -320,3 +320,40 @@ func TestR5ReadStoreWithNoRoomDoesNotAskTheStore(t *testing.T) {
 		t.Errorf("the store was asked with no room left")
 	}
 }
+
+// A growTo that already has the room neither reallocates nor charges.
+func TestR5GrowToWithRoomIsFree(t *testing.T) {
+	b := newBudget(Limits{}.withDefaults())
+	s := make([]int32, 3, 100)
+	got, err := growTo(b, s, 50)
+	if err != nil || cap(got) != 100 || b.live != 0 {
+		t.Errorf("cap %d, live %d, err %v", cap(got), b.live, err)
+	}
+}
+
+type r5FailSrc struct{}
+
+func (r5FailSrc) Read([]byte) (int, error) { return 0, errors.New("boom") }
+
+// A source that fails is reported by Read, not read as an empty answer.
+func TestR5StreamReadReportsASourceError(t *testing.T) {
+	s := newStream(r5FailSrc{}, io.Discard, sha1.New(), 1<<20)
+	if n, err := s.Read(make([]byte, 8)); err == nil {
+		t.Errorf("Read returned %d, nil after the source failed", n)
+	}
+}
+
+// One refusal of the deadline, asked once, reaches the caller of the inflate.
+func TestR5AliveReaderReportsOneRefusal(t *testing.T) {
+	late := errors.New("deadline")
+	asked := 0
+	a := &aliveReader{r: bytes.NewReader(make([]byte, 4*scanSlice)), alive: func() error {
+		if asked++; asked == 2 {
+			return late
+		}
+		return nil
+	}}
+	if _, err := io.Copy(io.Discard, a); !errors.Is(err, late) {
+		t.Errorf("err %v", err)
+	}
+}
