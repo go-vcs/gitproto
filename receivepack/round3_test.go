@@ -12,9 +12,11 @@ package receivepack
 import (
 	"bufio"
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
@@ -469,21 +471,39 @@ func TestFoldBoundsAreMeasuredAgainstThisXText(t *testing.T) {
 	if !ok {
 		t.Fatal("no build info in this test binary, so the linked x/text version is unknown: " + remeasure)
 	}
+	// What is linked is the replacement, if there is one.
+	var linked, path string
 	for _, d := range bi.Deps {
-		if d.Path != "golang.org/x/text" {
-			continue
+		if d.Path == "golang.org/x/text" {
+			linked, path = d.Version, d.Path
+			if d.Replace != nil {
+				linked, path = d.Replace.Version, d.Replace.Path
+			}
 		}
-		// What is linked is the replacement, if there is one.
-		linked, path := d.Version, d.Path
-		if d.Replace != nil {
-			linked, path = d.Replace.Version, d.Replace.Path
-		}
-		if path != "golang.org/x/text" || linked != xtextMeasured {
-			t.Fatalf("%s %s is linked but the fold allocation bounds were measured against golang.org/x/text %s: %s", path, linked, xtextMeasured, remeasure)
-		}
-		return
 	}
-	t.Fatal("golang.org/x/text is not among the linked modules: " + remeasure)
+	if path == "" {
+		// A test binary built by some toolchains (go1.26 on CI) carries no
+		// dependency list: the build list the go command resolves is the same
+		// answer, replace directives included.
+		out, err := exec.Command("go", "list", "-m", "-json", "golang.org/x/text").Output()
+		if err != nil {
+			t.Fatalf("the linked x/text version is unknown (no dependency in the build info, go list: %v): %s", err, remeasure)
+		}
+		var m struct {
+			Path, Version string
+			Replace       *struct{ Path, Version string }
+		}
+		if err := json.Unmarshal(out, &m); err != nil {
+			t.Fatalf("go list -m -json golang.org/x/text: %v: %s", err, remeasure)
+		}
+		linked, path = m.Version, m.Path
+		if m.Replace != nil {
+			linked, path = m.Replace.Version, m.Replace.Path
+		}
+	}
+	if path != "golang.org/x/text" || linked != xtextMeasured {
+		t.Fatalf("%s %q is linked but the fold allocation bounds were measured against golang.org/x/text %s: %s", path, linked, xtextMeasured, remeasure)
+	}
 }
 
 // foldTotalBounds: TOTAL bytes allocated by FoldCollision over 9000 refs of 17
