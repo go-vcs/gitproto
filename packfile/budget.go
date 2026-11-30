@@ -27,6 +27,8 @@ type budget struct {
 	live     int64
 	inflated int64
 	peakLive int64
+	// byChan splits inflated by channel; its sum is inflated.
+	byChan [nChannels]int64
 
 	// disk is what has been written to the quarantine directory's pack file
 	// (the received stream, then each appended base), against maxDisk.
@@ -137,8 +139,25 @@ func (b *budget) chargeLive(n int64) error {
 // releaseLive gives back n bytes that were dropped.
 func (b *budget) releaseLive(n int64) { b.live -= n }
 
-// chargeInflated accounts n bytes about to be inflated or produced.
-func (b *budget) chargeInflated(n int64) error {
+// channel names one kind of work charged against MaxTotalBytes. Each has its
+// own running total (byChan), so that a test can compare what was really done
+// on that channel with what was charged to it.
+type channel uint8
+
+const (
+	chInflate channel = iota // bytes inflated: entries and delta streams
+	chStore                  // bytes read from the object store
+	chDelta                  // bytes of delta results produced
+	chScan                   // bytes of names scanned by the object parsers
+	chHash                   // bytes hashed again when the pack is completed
+	nChannels
+)
+
+// chargeInflated accounts n bytes about to be inflated.
+func (b *budget) chargeInflated(n int64) error { return b.chargeWork(chInflate, n) }
+
+// chargeWork accounts n bytes of work about to be done on channel ch.
+func (b *budget) chargeWork(ch channel, n int64) error {
 	if n < 0 {
 		panic("packfile: negative charge")
 	}
@@ -146,6 +165,7 @@ func (b *budget) chargeInflated(n int64) error {
 		return limitErr("objects total more than %d bytes", lim)
 	}
 	b.inflated += n
+	b.byChan[ch] += n
 	return nil
 }
 
@@ -281,7 +301,7 @@ func (s *linkSink) scan(n int) error {
 	w := s.work
 	s.work = 0
 	if s.b != nil {
-		if err := s.b.chargeInflated(w); err != nil {
+		if err := s.b.chargeWork(chScan, w); err != nil {
 			return err
 		}
 	}

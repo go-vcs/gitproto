@@ -106,6 +106,9 @@ type indexer struct {
 	deadline time.Time
 
 	visit func(id ID, t Type, data []byte) error // Result.Objects replay only
+	// visitDup, set with visit by the collision belt only, is given the entry
+	// (and content) of a delta that rebuilds an appended thin base.
+	visitDup func(k int32, t Type, data []byte) error
 
 	zr       io.ReadCloser
 	br       *bufio.Reader // pass two's reader of the pack file
@@ -126,6 +129,9 @@ type testHooks struct {
 	budget func(*budget)
 	// alive is asked at every check of the context, and may refuse it.
 	alive func() error
+	// delta receives the size of every delta result the moment it is produced:
+	// an independent counter of the bytes charged to chDelta.
+	delta func(n int)
 }
 
 // Index reads a pack from src, verifies it, resolves its deltas (completing a
@@ -190,12 +196,11 @@ func indexWith(ctx context.Context, src io.Reader, dir string, st Store, lim Lim
 	defer undo()
 	s := newStream(csrc, f, sum, lim.MaxPackBytes)
 	ix.b.recv = &s.read
+	// The received stream is the first charge against MaxQuarantineBytes (the
+	// thin bases appended later are the rest), made by the stream itself before
+	// each write to the quarantine file.
+	s.charge = ix.b.chargeDisk
 	if err := ix.readPack(s, sum); err != nil {
-		return nil, err
-	}
-	// The received stream is in the quarantine file: it is the first charge
-	// against MaxQuarantineBytes, the thin bases appended later are the rest.
-	if err := ix.b.chargeDisk(s.read); err != nil {
 		return nil, err
 	}
 	// Pass one is over: its scratch buffer is released.
@@ -261,7 +266,10 @@ func (ix *indexer) headroom() int {
 // leave: the store does not hold more than that to answer.
 func (ix *indexer) readStore(id ID) (Type, []byte, error) {
 	room := ix.headroom()
-	typ, data, err := ix.st.Read(ix.ctx, id, max(room, 0))
+	if room < 0 {
+		return 0, nil, limitErr("object %s: no bytes left in the budget", id)
+	}
+	typ, data, err := ix.st.Read(ix.ctx, id, room)
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
 			return 0, nil, err
@@ -277,7 +285,12 @@ func (ix *indexer) readStore(id ID) (Type, []byte, error) {
 		}
 		return 0, nil, err
 	}
-	if err := ix.b.chargeInflated(int64(len(data))); err != nil {
+	// The store was asked for no more than room and must not return more: an
+	// answer past it is refused before it is charged or kept.
+	if len(data) > room {
+		return 0, nil, limitErr("object %s: the store returned %d bytes, %d were left in the budget", id, len(data), room)
+	}
+	if err := ix.b.chargeWork(chStore, int64(len(data))); err != nil {
 		return 0, nil, err
 	}
 	if err := ix.b.chargeLive(int64(len(data))); err != nil {
@@ -319,24 +332,57 @@ func (ix *indexer) compareWithStore() error {
 	v := *ix // the replay shares the budget: its work is this call's work
 	v.zr = nil
 	v.stack = nil // its own stack, charged and released by replay
+	cmp := ix.compareStored
 	same := func(id ID, t Type, data []byte) error {
 		i, ok := ix.ids.get(ix.ents, id)
 		if !ok || ix.ents[i].stType == 0 {
 			return nil
 		}
-		pt := ix.ents[i].stType
-		st, sd, err := ix.readStore(id)
-		if err != nil {
-			return err
+		return cmp(id, ix.ents[i].stType, t, data)
+	}
+	// A delta of the pack that rebuilds an appended thin base is not in the id
+	// table (see register): its own content is compared with the store's too.
+	v.visitDup = func(k int32, t Type, data []byte) error {
+		if ix.ents[k].stType == 0 {
+			return nil
 		}
-		defer ix.b.releaseLive(int64(len(sd)))
-		if pt != t || st != t || !bytes.Equal(sd, data) {
-			return fmt.Errorf("%w: object %s differs from the one in the store", ErrCollision, id)
-		}
-		return nil
+		return cmp(ix.ents[k].id, ix.ents[k].stType, t, data)
 	}
 	v.visit = same
 	return v.replay(same)
+}
+
+// compareStored reads object id from the store (charged) and refuses data of
+// type t if it is not what the store holds, whose type is pt.
+func (ix *indexer) compareStored(id ID, pt Type, t Type, data []byte) error {
+	st, sd, err := ix.readStore(id)
+	if err != nil {
+		return err
+	}
+	defer ix.b.releaseLive(int64(len(sd)))
+	if pt != t || st != t || !bytes.Equal(sd, data) {
+		return fmt.Errorf("%w: object %s differs from the one in the store", ErrCollision, id)
+	}
+	return nil
+}
+
+// collisionAt is asked when a delta cannot be applied to the content of entry
+// i: a content that is not the store's own under the same id (a collision) is
+// the better verdict, and does not depend on which of two bases was resolved
+// first. It returns nil when the store has no such object, or cannot say.
+func (ix *indexer) collisionAt(i int32, t Type, data []byte) error {
+	if ix.st == nil || ix.visit != nil {
+		return nil
+	}
+	id := ix.ents[i].id
+	pt, ok, err := ix.st.Type(ix.ctx, id)
+	if err != nil || !ok {
+		return nil
+	}
+	if err := ix.compareStored(id, pt, t, data); errors.Is(err, ErrCollision) {
+		return err
+	}
+	return nil
 }
 
 // aliveCheck is called between objects.
@@ -420,6 +466,26 @@ func wrapInflate(err error) error {
 	}
 	// Anything else is the source's or the file's own failure, not the pack's.
 	return err
+}
+
+// aliveReader asks alive every scanSlice bytes read through it, so an inflate
+// that outlasts the deadline stops with its error.
+type aliveReader struct {
+	r     io.Reader
+	alive func() error
+	n     int
+}
+
+func (a *aliveReader) Read(p []byte) (int, error) {
+	if a.n >= scanSlice {
+		a.n = 0
+		if err := a.alive(); err != nil {
+			return 0, err
+		}
+	}
+	n, err := a.r.Read(p)
+	a.n += n
+	return n, err
 }
 
 type sliceWriter struct{ b []byte }
@@ -725,7 +791,9 @@ func (ix *indexer) whole(i int32) ([]byte, error) {
 		return nil, err
 	}
 	w := &sliceWriter{b: make([]byte, 0, e.size)}
-	if err := inflateExact(zr, int(e.size), w); err != nil {
+	// The deadline is asked every scanSlice bytes of the inflate: one entry may
+	// be as large as MaxObjectBytes.
+	if err := inflateExact(&aliveReader{r: zr, alive: ix.aliveCheck}, int(e.size), w); err != nil {
 		return nil, err
 	}
 	return w.b, nil
@@ -777,7 +845,7 @@ func (ix *indexer) walk(i int32, typ Type, data []byte) error {
 	if ix.stack, err = growTo(ix.b, ix.stack[:0], 1); err != nil {
 		return err
 	}
-	ix.stack = append(ix.stack, frame{it: ix.kids(i), data: data})
+	ix.stack = append(ix.stack, frame{it: ix.kids(i), data: data, idx: i})
 	for len(ix.stack) > 0 {
 		top := len(ix.stack) - 1
 		f := &ix.stack[top]
@@ -802,13 +870,21 @@ func (ix *indexer) walk(i int32, typ Type, data []byte) error {
 		if err := ix.b.chargeLive(rs); err != nil {
 			return err
 		}
-		if err := ix.b.chargeInflated(rs); err != nil {
+		if err := ix.b.chargeWork(chDelta, rs); err != nil {
 			return err
 		}
 		res, err := ApplyDelta(f.data, d, int(rs))
 		ix.b.releaseLive(int64(len(d)))
 		if err != nil {
+			if errors.Is(err, ErrCorrupt) {
+				if cerr := ix.collisionAt(f.idx, typ, f.data); cerr != nil {
+					return cerr
+				}
+			}
 			return err
+		}
+		if ix.hooks != nil && ix.hooks.delta != nil {
+			ix.hooks.delta(len(res))
 		}
 		e := &ix.ents[k]
 		dupOfBase := false
@@ -818,6 +894,11 @@ func (ix *indexer) walk(i int32, typ Type, data []byte) error {
 			// delta built again was visited with that base.
 			if e.dupBase {
 				dupOfBase = true
+				if ix.visitDup != nil {
+					if err := ix.visitDup(k, typ, res); err != nil {
+						return err
+					}
+				}
 			} else if err := ix.visit(e.id, typ, res); err != nil {
 				return err
 			}
@@ -843,15 +924,22 @@ func (ix *indexer) walk(i int32, typ Type, data []byte) error {
 			ix.b.releaseLive(int64(len(f.data)))
 			f.data = nil
 		}
+		it := ix.kids(k)
 		if dupOfBase {
-			ix.b.releaseLive(int64(len(res)))
-			continue
+			// The REF_DELTA kids of this id were resolved from the appended
+			// copy; the OFS_DELTA kids of THIS entry were not, and are walked
+			// from here (else the verdict depends on the order of the ids).
+			it = kidIter{ofs: ix.ents[k].firstOfs}
+			if !ix.hasNext(&it) {
+				ix.b.releaseLive(int64(len(res)))
+				continue
+			}
 		}
 		// The child's frame: its capacity is charged before it is stored.
 		if ix.stack, err = growTo(ix.b, ix.stack, len(ix.stack)+1); err != nil {
 			return err
 		}
-		ix.stack = append(ix.stack, frame{it: ix.kids(k), data: res})
+		ix.stack = append(ix.stack, frame{it: it, data: res, idx: k})
 	}
 	return nil
 }
@@ -860,6 +948,7 @@ func (ix *indexer) walk(i int32, typ Type, data []byte) error {
 type frame struct {
 	it   kidIter
 	data []byte
+	idx  int32 // the entry whose content data is
 }
 
 // releaseStack gives back what the resolver's stack was charged.

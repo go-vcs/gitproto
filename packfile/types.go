@@ -259,6 +259,11 @@ func (l Limits) Validate() error {
 	if int64(l.MaxObjectBytes) > math.MaxInt32 {
 		return errors.New("packfile: MaxObjectBytes above 2 GiB")
 	}
+	// Entries are indexed in 32 bits, and a thin pack appends at most one base
+	// per received delta: twice the announced count must fit.
+	if int64(l.MaxObjects) > math.MaxInt32/2 {
+		return errors.New("packfile: MaxObjects above 1073741823")
+	}
 	return nil
 }
 

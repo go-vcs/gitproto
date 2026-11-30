@@ -1,6 +1,7 @@
 package packfile
 
 import (
+	"errors"
 	"hash"
 	"hash/crc32"
 	"io"
@@ -25,6 +26,9 @@ type stream struct {
 	crcOn bool
 	err   error  // sticky sink error
 	pend  []byte // bytes handed out and not yet written to out
+	// charge, when set, accounts n bytes about to be written to out; a refusal
+	// is the sticky error.
+	charge func(n int64) error
 }
 
 func newStream(src io.Reader, out io.Writer, sum hash.Hash, limit int64) *stream {
@@ -55,13 +59,23 @@ func (s *stream) flush() {
 // anything reads the file back; readPack ends with it.
 func (s *stream) drain() {
 	if len(s.pend) > 0 && s.err == nil {
-		_, s.err = s.out.Write(s.pend)
+		// The bytes are charged to the quarantine BEFORE they are written: a
+		// refusal leaves them unwritten, and the sticky error stops the read.
+		if s.charge != nil {
+			s.err = s.charge(int64(len(s.pend)))
+		}
+		if s.err == nil {
+			_, s.err = s.out.Write(s.pend)
+		}
 	}
 	s.pend = s.pend[:0]
 }
 
 func (s *stream) fill() error {
 	s.flush()
+	if s.err != nil && errors.Is(s.err, ErrLimit) {
+		return s.err // the quarantine is full: read no further
+	}
 	s.pos, s.end, s.mark = 0, 0, 0
 	for tries := 0; tries < 100; tries++ {
 		n, err := s.src.Read(s.buf[:])
