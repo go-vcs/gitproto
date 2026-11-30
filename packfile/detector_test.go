@@ -9,6 +9,7 @@ import (
 	"hash/adler32"
 	"io"
 	"runtime"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -523,7 +524,43 @@ func pick(small bool, full, compact int) int {
 
 func detShapes() []detShape { return detShapesSized(false) }
 
+// The packs are built once per size and shared: building them (pattern, zlib)
+// costs seconds under the race detector, and five tests ask for the same
+// shapes. Pack bytes and stores are read-only for every caller.
+var (
+	shapesOnce [2]sync.Once
+	shapesMemo [2][]detShape
+	reprosOnce [2]sync.Once
+	reprosMemo [2][]detRepro
+)
+
+func sizeIdx(small bool) int {
+	if small {
+		return 1
+	}
+	return 0
+}
+
 func detShapesSized(small bool) []detShape {
+	i := sizeIdx(small)
+	shapesOnce[i].Do(func() { shapesMemo[i] = buildShapes(small) })
+	return append([]detShape(nil), shapesMemo[i]...)
+}
+
+func detReprosSized(small bool) []detRepro {
+	i := sizeIdx(small)
+	reprosOnce[i].Do(func() { reprosMemo[i] = buildRepros(small) })
+	out := append([]detRepro(nil), reprosMemo[i]...)
+	for k, r := range out {
+		// A fresh recorder per call: a.asked is checked against MaxLiveBytes.
+		if a, ok := r.st.(*askStore); ok {
+			out[k].st = &askStore{Store: a.Store}
+		}
+	}
+	return out
+}
+
+func buildShapes(small bool) []detShape {
 	var out []detShape
 
 	var p packBuilder
@@ -549,11 +586,11 @@ func detShapesSized(small bool) []detShape {
 	// and compares), beside a thin base: the store is read on both paths.
 	p = packBuilder{}
 	st = mapStore{}
-	held := pattern(1<<20, 11)
+	held := pattern(pick(small, 1<<20, 256<<10), 11)
 	st.add(Blob, held)
 	hb := p.blob(held)
 	p.ofs(hb, tag(7, 16))
-	p.thin(st, pattern(1<<20, 12), tag(8, 16))
+	p.thin(st, pattern(pick(small, 1<<20, 256<<10), 12), tag(8, 16))
 	out = append(out, detShape{"pack objects also in the store, and a thin base", fastPack(p.objs), st})
 
 	tree := pobj{typ: 2, data: bigTree(pick(small, 30000, 3000))}
@@ -578,6 +615,7 @@ func detShapesSized(small bool) []detShape {
 
 func TestDetectorAcceptedPacks(t *testing.T) {
 	for _, s := range detShapes() {
+		shapeStart := time.Now()
 		gen := detRun(t, s.pack, s.st, detGenLimits(Limits{}), false)
 		if gen.err != nil {
 			t.Fatalf("%s: %v", s.name, gen.err)
@@ -615,6 +653,7 @@ func TestDetectorAcceptedPacks(t *testing.T) {
 		if m := detRun(t, s.pack, s.st, tight, false); !errors.Is(m.err, ErrLimit) {
 			t.Errorf("%s: one inflated byte less is not refused: %v", s.name, m.err)
 		}
+		t.Logf("%s: %v in all", s.name, time.Since(shapeStart))
 	}
 }
 
@@ -667,7 +706,7 @@ type detRepro struct {
 
 func detRepros() []detRepro { return detReprosSized(false) }
 
-func detReprosSized(small bool) []detRepro {
+func buildRepros(small bool) []detRepro {
 	var out []detRepro
 
 	// A pack of 34 MiB class whose tables outweigh the bound: one entry row per

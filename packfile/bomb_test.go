@@ -29,6 +29,10 @@ func inBombChild(t *testing.T) bool {
 		limitAddressSpace(t)
 		return true
 	}
+	// The parent only waits for its child, which has its own heap and limits:
+	// the bombs run side by side, after the serial tests (the detector's heap
+	// readings among them) have finished.
+	t.Parallel()
 	cmd := exec.Command(os.Args[0], "-test.run=^"+t.Name()+"$", "-test.count=1", "-test.v")
 	cmd.Env = append(os.Environ(), bombChild+"=1", "GOMEMLIMIT=192MiB")
 	out, err := cmd.CombinedOutput()

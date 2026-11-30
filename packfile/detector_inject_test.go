@@ -113,7 +113,26 @@ func TestEveryChargeRefusalIsAnError(t *testing.T) {
 		lim.MaxLiveBytes, lim.MaxTotalBytes = 0, 0
 		all = append(all, scenario{r.name + " (accepted twin)", r.pack, r.st, lim})
 	}
+	// The scenarios share nothing (each call has its own hooks and directory,
+	// no global is written) and nothing here measures the heap, so they run in
+	// parallel: parallel tests start only once every serial test of the package
+	// has finished, so they cannot disturb the heap readings of the detector.
 	for _, s := range all {
+		t.Run(s.name, func(t *testing.T) {
+			t.Parallel()
+			everyChargeRefusal(t, s.name, s.pack, s.st, s.lim)
+		})
+	}
+}
+
+func everyChargeRefusal(t *testing.T, name string, pack []byte, st Store, lim Limits) {
+	type scenario struct {
+		name string
+		pack []byte
+		st   Store
+		lim  Limits
+	}
+	for _, s := range []scenario{{name, pack, st, lim}} {
 		// The refusal is injected, not earned: the limits are out of the way.
 		s.lim = detGenLimits(s.lim)
 		sites, total := chargeSites(t, s.pack, s.st, s.lim)
