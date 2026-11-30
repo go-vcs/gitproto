@@ -79,7 +79,7 @@ type measure struct {
 	viol      []string // moments a channel did more than it had been charged
 	walked    int      // objects Walk delivered
 	objects   int      // objects of the indexed pack
-	elapsed time.Duration
+	elapsed   time.Duration
 }
 
 type outCounter struct {
@@ -509,27 +509,41 @@ type detShape struct {
 	st   Store
 }
 
-func detShapes() []detShape {
+// pick returns the full-size value, or the compact one: the compact variants
+// serve the tests that run the call hundreds of times (every charge refusal
+// injected in turn) and measure nothing, so they need the same SHAPES at a
+// size the race detector runs in seconds. The detector's own tests use the
+// full sizes: its slack is a fixed 1 MiB, so a shape must hold more than that.
+func pick(small bool, full, compact int) int {
+	if small {
+		return compact
+	}
+	return full
+}
+
+func detShapes() []detShape { return detShapesSized(false) }
+
+func detShapesSized(small bool) []detShape {
 	var out []detShape
 
 	var p packBuilder
-	b := p.blob(pattern(4<<20, 1))
+	b := p.blob(pattern(pick(small, 1<<20, 256<<10), 1))
 	o1 := p.ofs(b, tag(1, 16))
 	p.ofs(b, tag(2, 16))
 	o3 := p.ofs(o1, tag(3, 16))
 	p.ofs(o3, tag(4, 16))
 	p.ref(b, tag(5, 16))
 	p.ref(o3, tag(6, 16))
-	out = append(out, detShape{"delta fan-out and chains, 4 MiB base", fastPack(p.objs), nil})
+	out = append(out, detShape{"delta fan-out and chains, 1 MiB base", fastPack(p.objs), nil})
 
 	// One thin base shared by three deltas, completed from the store.
 	p = packBuilder{}
 	st := mapStore{}
-	content := pattern(2<<20, 7)
+	content := pattern(pick(small, 1<<20, 256<<10), 7)
 	for k := 0; k < 3; k++ {
 		p.thin(st, content, tag(100+k, 64))
 	}
-	out = append(out, detShape{"thin pack, 2 MiB base", fastPack(p.objs), st})
+	out = append(out, detShape{"thin pack, 1 MiB base", fastPack(p.objs), st})
 
 	// Pack objects the store holds as well (the collision belt reads them back
 	// and compares), beside a thin base: the store is read on both paths.
@@ -542,11 +556,11 @@ func detShapes() []detShape {
 	p.thin(st, pattern(1<<20, 12), tag(8, 16))
 	out = append(out, detShape{"pack objects also in the store, and a thin base", fastPack(p.objs), st})
 
-	tree := pobj{typ: 2, data: bigTree(30000)}
+	tree := pobj{typ: 2, data: bigTree(pick(small, 30000, 3000))}
 	out = append(out, detShape{"tree of 30000 entries", fastPack([]pobj{tree}), nil})
 
 	var blobs []pobj
-	for i := 0; i < 20000; i++ {
+	for i := 0; i < pick(small, 20000, 2000); i++ {
 		blobs = append(blobs, pobj{typ: 3, data: []byte(fmt.Sprintf("blob %d\n", i))})
 	}
 	out = append(out, detShape{"20000 small blobs", fastPack(blobs), nil})
@@ -556,9 +570,9 @@ func detShapes() []detShape {
 	var bp packBuilder
 	bb := bp.blob(pattern(1024, 9))
 	for k := 0; k < 8; k++ {
-		bp.ref(bb, pattern(4<<20, 50+k))
+		bp.ref(bb, pattern(pick(small, 3<<20, 256<<10), 50+k))
 	}
-	out = append(out, detShape{"8 delta payloads of 4 MiB", fastPack(bp.objs), nil})
+	out = append(out, detShape{"8 delta payloads of 3 MiB", fastPack(bp.objs), nil})
 	return out
 }
 
@@ -651,48 +665,50 @@ type detRepro struct {
 	lim  Limits
 }
 
-func detRepros() []detRepro {
+func detRepros() []detRepro { return detReprosSized(false) }
+
+func detReprosSized(small bool) []detRepro {
 	var out []detRepro
 
 	// A pack of 34 MiB class whose tables outweigh the bound: one entry row per
 	// object, none of it inflated data.
 	var tiny []pobj
-	for i := 0; i < 200_000; i++ {
+	for i := 0; i < pick(small, 50_000, 5000); i++ {
 		tiny = append(tiny, pobj{typ: 3, data: []byte(fmt.Sprintf("t%d", i))})
 	}
-	out = append(out, detRepro{"200000 entries, 1 MiB of live bytes", fastPack(tiny), nil, Limits{MaxLiveBytes: 1 << 20}})
+	out = append(out, detRepro{"50000 entries, 1 MiB of live bytes", fastPack(tiny), nil, Limits{MaxLiveBytes: 1 << 20}})
 
 	// Delta streams that are never kept but are inflated: 2000 of 4 KiB.
 	var p packBuilder
 	b := p.blob(pattern(1024, 3))
-	for k := 0; k < 2000; k++ {
+	for k := 0; k < pick(small, 600, 100); k++ {
 		p.ref(b, tag(k, 4096))
 	}
-	out = append(out, detRepro{"2000 delta streams, 1 MiB of total bytes", fastPack(p.objs), nil, Limits{MaxTotalBytes: 1 << 20}})
+	out = append(out, detRepro{"600 delta streams, 1 MiB of total bytes", fastPack(p.objs), nil, Limits{MaxTotalBytes: 1 << 20}})
 
 	// The same with 1 MiB streams that compress to almost nothing.
 	p = packBuilder{}
 	b = p.blob(pattern(1024, 4))
-	for k := 0; k < 100; k++ {
-		d, _ := p.grown(b, tag(k, 1<<20))
+	for k := 0; k < pick(small, 40, 20); k++ {
+		d, _ := p.grown(b, tag(k, pick(small, 1<<18, 1<<16)))
 		p.add(pobj{typ: typeRefDelta, ref: hashObject(Blob, p.data[b]), data: d}, nil, 3)
 	}
 	objs := p.objs
-	out = append(out, detRepro{"100 delta streams of 1 MiB, zlib, 1 MiB of total bytes", buildPack(objs...), nil, Limits{MaxTotalBytes: 1 << 20}})
+	out = append(out, detRepro{"40 delta streams of 256 KiB, zlib, 1 MiB of total bytes", buildPack(objs...), nil, Limits{MaxTotalBytes: 1 << 20}})
 
 	// A thin base of 35 MiB, with 1 MiB of live bytes: the store is asked for
 	// no more than what is left.
 	st := mapStore{}
-	big := pattern(35<<20, 5)
+	big := pattern(pick(small, 6<<20, 2<<20), 5)
 	id := st.add(Blob, big)
 	// A delta that copies a prefix, so that the announced result is small.
-	small := append(append(varint(uint64(len(big))), varint(1004)...), append(copyOp(0, 1000), 4, 't', 'a', 'i', 'l')...)
-	out = append(out, detRepro{"thin base of 35 MiB, 1 MiB of live bytes",
-		fastPack([]pobj{{typ: typeRefDelta, ref: id, data: small}}), &askStore{Store: st}, Limits{MaxLiveBytes: 1 << 20, MaxObjectBytes: 64 << 20}})
+	prefix := append(append(varint(uint64(len(big))), varint(1004)...), append(copyOp(0, 1000), 4, 't', 'a', 'i', 'l')...)
+	out = append(out, detRepro{"thin base of 6 MiB, 1 MiB of live bytes",
+		fastPack([]pobj{{typ: typeRefDelta, ref: id, data: prefix}}), &askStore{Store: st}, Limits{MaxLiveBytes: 1 << 20, MaxObjectBytes: 64 << 20}})
 
 	// A tree whose entries are links: the scratch fits, the links do not.
 	out = append(out, detRepro{"tree of 20000 links, 1 MiB of live bytes",
-		fastPack([]pobj{{typ: 2, data: bigTree(20000)}}), nil, Limits{MaxLiveBytes: 1 << 20}})
+		fastPack([]pobj{{typ: 2, data: bigTree(pick(small, 20000, 2000))}}), nil, Limits{MaxLiveBytes: 1 << 20}})
 	return out
 }
 

@@ -45,8 +45,9 @@ func TestBombZlibInflatesBeyondDeclaredSize(t *testing.T) {
 	if !inBombChild(t) {
 		return
 	}
-	// 64 MiB of zeros deflate to ~64 KiB; the entry announces 10 bytes.
-	zeros := make([]byte, 64<<20)
+	// 8 MiB of zeros deflate to ~8 KiB; the entry announces 10 bytes (64 MiB
+	// took 25 s to build under the race detector).
+	zeros := make([]byte, 8<<20)
 	pack := withTrailer(append(append(packHeader(1), entryHeader(3, 10)...), zdeflate(zeros)...))
 	zeros = nil
 	refuses(t, "zlib bomb", pack, nil, Limits{}, ErrCorrupt, "more than the announced")

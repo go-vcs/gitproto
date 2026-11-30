@@ -74,7 +74,7 @@ func TestEveryChargeRefusalIsAnError(t *testing.T) {
 		lim  Limits
 	}
 	var all []scenario
-	for _, s := range detShapes() {
+	for _, s := range detShapesSized(true) {
 		all = append(all, scenario{s.name, s.pack, s.st, Limits{}})
 	}
 	tp, tst, _ := thinRepoPack(3)
@@ -107,7 +107,7 @@ func TestEveryChargeRefusalIsAnError(t *testing.T) {
 		}
 		all = append(all, scenario{"tree that stacks duplicate candidates", fastPack([]pobj{{typ: 2, data: tr}}), nil, Limits{}})
 	}
-	for _, r := range detRepros() {
+	for _, r := range detReprosSized(true) {
 		// The accepted twin: the same pack, with the limits that refused it lifted.
 		lim := r.lim
 		lim.MaxLiveBytes, lim.MaxTotalBytes = 0, 0
