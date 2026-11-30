@@ -148,11 +148,12 @@ func (f *folder) pipelineCGJ(s string) (string, bool) {
 // "main.LOCK" or "main.loc<U+212A>" onto "main.lock" makes it the lock file of
 // "main". It allocates, cumulatively over its steps, under 64 times len(name)
 // for a name of 256 bytes or more (a shorter one pays mostly the fixed cost of
-// the folder, about 4 KiB) (measured: 56.9x for U+16126 at 10943-10999 bytes, the worst of a dense scan,
-// TestCheckRefNameCumulativeAllocationDenseScan; the factor is not monotonic in
-// the length; the name is refused, but only after the allocation), of which
-// about 9-13 times is live at once (MODELLED by TestCheckRefNameLiveBytesWithinDoc,
-// not measured; transientFactor, 24, is what a caller charges). None is
+// the folder, about 4 KiB) (measured: 56.9x for U+16126 at 10943-10999 bytes,
+// the worst of a dense scan, TestCheckRefNameCumulativeAllocationDenseScan; the
+// factor is not monotonic in the length; the name is refused, but only after
+// the allocation), of which about 9-13 times is live at once (MODELLED by
+// TestCheckRefNameLiveBytesWithinDoc, not measured; transientFactor, 24, is
+// what a caller charges). None is
 // retained and no budget is charged for it: CheckRefName has none. An ASCII
 // name allocates nothing.
 func foldRefusal(name string) error {
