@@ -339,17 +339,23 @@ func TestFoldCollisionOfACopyKeepsTheBudget(t *testing.T) {
 		refs = append(refs, "refs/heads/"+strings.Repeat("é", 400)+string(rune('a'+i%26))+strings.Repeat("x", i/26+1))
 	}
 	in := pktCommands(refs)
-	lim := Limits{MaxMemoryBytes: int64(len(in)) + 2000*150, MaxRequestBytes: int64(len(in)) + 1}
+	lim := Limits{MaxMemoryBytes: int64(len(in)) + 2000*150, MaxRequestBytes: int64(len(in)) + 1, Timeout: time.Hour}
 	req, err := Parse(pktline.NewReader(bytes.NewReader(in)), lim)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, _, err := req.FoldCollision(); err == nil {
-		t.Fatal("the operator's budget did not refuse the fold: the shape is too small")
+	// The memory refusal is asserted, not any error: Parse's own time limit
+	// (30 s) would also refuse, and hide a copy that got a fresh budget.
+	req.deadline = time.Now().Add(time.Hour)
+	_, _, _, err = req.FoldCollision()
+	if err == nil || !strings.Contains(err.Error(), "bytes of memory") {
+		t.Fatalf("the operator's budget did not refuse the fold (shape too small?): %v", err)
 	}
 	cp := *req
-	if _, _, _, err := cp.FoldCollision(); err == nil {
-		t.Error("a copy of the Request got another budget")
+	cp.deadline = time.Now().Add(time.Hour)
+	_, _, _, err = cp.FoldCollision()
+	if err == nil || !strings.Contains(err.Error(), "bytes of memory") {
+		t.Errorf("a copy of the Request did not keep the budget: %v", err)
 	}
 }
 
