@@ -442,6 +442,11 @@ func foldShapes() map[string][]string {
 // foldAllocBounds: allocated bytes over request bytes, per shape. Measured:
 // slash 1.035, ascii 1.035, marks 5.24, U+0587 18.82, slash+U+1D160 26.48,
 // U+1D160 29.09.
+//
+// The non-ASCII ratios measure the copies golang.org/x/text makes (cases, norm),
+// measured against x/text v0.44.0 (xtextMeasured below): a new x/text may move
+// them with no change here, and TestFoldBoundsAreMeasuredAgainstThisXText then
+// fails and says to re-measure. The ASCII bounds do not depend on x/text.
 var foldAllocBounds = map[string]float64{
 	"slash /x":       1.06,
 	"ascii upper":    1.06,
@@ -449,6 +454,78 @@ var foldAllocBounds = map[string]float64{
 	"U+0587":         19.2,
 	"slash+U+1D160":  27.0,
 	"U+1D160":        29.8,
+}
+
+// xtextMeasured is the golang.org/x/text version foldAllocBounds and
+// foldPerRefBounds were measured against.
+const xtextMeasured = "v0.44.0"
+
+// TestFoldBoundsAreMeasuredAgainstThisXText fails when go.mod requires another
+// x/text than the one the non-ASCII bounds were measured against.
+func TestFoldBoundsAreMeasuredAgainstThisXText(t *testing.T) {
+	mod, err := os.ReadFile(filepath.Join("..", "go.mod"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var have string
+	for _, line := range strings.Split(string(mod), "\n") {
+		if f := strings.Fields(line); len(f) >= 2 && f[0] == "golang.org/x/text" {
+			have = f[1]
+		}
+	}
+	if have == "" {
+		t.Fatal("go.mod does not require golang.org/x/text")
+	}
+	if have != xtextMeasured {
+		t.Fatalf("go.mod requires golang.org/x/text %s but the fold allocation bounds were measured against %s: re-measure the bounds (TestFoldCollisionAllocationIsBounded, TestFoldCollisionPerRefBound), then update xtextMeasured and the comment on foldAllocBounds", have, xtextMeasured)
+	}
+}
+
+// foldPerRefBounds: allocated bytes PER REF on refs of 17 bytes plus a suffix,
+// where the fixed cost of a ref is most of the allocation, so that a few dozen
+// uncharged bytes per ref show. Measured on 2026-11-30 (x/text v0.44.0, go1.27.4,
+// n = 4500 and 9000 agree to within 1 byte per ref): ASCII 44.9, "é" 1276.9,
+// U+1D160 1324.9, U+0587 636.9. ASCII is principled (a 24-byte key object, a
+// 16-byte string header, a 4-byte index entry) plus 8 bytes of slack; the others
+// are the measure rounded up plus 40 bytes. An uncharged make([]byte, 80) per ref,
+// anywhere in the call, exceeds every one of them.
+var foldPerRefBounds = []struct {
+	name, suffix string
+	perRef       int64
+}{
+	{"ascii", "", 24 + 16 + 4 + 8},
+	{"e-acute", "é", 1277 + 40},
+	{"U+1D160", "\U0001d160", 1325 + 40},
+	{"U+0587", "և", 637 + 40},
+}
+
+// TestFoldCollisionPerRefBound: the per-shape ratio bounds above are over refs of
+// 800 bytes, where a per-ref allocation of a few dozen bytes is lost (an extra
+// make([]byte, 80) after the non-ASCII pipeline left every shape green).
+func TestFoldCollisionPerRefBound(t *testing.T) {
+	const n = 9000
+	for _, c := range foldPerRefBounds {
+		refs := make([]string, n)
+		for i := range refs {
+			refs[i] = fmt.Sprintf("refs/heads/%06d%s", i, c.suffix)
+		}
+		in := pktCommands(refs)
+		req, err := Parse(pktline.NewReader(bytes.NewReader(in)), Limits{MaxRequestBytes: int64(len(in)) + 1, Timeout: time.Hour})
+		if err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		req.deadline = time.Now().Add(time.Hour)
+		var ferr error
+		alloc := allocOf(func() { _, _, _, ferr = req.FoldCollision() })
+		if ferr != nil {
+			t.Fatalf("%s: %v", c.name, ferr)
+		}
+		per := alloc / n
+		t.Logf("%-8s %d bytes per ref (bound %d)", c.name, per, c.perRef)
+		if per > c.perRef {
+			t.Errorf("%s: FoldCollision allocated %d bytes per ref, bound %d", c.name, per, c.perRef)
+		}
+	}
 }
 
 // TestFoldCollisionAllocationIsBounded: the round-3 shapes allocated up to
@@ -496,7 +573,9 @@ func TestFoldCollisionAllocationIsBounded(t *testing.T) {
 func TestFoldCollisionIsChargedBeforeItAllocates(t *testing.T) {
 	refs := foldShapes()["slash+U+1D160"]
 	in := pktCommands(refs)
-	req, err := Parse(pktline.NewReader(bytes.NewReader(in)), Limits{MaxRequestBytes: int64(len(in)) + 1})
+	// Parse's own default 30 s expired once under -race at load 22 (10.9 s measured
+	// on this shape): the time is not what is tested.
+	req, err := Parse(pktline.NewReader(bytes.NewReader(in)), Limits{MaxRequestBytes: int64(len(in)) + 1, Timeout: time.Hour})
 	if err != nil {
 		t.Fatal(err)
 	}
