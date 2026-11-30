@@ -339,7 +339,7 @@ func TestFoldCollisionOfACopyKeepsTheBudget(t *testing.T) {
 		refs = append(refs, "refs/heads/"+strings.Repeat("é", 400)+string(rune('a'+i%26))+strings.Repeat("x", i/26+1))
 	}
 	in := pktCommands(refs)
-	lim := Limits{MaxMemoryBytes: int64(len(in)) + 2000*150, MaxRequestBytes: int64(len(in)) + 1}
+	lim := Limits{MaxMemoryBytes: int64(len(in)) + 2000*150, MaxRequestBytes: int64(len(in)) + 1, Timeout: time.Hour}
 	req, err := Parse(pktline.NewReader(bytes.NewReader(in)), lim)
 	if err != nil {
 		t.Fatal(err)

@@ -457,7 +457,9 @@ var foldAllocBounds = map[string]float64{
 func TestFoldCollisionAllocationIsBounded(t *testing.T) {
 	for name, refs := range foldShapes() {
 		in := pktCommands(refs)
-		req, err := Parse(pktline.NewReader(bytes.NewReader(in)), Limits{MaxRequestBytes: int64(len(in)) + 1})
+		// Parse's own 30 s limit also expires on the slowest shape under -race on a
+		// loaded machine (seen once in 20 runs): the time is not what is measured.
+		req, err := Parse(pktline.NewReader(bytes.NewReader(in)), Limits{MaxRequestBytes: int64(len(in)) + 1, Timeout: time.Hour})
 		if err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
