@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"testing"
@@ -457,46 +458,54 @@ var foldAllocBounds = map[string]float64{
 }
 
 // xtextMeasured is the golang.org/x/text version foldAllocBounds and
-// foldPerRefBounds were measured against.
+// foldTotalBounds were measured against.
 const xtextMeasured = "v0.44.0"
 
 // TestFoldBoundsAreMeasuredAgainstThisXText fails when go.mod requires another
 // x/text than the one the non-ASCII bounds were measured against.
 func TestFoldBoundsAreMeasuredAgainstThisXText(t *testing.T) {
-	mod, err := os.ReadFile(filepath.Join("..", "go.mod"))
-	if err != nil {
-		t.Fatal(err)
+	const remeasure = "re-measure the bounds (TestFoldCollisionAllocationIsBounded, TestFoldCollisionPerRefBound), then update xtextMeasured and the comment on foldAllocBounds"
+	bi, ok := debug.ReadBuildInfo()
+	if !ok {
+		t.Fatal("no build info in this test binary, so the linked x/text version is unknown: " + remeasure)
 	}
-	var have string
-	for _, line := range strings.Split(string(mod), "\n") {
-		if f := strings.Fields(line); len(f) >= 2 && f[0] == "golang.org/x/text" {
-			have = f[1]
+	for _, d := range bi.Deps {
+		if d.Path != "golang.org/x/text" {
+			continue
 		}
+		// What is linked is the replacement, if there is one.
+		linked, path := d.Version, d.Path
+		if d.Replace != nil {
+			linked, path = d.Replace.Version, d.Replace.Path
+		}
+		if path != "golang.org/x/text" || linked != xtextMeasured {
+			t.Fatalf("%s %s is linked but the fold allocation bounds were measured against golang.org/x/text %s: %s", path, linked, xtextMeasured, remeasure)
+		}
+		return
 	}
-	if have == "" {
-		t.Fatal("go.mod does not require golang.org/x/text")
-	}
-	if have != xtextMeasured {
-		t.Fatalf("go.mod requires golang.org/x/text %s but the fold allocation bounds were measured against %s: re-measure the bounds (TestFoldCollisionAllocationIsBounded, TestFoldCollisionPerRefBound), then update xtextMeasured and the comment on foldAllocBounds", have, xtextMeasured)
-	}
+	t.Fatal("golang.org/x/text is not among the linked modules: " + remeasure)
 }
 
-// foldPerRefBounds: allocated bytes PER REF on refs of 17 bytes plus a suffix,
-// where the fixed cost of a ref is most of the allocation, so that a few dozen
-// uncharged bytes per ref show. Measured on 2026-11-30 (x/text v0.44.0, go1.27.4,
-// n = 4500 and 9000 agree to within 1 byte per ref): ASCII 44.9, "é" 1276.9,
-// U+1D160 1324.9, U+0587 636.9. ASCII is principled (a 24-byte key object, a
-// 16-byte string header, a 4-byte index entry) plus 8 bytes of slack; the others
-// are the measure rounded up plus 40 bytes. An uncharged make([]byte, 80) per ref,
-// anywhere in the call, exceeds every one of them.
-var foldPerRefBounds = []struct {
+// foldTotalBounds: TOTAL bytes allocated by FoldCollision over 9000 refs of 17
+// bytes plus a suffix, where the fixed cost of a ref is most of the allocation.
+// Each total was measured on 2026-11-30 (x/text v0.44.0, go1.27.4, arm64; 44.9,
+// 1276.9, 1324.9 and 636.9 bytes per ref; the noise is at most 1 byte per ref
+// across go1.26/1.27, arm64/amd64 and -race) and the bound is that total plus
+// foldSlackPerRef bytes per ref, compared without integer division. An
+// uncharged allocation of 8 bytes or more per ref, anywhere in the call, goes
+// red on every shape it touches (one in the non-ASCII pipeline only on the
+// non-ASCII shapes). Under 4 bytes per ref, or an allocation per ref that Go's
+// size classes round to 0, is not caught.
+const foldSlackPerRef = 4
+
+var foldTotalBounds = []struct {
 	name, suffix string
-	perRef       int64
+	total        int64
 }{
-	{"ascii", "", 24 + 16 + 4 + 8},
-	{"e-acute", "é", 1277 + 40},
-	{"U+1D160", "\U0001d160", 1325 + 40},
-	{"U+0587", "և", 637 + 40},
+	{"ascii", "", 404432},
+	{"e-acute", "é", 11492528},
+	{"U+1D160", "\U0001d160", 11924528},
+	{"U+0587", "և", 5732528},
 }
 
 // TestFoldCollisionPerRefBound: the per-shape ratio bounds above are over refs of
@@ -504,7 +513,7 @@ var foldPerRefBounds = []struct {
 // make([]byte, 80) after the non-ASCII pipeline left every shape green).
 func TestFoldCollisionPerRefBound(t *testing.T) {
 	const n = 9000
-	for _, c := range foldPerRefBounds {
+	for _, c := range foldTotalBounds {
 		refs := make([]string, n)
 		for i := range refs {
 			refs[i] = fmt.Sprintf("refs/heads/%06d%s", i, c.suffix)
@@ -520,10 +529,10 @@ func TestFoldCollisionPerRefBound(t *testing.T) {
 		if ferr != nil {
 			t.Fatalf("%s: %v", c.name, ferr)
 		}
-		per := alloc / n
-		t.Logf("%-8s %d bytes per ref (bound %d)", c.name, per, c.perRef)
-		if per > c.perRef {
-			t.Errorf("%s: FoldCollision allocated %d bytes per ref, bound %d", c.name, per, c.perRef)
+		bound := c.total + foldSlackPerRef*n
+		t.Logf("%-8s %d bytes in all (measured %d, bound %d)", c.name, alloc, c.total, bound)
+		if alloc > bound {
+			t.Errorf("%s: FoldCollision allocated %d bytes for %d refs, bound %d (%.1f per ref over the measure)", c.name, alloc, n, bound, float64(alloc-c.total)/n)
 		}
 	}
 }
