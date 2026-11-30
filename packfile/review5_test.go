@@ -357,3 +357,24 @@ func TestR5AliveReaderReportsOneRefusal(t *testing.T) {
 		t.Errorf("err %v", err)
 	}
 }
+
+// A delta result for an entry the store does not hold is not compared, and the
+// store is not read.
+func TestR5CompareEntryWithoutStoreCopyReadsNothing(t *testing.T) {
+	st := &r5AskedStore{mapStore: mapStore{}}
+	ix := &indexer{ctx: context.Background(), lim: DefaultLimits, st: st, b: newBudget(DefaultLimits)}
+	ix.ents = make([]entry, 1)
+	if err := ix.compareEntry(0, Blob, []byte("x")); err != nil || st.called {
+		t.Errorf("err %v, store read %v", err, st.called)
+	}
+}
+
+// A store with no such object is not read to find a collision.
+func TestR5CollisionAtMissingObjectReadsNothing(t *testing.T) {
+	st := &r5AskedStore{mapStore: mapStore{}}
+	ix := &indexer{ctx: context.Background(), lim: DefaultLimits, st: st, b: newBudget(DefaultLimits)}
+	ix.ents = make([]entry, 1)
+	if err := ix.collisionAt(0, Blob, []byte("x")); err != nil || st.called {
+		t.Errorf("err %v, store read %v", err, st.called)
+	}
+}

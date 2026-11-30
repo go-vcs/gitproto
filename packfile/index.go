@@ -342,14 +342,18 @@ func (ix *indexer) compareWithStore() error {
 	}
 	// A delta of the pack that rebuilds an appended thin base is not in the id
 	// table (see register): its own content is compared with the store's too.
-	v.visitDup = func(k int32, t Type, data []byte) error {
-		if ix.ents[k].stType == 0 {
-			return nil
-		}
-		return cmp(ix.ents[k].id, ix.ents[k].stType, t, data)
-	}
+	v.visitDup = ix.compareEntry
 	v.visit = same
 	return v.replay(same)
+}
+
+// compareEntry compares data of type t, the content a delta rebuilt for entry
+// k, with the store's object of that entry, when the store holds one.
+func (ix *indexer) compareEntry(k int32, t Type, data []byte) error {
+	if ix.ents[k].stType == 0 {
+		return nil
+	}
+	return ix.compareStored(ix.ents[k].id, ix.ents[k].stType, t, data)
 }
 
 // compareStored reads object id from the store (charged) and refuses data of
