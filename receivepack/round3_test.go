@@ -439,6 +439,18 @@ func foldShapes() map[string][]string {
 	}
 }
 
+// foldAllocBounds: allocated bytes over request bytes, per shape. Measured:
+// slash 1.035, ascii 1.035, marks 5.24, U+0587 18.82, slash+U+1D160 26.48,
+// U+1D160 29.09.
+var foldAllocBounds = map[string]float64{
+	"slash /x":       1.06,
+	"ascii upper":    1.06,
+	"marks e+30x301": 5.35,
+	"U+0587":         19.2,
+	"slash+U+1D160":  27.0,
+	"U+1D160":        29.8,
+}
+
 // TestFoldCollisionAllocationIsBounded: the round-3 shapes allocated up to
 // 240 times the request (cases.Fold() allocated per component); the allocation
 // is now a small multiple of what is charged.
@@ -461,12 +473,17 @@ func TestFoldCollisionAllocationIsBounded(t *testing.T) {
 		if req.mem.used != before {
 			t.Errorf("%s: the budget holds %d after the call, %d before", name, req.mem.used, before)
 		}
-		// The keys (3x), the copies the pipeline makes of a ref that is not
-		// ASCII, one per step and freed at once (the transient charge, 24x,
-		// is their peak), the index: about 30x over the whole call for the
-		// worst shape, none of the 240x of the review (an ASCII ref costs 1x).
-		if bound := (transientFactor + keyFactor + 5) * int64(len(in)); alloc > bound {
-			t.Errorf("%s: FoldCollision allocated %d bytes for a %d-byte request (bound %d)", name, alloc, len(in), bound)
+		// One bound per shape, each the ratio measured on 2026-11-30 (go1.x,
+		// allocation counts are exact) plus a margin of about 2 %. A single 32x
+		// bound let ASCII (measured 1.035x) allocate 30x more unnoticed: a literal
+		// +40 bytes per ref (+0.045x here) was GREEN. The copies the pipeline makes
+		// of a ref that is not ASCII, one per step, are what separate the shapes.
+		bound := int64(foldAllocBounds[name] * float64(len(in)))
+		if foldAllocBounds[name] == 0 {
+			t.Fatalf("%s: no allocation bound for this shape", name)
+		}
+		if alloc > bound {
+			t.Errorf("%s: FoldCollision allocated %d bytes for a %d-byte request (bound %d, %.3fx)", name, alloc, len(in), bound, foldAllocBounds[name])
 		}
 		t.Logf("%-16s request %8d alloc %9d (%.1fx)", name, len(in), alloc, float64(alloc)/float64(len(in)))
 	}
