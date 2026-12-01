@@ -42,7 +42,9 @@ const (
 )
 
 // Bounds. They are far above real objects and low enough that a decoder's
-// memory stays within a small multiple of its input.
+// memory stays within a small multiple of its input (at most 3.5 times for a
+// tree of one-byte names, asserted by TestBombAmplification and
+// TestBombTreeAtBound).
 const (
 	// MaxObjectBytes is the largest object a decoder accepts (it is also well
 	// below math.MaxInt32, so a length fits an int on a 32-bit system).

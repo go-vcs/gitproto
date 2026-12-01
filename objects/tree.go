@@ -50,11 +50,36 @@ func (t *TreeObject) Encode() ([]byte, error) {
 // DecodeTree decodes the inflated content of a tree object. Entries stay in
 // the order written. A name that is empty, ".", "..", or holds '/' or NUL is
 // refused: it could make a checkout write outside its directory.
+//
+// DecodeTree alone is NOT enough to check a tree out safely. It does not refuse
+// duplicate or unsorted names, ".git" and its NTFS and HFS spellings ("GIT~1"),
+// backslashes, or a mode other than the usual ones (a 100000 file, a 120777
+// link); packfile.ParseObject applies those fsck rules, and a checkout must run
+// them too. The names of the entries are slices of one copy of the input, so a
+// name kept alive keeps that copy alive.
 func DecodeTree(data []byte) (*TreeObject, error) {
 	if err := checkSize(len(data)); err != nil {
 		return nil, err
 	}
 	t := &TreeObject{}
+	// Count the entries first so that Entries is allocated once, at its size:
+	// growing it by append allocates about nine times the input in all.
+	// The count also refuses a tree over the bound before anything is allocated.
+	n := 0
+	for b := data; ; n++ {
+		nul := bytes.IndexByte(b, 0)
+		if nul < 0 || len(b)-nul-1 < len(ID{}) {
+			break
+		}
+		if n >= maxTreeEntries {
+			return nil, limit("tree: more than %d entries", maxTreeEntries)
+		}
+		b = b[nul+1+len(ID{}):]
+	}
+	if n > 0 {
+		t.Entries = make([]Entry, 0, n)
+	}
+	text := string(data) // one allocation for every name
 	for b := data; len(b) > 0; {
 		sp := bytes.IndexByte(b, ' ')
 		if sp < 0 {
@@ -73,10 +98,8 @@ func DecodeTree(data []byte) (*TreeObject, error) {
 		if err := checkEntryName(name); err != nil {
 			return nil, err
 		}
-		if len(t.Entries) >= maxTreeEntries {
-			return nil, limit("tree: more than %d entries", maxTreeEntries)
-		}
-		e := Entry{Mode: mode, Name: string(name)}
+		off := len(data) - len(b)
+		e := Entry{Mode: mode, Name: text[off : off+nul]}
 		copy(e.ID[:], b[nul+1:])
 		t.Entries = append(t.Entries, e)
 		b = b[nul+1+len(ID{}):]

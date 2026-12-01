@@ -37,16 +37,27 @@ func (s Signature) String() string {
 	return s.Name + " <" + s.Email + "> " + strconv.FormatInt(s.When, 10) + " " + s.TZ
 }
 
-// check refuses a Signature that String would write as something parseSignature
-// reads back differently: LF, '<' or '>' in the name or email (they would end
-// the line or the field), a negative time, a zone that is not a sign and four
-// digits.
-func (s Signature) check() error {
-	if strings.ContainsAny(s.Name, "\n<>") {
-		return corrupt("identity: LF, '<' or '>' in the name")
+// hasControl reports a byte below 0x20 (LF, CR, NUL, ESC, tab...) or 0x7f, the
+// rule checkTagName applies to a tag name.
+func hasControl(b []byte) bool {
+	for _, c := range b {
+		if c < 32 || c == 127 {
+			return true
+		}
 	}
-	if strings.ContainsAny(s.Email, "\n<>") {
-		return corrupt("identity: LF, '<' or '>' in the email")
+	return false
+}
+
+// check refuses a Signature that String would write as something parseSignature
+// reads back differently or refuses: '<' or '>' in the name or email (they would
+// end the field), a control byte there (LF would end the line, NUL is refused by
+// git's fsck), a negative time, a zone that is not a sign and four digits.
+func (s Signature) check() error {
+	if strings.ContainsAny(s.Name, "<>") || hasControl([]byte(s.Name)) {
+		return corrupt("identity: '<', '>' or a control byte in the name")
+	}
+	if strings.ContainsAny(s.Email, "<>") || hasControl([]byte(s.Email)) {
+		return corrupt("identity: '<', '>' or a control byte in the email")
 	}
 	if s.When < 0 {
 		return corrupt("identity: negative time")
@@ -80,6 +91,9 @@ func parseSignature(b []byte) (Signature, error) {
 	if bytes.IndexByte(name, '>') >= 0 {
 		return s, corrupt("identity: '>' in the name")
 	}
+	if hasControl(name) {
+		return s, corrupt("identity: control byte in the name")
+	}
 	gt := bytes.IndexByte(b[lt:], '>')
 	if gt < 0 {
 		return s, corrupt("identity without '>'")
@@ -88,6 +102,9 @@ func parseSignature(b []byte) (Signature, error) {
 	email := b[lt+1 : gt]
 	if bytes.IndexByte(email, '<') >= 0 {
 		return s, corrupt("identity: '<' in the email")
+	}
+	if hasControl(email) {
+		return s, corrupt("identity: control byte in the email")
 	}
 	rest, ok := bytes.CutPrefix(b[gt+1:], []byte(" "))
 	if !ok {
@@ -155,9 +172,10 @@ func (c *CommitObject) Header(key string) (string, bool) {
 func (c *CommitObject) GPGSig() string { v, _ := c.Header("gpgsig"); return v }
 
 // Encode returns the object content as git writes it. It refuses what
-// DecodeCommit would not read back as the same value: an identity with LF, '<'
-// or '>' in a name or email, a bad time or zone, a header key that is empty or
-// holds a space or LF, more parents or headers than the bounds, an object over
+// DecodeCommit would not read back as the same value: an identity with '<', '>'
+// or a control byte in a name or email, a bad time or zone, a header key that is
+// empty or holds a space or LF, a NUL in a header, a second gpgsig or
+// gpgsig-sha256 header, more parents or headers than the bounds, an object over
 // MaxObjectBytes.
 func (c *CommitObject) Encode() ([]byte, error) {
 	if len(c.Parents) > maxTreeEntries {
@@ -179,9 +197,16 @@ func (c *CommitObject) Encode() ([]byte, error) {
 	}
 	b.WriteString("author " + c.Author.String() + "\n")
 	b.WriteString("committer " + c.Committer.String() + "\n")
+	var sigs sigSeen
 	for _, h := range c.Headers {
 		if h.Key == "" || strings.ContainsAny(h.Key, " \n") {
 			return nil, corrupt("header key %q is empty or holds a space or LF", h.Key)
+		}
+		if strings.IndexByte(h.Key, 0) >= 0 || strings.IndexByte(h.Value, 0) >= 0 {
+			return nil, corrupt("NUL in the header %q", h.Key)
+		}
+		if err := sigs.add(h.Key); err != nil {
+			return nil, err
 		}
 		b.WriteString(h.Key + " " + strings.ReplaceAll(h.Value, "\n", "\n ") + "\n")
 	}
@@ -250,10 +275,34 @@ func DecodeCommit(data []byte) (*CommitObject, error) {
 	return &c, nil
 }
 
+// sigSeen refuses a second gpgsig or gpgsig-sha256 header: git verifies the
+// concatenation of them all, GPGSig would return one, and a reader that took
+// the first would check a different signature than a reader that took the last.
+type sigSeen struct{ sig, sig256 bool }
+
+func (s *sigSeen) add(key string) error {
+	var seen *bool
+	switch key {
+	case "gpgsig":
+		seen = &s.sig
+	case "gpgsig-sha256":
+		seen = &s.sig256
+	default:
+		return nil
+	}
+	if *seen {
+		return corrupt("commit: more than one %s header", key)
+	}
+	*seen = true
+	return nil
+}
+
 // decodeHeaders reads "key value" headers (continuation lines start with a
-// space) up to the blank line, and returns the rest as the message.
+// space) up to the blank line, and returns the rest as the message. A NUL in a
+// header, as in git's fsck, is refused.
 func decodeHeaders(b []byte, max int) ([]Header, string, error) {
 	var hs []Header
+	var sigs sigSeen
 	for len(b) > 0 {
 		// A last line with no LF is refused below: as a continuation, as a header
 		// with no space, or by the missing blank line once the loop ends.
@@ -271,6 +320,9 @@ func decodeHeaders(b []byte, max int) ([]Header, string, error) {
 		if !found { // "k" and "k " would both read as key k, empty value
 			return nil, "", noncanon("header %q without a space", clip(key))
 		}
+		if err := sigs.add(string(key)); err != nil {
+			return nil, "", err
+		}
 		var sb strings.Builder
 		sb.Write(val)
 		b = rest
@@ -279,6 +331,9 @@ func decodeHeaders(b []byte, max int) ([]Header, string, error) {
 			sb.WriteByte('\n')
 			sb.Write(l[1:])
 			b = r
+		}
+		if bytes.IndexByte(key, 0) >= 0 || strings.IndexByte(sb.String(), 0) >= 0 {
+			return nil, "", corrupt("NUL in the header %q", clip(key))
 		}
 		hs = append(hs, Header{Key: string(key), Value: sb.String()})
 	}

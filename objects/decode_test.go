@@ -436,8 +436,8 @@ func TestHash(t *testing.T) {
 			t.Errorf("%q: %v %v", c.data, id, err)
 		}
 	}
-	if string(ObjectHeader(Tree, 12)) != "tree 12\x00" {
-		t.Error("Header")
+	if h, err := ObjectHeader(Tree, 12); err != nil || string(h) != "tree 12\x00" {
+		t.Error("Header", h, err)
 	}
 	if _, err := NewHasher(0, Blob, 1); !errors.Is(err, ErrAlgo) {
 		t.Error(err)

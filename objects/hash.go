@@ -35,17 +35,27 @@ var ErrAlgo = errors.New("objects: unsupported hash algorithm")
 // an id nothing can read back.
 var ErrType = errors.New("objects: unknown object type")
 
-// ErrSize reports a Hasher that received other than the declared size.
+// ErrSize reports a Hasher that received other than the declared size, or a
+// declared size below zero.
 var ErrSize = errors.New("objects: hashed bytes differ from the declared size")
 
 // ObjectHeader returns "<type> <size>\0", the prefix git hashes before the
-// content.
-func ObjectHeader(t Type, size int64) []byte {
+// content. It refuses a type that is not commit, tree, blob or tag (ErrType) and
+// a negative size (ErrSize).
+func ObjectHeader(t Type, size int64) ([]byte, error) {
+	switch t {
+	case Commit, Tree, Blob, Tag:
+	default:
+		return nil, fmt.Errorf("%w: %d", ErrType, uint8(t))
+	}
+	if size < 0 {
+		return nil, fmt.Errorf("%w: negative size %d", ErrSize, size)
+	}
 	b := make([]byte, 0, 24)
 	b = append(b, t.String()...)
 	b = append(b, ' ')
 	b = strconv.AppendInt(b, size, 10)
-	return append(b, 0)
+	return append(b, 0), nil
 }
 
 // Hasher computes an object id from a stream whose size is known up front, as
@@ -68,16 +78,12 @@ func NewHasher(a Algo, t Type, size int64) (*Hasher, error) {
 	if a != SHA1 {
 		return nil, ErrAlgo
 	}
-	switch t {
-	case Commit, Tree, Blob, Tag:
-	default:
-		return nil, fmt.Errorf("%w: %d", ErrType, uint8(t))
-	}
-	if size < 0 {
-		return nil, fmt.Errorf("objects: negative size %d", size)
+	hdr, err := ObjectHeader(t, size)
+	if err != nil {
+		return nil, err
 	}
 	h := newSHA1()
-	h.Write(ObjectHeader(t, size))
+	h.Write(hdr)
 	return &Hasher{h: h, want: size}, nil
 }
 
