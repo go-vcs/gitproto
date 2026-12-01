@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("object 0123456789abcdef0123456789abcdef01234567\ntype blob\ntag ancient\n\nno tagger\n-----BEGIN SSH SIGNATURE-----\nx\n-----END SSH SIGNATURE-----\n")

@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("tree 0123456789abcdef0123456789abcdef01234567\nparent 0123456789abcdef0123456789abcdef01234567\nauthor A U Thor <a@example.com> 1465981137 -0130\ncommitter C <c@example.com> 0 -0000\ngpgsig -----BEGIN PGP SIGNATURE-----\n \n abc\n -----END PGP SIGNATURE-----\nmergetag object 0123456789abcdef0123456789abcdef01234567\n type commit\n\nmsg\n")

@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("tree 0123456789abcdef0123456789abcdef01234567\nauthor A <a> 9999999999999999999 +0000\ncommitter C <c> 2 +0100\n\n")

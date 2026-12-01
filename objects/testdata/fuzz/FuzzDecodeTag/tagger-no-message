@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("object 0123456789abcdef0123456789abcdef01234567\ntype tag\ntag t\ntagger T <t> 1 +0530\n")

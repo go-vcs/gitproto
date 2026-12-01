@@ -247,6 +247,58 @@ budget and the deadline), and a deadline overrun is an error, in `Parse` and in
 `TestRealGitPush` runs the real `git push` against a server built on the
 package. The pack side (index, delta resolution, bounds) is a separate package.
 
+## Object decoding: `objects`
+
+Step 1 of [#23](https://github.com/go-vcs/gitproto/issues/23) (no `git`
+binary): the inflated content of an object, decoded.
+
+```go
+c, err := objects.DecodeCommit(data) // Tree, Parents, Author, Committer (Name,
+                                     // Email, When, TZ as written), Headers
+                                     // (gpgsig, mergetag, encoding, verbatim),
+                                     // Message
+t, err := objects.DecodeTag(data)    // Target, TargetType, Name, Tagger (nil on
+                                     // an old tag), Message, Signature
+tr, err := objects.DecodeTree(data)  // Entries: Mode, Name, ID
+id, err := objects.ComputeHash(objects.SHA1, objects.Blob, data) // "blob <len>\0"
+h, err := objects.NewHasher(objects.SHA1, objects.Blob, size)    // streamed
+```
+
+Modes are `ModeRegular`, `ModeExecutable`, `ModeSymlink`, `ModeDir`,
+`ModeSubmodule` and the legacy `ModeDeprecated` (100664); `Mode.Canonical` gives
+what git writes today, and `IsDir`, `IsRegular`, `IsSymlink`, `IsGitlink` tell
+the kind. A tree name that is empty, `.`, `..` or holds `/` or NUL is refused.
+
+The decoders keep one invariant: `DecodeX(b)` either fails or returns a value
+whose `Encode()` is `b`, byte for byte (a fuzz property of all three). Two
+different objects, which are two different ids, never decode to the same value,
+and re-encoding a decoded object never hashes another one. The price: what git
+reads but would not write is refused with `ErrNonCanonical` (which also wraps
+`ErrCorrupt`): a zero-padded mode (`040000`) or date, a commit or tag without
+the blank line after its headers, a header with no space, an identity with no
+space before `<`. Such an object stays readable as bytes, and `ComputeHash` gives
+its id. `Encode` returns an error and refuses what the decoders refuse (LF, `<`
+or `>` in a name or email, a bad zone, a header key with a space or LF, a bad
+tree mode or name, a signature that does not split back), so it only emits what
+`Decode` reads back as the same value. A tag's signature starts at the LAST line
+that begins a PGP, SSH or X.509 block, as git's `parse_signed_buffer` does. The
+tests check `Encode` against `git cat-file -p` on this repository and on a
+synthetic one with `-0130` zones, a `gpgsig`, a `mergetag`, an `encoding` header
+and an old tag with no tagger. The strict fsck rules (entry order, `.git`
+spellings) stay in `packfile.ParseObject`; sharing its name check is a follow-up
+once the `packfile` pull request lands. `ComputeHash` refuses a type that is not
+commit, tree, blob or tag (`ErrType`).
+
+Bounds: an object over `MaxObjectBytes` (64 MiB), a tree over `MaxTreeEntries`
+(2^20), or more than `MaxHeaders` extra commit headers, is refused with
+`ErrLimit`; malformed input is `ErrCorrupt` (both wrap the `packfile` errors).
+`ComputeHash` uses SHA-1DC and reports `packfile.ErrCollision`. `Algo` is the
+hook for SHA-256: it will come with a wider id type. Every decoder has a fuzz
+target (`FuzzDecodeCommit`, `FuzzDecodeTag`, `FuzzDecodeTree`,
+`FuzzComputeHash`) with a committed corpus, and the `Bomb` tests assert the
+refusals under `GOMEMLIMIT` in CI. `BenchmarkDecode` reads
+`GITPROTO_BENCH_REPO`.
+
 ## Benchmark
 
 See [BENCHMARK.md](BENCHMARK.md).
