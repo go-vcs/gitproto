@@ -3,8 +3,10 @@ package objects
 import (
 	"bufio"
 	"bytes"
+	"crypto/sha1"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"os"
 	"os/exec"
@@ -229,7 +231,7 @@ func TestModes(t *testing.T) {
 			t.Errorf("%s: %v %v", mode, tr, err)
 		}
 	}
-	for _, mode := range []string{"", "8", "100644x", "10000000", "010000", "140000", "60000"} {
+	for _, mode := range []string{"", "8", "100644x", "10000000", "010000", "140000", "60000", "100694", "00000040000", "10064x"} {
 		if _, err := DecodeTree(tree(mode, "x")); !errors.Is(err, ErrCorrupt) {
 			t.Errorf("mode %q: err = %v", mode, err)
 		}
@@ -280,7 +282,14 @@ func TestCommitRefusals(t *testing.T) {
 		"no tree":         "author A <a> 1 +0000\n",
 		"bad tree":        "tree xyz\n",
 		"upper tree":      "tree " + strings.ToUpper(id) + "\nauthor A <a> 1 +0000\ncommitter C <c> 2 +0100\n\n",
-		"bad parent":      "tree " + id + "\nparent zz\n",
+		"bare tree id":    id + "\nauthor A <a> 1 +0000\ncommitter C <c> 2 +0100\n\n",
+		"bad parent":      "tree " + id + "\nparent zz\nauthor A <a> 1 +0000\ncommitter C <c> 2 +0100\n\n",
+		"bad committer":   "tree " + id + "\nauthor A <a> 1 +0000\ncommitter C c 2 +0100\n\n",
+		"author prefix":   "tree " + id + "\nxauthor A <a> 1 +0000\ncommitter C <c> 2 +0100\n\n",
+		"committer pref":  "tree " + id + "\nauthor A <a> 1 +0000\nxcommitter C <c> 2 +0100\n\n",
+		"date plus":       "tree " + id + "\nauthor A <a> +1 +0000\ncommitter C <c> 2 +0100\n\n",
+		"date minus":      "tree " + id + "\nauthor A <a> -1 +0000\ncommitter C <c> 2 +0100\n\n",
+		"last hdr no LF":  "tree " + id + "\nauthor A <a> 1 +0000\ncommitter C <c> 2 +0100\nk v",
 		"no author":       "tree " + id + "\n\nmsg",
 		"no committer":    "tree " + id + "\nauthor A <a> 1 +0000\n\nmsg",
 		"author no lt":    "tree " + id + "\nauthor A a> 1 +0000\ncommitter C <c> 2 +0100\n",
@@ -322,7 +331,10 @@ func TestTagRefusals(t *testing.T) {
 	for name, s := range map[string]string{
 		"empty":        "",
 		"no object":    "type commit\n",
-		"bad id":       "object nope\n",
+		"bad id":       "object nope\ntype commit\ntag t\n",
+		"bare id":      id + "\ntype commit\ntag t\n",
+		"type prefix":  "object " + id + "\nxtype commit\ntag t\n",
+		"tag prefix":   "object " + id + "\ntype commit\nxtag t\n",
 		"no type":      "object " + id + "\n",
 		"bad type":     "object " + id + "\ntype thing\ntag t\n",
 		"no tag":       "object " + id + "\ntype commit\n",
@@ -404,6 +416,22 @@ func TestHash(t *testing.T) {
 	}
 	// The ids are packfile's.
 	var _ packfile.ID = ID{}
+}
+
+type collidingHash struct{ hash.Hash }
+
+func (collidingHash) CollisionResistantSum([]byte) ([]byte, bool) { return make([]byte, 20), true }
+
+func TestHashCollision(t *testing.T) {
+	old := newSHA1
+	newSHA1 = func() hash.Hash { return collidingHash{sha1.New()} }
+	defer func() { newSHA1 = old }()
+	if id, err := ComputeHash(SHA1, Blob, []byte("x")); !errors.Is(err, packfile.ErrCollision) || id != (ID{}) {
+		t.Fatalf("collision: %v %v", id, err)
+	}
+	if _, err := ComputeHash(SHA1, Blob, []byte("x")); !errors.Is(err, ErrCorrupt) {
+		t.Fatal("ErrCollision does not wrap ErrCorrupt")
+	}
 }
 
 func TestSignatureString(t *testing.T) {

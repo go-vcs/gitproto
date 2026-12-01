@@ -52,6 +52,10 @@ type Hasher struct {
 	got  int64
 }
 
+// newSHA1 is a variable only so that a test can stand a hash that reports a
+// collision: no real colliding input is committed.
+var newSHA1 = func() hash.Hash { return sha1cd.New() }
+
 var _ io.Writer = (*Hasher)(nil)
 
 // NewHasher starts the hash of an object of type t and size bytes.
@@ -62,7 +66,7 @@ func NewHasher(a Algo, t Type, size int64) (*Hasher, error) {
 	if size < 0 {
 		return nil, fmt.Errorf("objects: negative size %d", size)
 	}
-	h := sha1cd.New()
+	h := newSHA1()
 	h.Write(ObjectHeader(t, size))
 	return &Hasher{h: h, want: size}, nil
 }

@@ -47,20 +47,19 @@ func DecodeTag(data []byte) (*TagObject, error) {
 		return nil, err
 	}
 	var t TagObject
-	line, b, ok := nextLine(data)
+	// A line missing its final LF is read as a line (see DecodeCommit).
+	line, b := nextLine(data)
 	v, has := bytes.CutPrefix(line, []byte("object "))
-	if !ok || !has {
+	if !has {
 		return nil, corrupt("tag: first line is not an object line")
 	}
+	var ok bool
 	if t.Target, ok = parseObjectID(v); !ok {
 		return nil, corrupt("tag: malformed object id")
 	}
-	if line, b, ok = nextLine(b); !ok {
-		return nil, corrupt("tag: missing type line")
-	}
-	if v, has = bytes.CutPrefix(line, []byte("type ")); !has {
-		return nil, corrupt("tag: missing type line")
-	}
+	line, b = nextLine(b)
+	// Without the "type " prefix the line is not a type name either.
+	v, _ = bytes.CutPrefix(line, []byte("type "))
 	switch string(v) {
 	case "commit":
 		t.TargetType = Commit
@@ -73,9 +72,7 @@ func DecodeTag(data []byte) (*TagObject, error) {
 	default:
 		return nil, corrupt("tag: unknown target type")
 	}
-	if line, b, ok = nextLine(b); !ok {
-		return nil, corrupt("tag: missing tag line")
-	}
+	line, b = nextLine(b)
 	if v, has = bytes.CutPrefix(line, []byte("tag ")); !has || len(v) == 0 {
 		return nil, corrupt("tag: missing tag line")
 	}
@@ -85,21 +82,20 @@ func DecodeTag(data []byte) (*TagObject, error) {
 		}
 	}
 	t.Name = string(v)
-	if line, rest, ok := nextLine(b); ok {
-		if v, has = bytes.CutPrefix(line, []byte("tagger ")); has {
-			s, err := parseSignature(v)
-			if err != nil {
-				return nil, err
-			}
-			t.Tagger = &s
-			b = rest
+	line, rest := nextLine(b)
+	if v, has = bytes.CutPrefix(line, []byte("tagger ")); has {
+		s, err := parseSignature(v)
+		if err != nil {
+			return nil, err
 		}
+		t.Tagger = &s
+		b = rest
 	}
 	// Whatever follows is the blank line and the message; a tag object with
 	// neither is accepted.
 	if len(b) > 0 {
-		line, rest, ok := nextLine(b)
-		if !ok || len(line) != 0 {
+		line, rest := nextLine(b)
+		if len(line) != 0 {
 			return nil, corrupt("tag: unexpected header after the tagger")
 		}
 		b = rest

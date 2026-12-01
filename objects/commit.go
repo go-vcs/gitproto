@@ -68,10 +68,9 @@ func parseSignature(b []byte) (Signature, error) {
 	if !ok {
 		return s, corrupt("identity: no date")
 	}
-	date, zone, ok := bytes.Cut(rest, []byte(" "))
-	if !ok || len(date) == 0 || len(date) > 19 {
-		return s, corrupt("identity: malformed date")
-	}
+	// No space after the date leaves no zone, which the check below refuses; an
+	// empty or oversized date is refused by ParseInt.
+	date, zone, _ := bytes.Cut(rest, []byte(" "))
 	for _, c := range date {
 		if c < '0' || c > '9' {
 			return s, corrupt("identity: malformed date")
@@ -152,18 +151,21 @@ func DecodeCommit(data []byte) (*CommitObject, error) {
 		return nil, err
 	}
 	var c CommitObject
-	line, b, ok := nextLine(data)
+	// A line missing its final LF is read as a line: what is wrong with the
+	// object is then found where it is, not reported as a missing LF.
+	line, b := nextLine(data)
 	v, has := bytes.CutPrefix(line, []byte("tree "))
-	if !ok || !has {
+	if !has {
 		return nil, corrupt("commit: first line is not a tree line")
 	}
+	var ok bool
 	if c.Tree, ok = parseObjectID(v); !ok {
 		return nil, corrupt("commit: malformed tree id")
 	}
 	for {
-		line, rest, ok := nextLine(b)
+		line, rest := nextLine(b)
 		v, has := bytes.CutPrefix(line, []byte("parent "))
-		if !ok || !has {
+		if !has {
 			break
 		}
 		id, ok := parseObjectID(v)
@@ -177,18 +179,14 @@ func DecodeCommit(data []byte) (*CommitObject, error) {
 		b = rest
 	}
 	var err error
-	if line, b, ok = nextLine(b); !ok {
-		return nil, corrupt("commit: missing author line")
-	}
+	line, b = nextLine(b)
 	if v, has = bytes.CutPrefix(line, []byte("author ")); !has {
 		return nil, corrupt("commit: missing author line")
 	}
 	if c.Author, err = parseSignature(v); err != nil {
 		return nil, err
 	}
-	if line, b, ok = nextLine(b); !ok {
-		return nil, corrupt("commit: missing committer line")
-	}
+	line, b = nextLine(b)
 	if v, has = bytes.CutPrefix(line, []byte("committer ")); !has {
 		return nil, corrupt("commit: missing committer line")
 	}
@@ -207,7 +205,7 @@ func DecodeCommit(data []byte) (*CommitObject, error) {
 func decodeHeaders(b []byte, max int) ([]Header, string, error) {
 	var hs []Header
 	for len(b) > 0 {
-		line, rest, ok := nextLine(b)
+		line, rest, ok := cutLine(b)
 		if !ok {
 			return nil, "", corrupt("header without a final LF")
 		}
@@ -225,7 +223,7 @@ func decodeHeaders(b []byte, max int) ([]Header, string, error) {
 		sb.Write(val)
 		b = rest
 		for len(b) > 0 && b[0] == ' ' {
-			l, r, ok := nextLine(b)
+			l, r, ok := cutLine(b)
 			if !ok {
 				return nil, "", corrupt("header without a final LF")
 			}
@@ -238,7 +236,15 @@ func decodeHeaders(b []byte, max int) ([]Header, string, error) {
 	return hs, "", nil
 }
 
-func nextLine(b []byte) (line, rest []byte, ok bool) {
+// nextLine returns the first line without its LF and the rest; a last line with
+// no LF is returned whole.
+func nextLine(b []byte) (line, rest []byte) {
+	line, rest, _ = cutLine(b)
+	return line, rest
+}
+
+// cutLine is nextLine that also reports whether the line ended in an LF.
+func cutLine(b []byte) (line, rest []byte, ok bool) {
 	i := bytes.IndexByte(b, '\n')
 	if i < 0 {
 		return b, nil, false

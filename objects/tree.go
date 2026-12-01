@@ -72,7 +72,7 @@ func DecodeTree(data []byte) (*TreeObject, error) {
 // parseMode reads an octal mode of at most seven digits whose file type is
 // that of a file, a symlink, a directory or a gitlink.
 func parseMode(b []byte) (Mode, error) {
-	if len(b) == 0 || len(b) > 7 {
+	if len(b) > 7 { // more digits could wrap the uint32 into a valid-looking mode
 		return 0, corrupt("tree: bad mode %q", clip(b))
 	}
 	var m Mode
