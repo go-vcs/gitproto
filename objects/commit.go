@@ -37,6 +37,32 @@ func (s Signature) String() string {
 	return s.Name + " <" + s.Email + "> " + strconv.FormatInt(s.When, 10) + " " + s.TZ
 }
 
+// check refuses a Signature that String would write as something parseSignature
+// reads back differently: LF, '<' or '>' in the name or email (they would end
+// the line or the field), a negative time, a zone that is not a sign and four
+// digits.
+func (s Signature) check() error {
+	if strings.ContainsAny(s.Name, "\n<>") {
+		return corrupt("identity: LF, '<' or '>' in the name")
+	}
+	if strings.ContainsAny(s.Email, "\n<>") {
+		return corrupt("identity: LF, '<' or '>' in the email")
+	}
+	if s.When < 0 {
+		return corrupt("identity: negative time")
+	}
+	z := s.TZ
+	if len(z) != 5 || (z[0] != '+' && z[0] != '-') {
+		return corrupt("identity: malformed time zone")
+	}
+	for _, c := range []byte(z[1:]) {
+		if c < '0' || c > '9' {
+			return corrupt("identity: malformed time zone")
+		}
+	}
+	return nil
+}
+
 // parseSignature decodes "Name <email> time zone". The name is the text before
 // " <" (possibly empty); the email holds neither '<' nor '>'.
 func parseSignature(b []byte) (Signature, error) {
@@ -45,13 +71,12 @@ func parseSignature(b []byte) (Signature, error) {
 	if lt < 0 {
 		return s, corrupt("identity without '<'")
 	}
-	name := b[:lt]
-	if lt > 0 {
-		if b[lt-1] != ' ' {
-			return s, corrupt("identity: no space before '<'")
-		}
-		name = b[:lt-1]
+	// "<a@b> 1 +0000" (no name, no space) is read by git but would be written
+	// back as " <a@b> ...": it is another byte string, so it is refused.
+	if lt == 0 || b[lt-1] != ' ' {
+		return s, noncanon("identity: no space before '<'")
 	}
+	name := b[:lt-1]
 	if bytes.IndexByte(name, '>') >= 0 {
 		return s, corrupt("identity: '>' in the name")
 	}
@@ -75,6 +100,9 @@ func parseSignature(b []byte) (Signature, error) {
 		if c < '0' || c > '9' {
 			return s, corrupt("identity: malformed date")
 		}
+	}
+	if len(date) > 1 && date[0] == '0' {
+		return s, noncanon("identity: zero-padded date")
 	}
 	when, err := strconv.ParseInt(string(date), 10, 64)
 	if err != nil {
@@ -108,8 +136,8 @@ type CommitObject struct {
 	Committer Signature
 	// Headers are the headers after "committer", in order, verbatim.
 	Headers []Header
-	// Message is everything after the blank line that ends the headers. It is
-	// empty when the object has no blank line.
+	// Message is everything after the blank line that ends the headers; the
+	// blank line is required (an object without it is refused as non-canonical).
 	Message string
 }
 
@@ -126,8 +154,24 @@ func (c *CommitObject) Header(key string) (string, bool) {
 // GPGSig returns the "gpgsig" header (a PGP or SSH signature), or "".
 func (c *CommitObject) GPGSig() string { v, _ := c.Header("gpgsig"); return v }
 
-// Encode returns the object content as git writes it.
-func (c *CommitObject) Encode() []byte {
+// Encode returns the object content as git writes it. It refuses what
+// DecodeCommit would not read back as the same value: an identity with LF, '<'
+// or '>' in a name or email, a bad time or zone, a header key that is empty or
+// holds a space or LF, more parents or headers than the bounds, an object over
+// MaxObjectBytes.
+func (c *CommitObject) Encode() ([]byte, error) {
+	if len(c.Parents) > maxTreeEntries {
+		return nil, limit("commit: more than %d parents", maxTreeEntries)
+	}
+	if len(c.Headers) > maxHeaders {
+		return nil, limit("more than %d headers", maxHeaders)
+	}
+	if err := c.Author.check(); err != nil {
+		return nil, err
+	}
+	if err := c.Committer.check(); err != nil {
+		return nil, err
+	}
 	var b strings.Builder
 	b.WriteString("tree " + c.Tree.String() + "\n")
 	for _, p := range c.Parents {
@@ -136,10 +180,16 @@ func (c *CommitObject) Encode() []byte {
 	b.WriteString("author " + c.Author.String() + "\n")
 	b.WriteString("committer " + c.Committer.String() + "\n")
 	for _, h := range c.Headers {
+		if h.Key == "" || strings.ContainsAny(h.Key, " \n") {
+			return nil, corrupt("header key %q is empty or holds a space or LF", h.Key)
+		}
 		b.WriteString(h.Key + " " + strings.ReplaceAll(h.Value, "\n", "\n ") + "\n")
 	}
-	b.WriteString("\n" + c.Message) // an object with no blank line gains one
-	return []byte(b.String())
+	b.WriteString("\n" + c.Message)
+	if err := checkSize(b.Len()); err != nil {
+		return nil, err
+	}
+	return []byte(b.String()), nil
 }
 
 // DecodeCommit decodes the inflated content of a commit object. The headers
@@ -205,10 +255,9 @@ func DecodeCommit(data []byte) (*CommitObject, error) {
 func decodeHeaders(b []byte, max int) ([]Header, string, error) {
 	var hs []Header
 	for len(b) > 0 {
-		line, rest, ok := cutLine(b)
-		if !ok {
-			return nil, "", corrupt("header without a final LF")
-		}
+		// A last line with no LF is refused below: as a continuation, as a header
+		// with no space, or by the missing blank line once the loop ends.
+		line, rest, _ := cutLine(b)
 		if len(line) == 0 {
 			return hs, string(rest), nil
 		}
@@ -218,22 +267,22 @@ func decodeHeaders(b []byte, max int) ([]Header, string, error) {
 		if len(hs) >= max {
 			return nil, "", limit("more than %d headers", max)
 		}
-		key, val, _ := bytes.Cut(line, []byte(" "))
+		key, val, found := bytes.Cut(line, []byte(" "))
+		if !found { // "k" and "k " would both read as key k, empty value
+			return nil, "", noncanon("header %q without a space", clip(key))
+		}
 		var sb strings.Builder
 		sb.Write(val)
 		b = rest
 		for len(b) > 0 && b[0] == ' ' {
-			l, r, ok := cutLine(b)
-			if !ok {
-				return nil, "", corrupt("header without a final LF")
-			}
+			l, r, _ := cutLine(b)
 			sb.WriteByte('\n')
 			sb.Write(l[1:])
 			b = r
 		}
 		hs = append(hs, Header{Key: string(key), Value: sb.String()})
 	}
-	return hs, "", nil
+	return nil, "", noncanon("no blank line after the headers")
 }
 
 // nextLine returns the first line without its LF and the rest; a last line with

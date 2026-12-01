@@ -71,10 +71,10 @@ func TestBombParents(t *testing.T) {
 func TestBombHeaders(t *testing.T) {
 	lower(t, MaxObjectBytes, MaxTreeEntries, 10)
 	s := "tree " + fzID + "\nauthor A <a> 1 +0000\ncommitter C <c> 2 +0000\n"
-	if _, err := DecodeCommit([]byte(s + strings.Repeat("k v\n", 10))); err != nil {
+	if _, err := DecodeCommit([]byte(s + strings.Repeat("k v\n", 10) + "\n")); err != nil {
 		t.Fatalf("10 headers: %v", err)
 	}
-	if _, err := DecodeCommit([]byte(s + strings.Repeat("k v\n", 11))); !errors.Is(err, ErrLimit) {
+	if _, err := DecodeCommit([]byte(s + strings.Repeat("k v\n", 11) + "\n")); !errors.Is(err, ErrLimit) {
 		t.Fatalf("err = %v", err)
 	}
 }

@@ -100,11 +100,11 @@ func checkAgainstGit(t *testing.T, dir string, objs []rawObject, sample int) (co
 			if err != nil {
 				t.Fatalf("commit %s: %v", o.id, err)
 			}
-			if got := c.Encode(); !bytes.Equal(got, o.data) {
+			if got := mustEncode(t, c); !bytes.Equal(got, o.data) {
 				t.Fatalf("commit %s: Encode differs from the object\n%q\n%q", o.id, got, o.data)
 			}
 			// cat-file -p of a commit is its content.
-			if p := gitOut(t, dir, nil, nil, "cat-file", "-p", o.id); !bytes.Equal(p, c.Encode()) {
+			if p := gitOut(t, dir, nil, nil, "cat-file", "-p", o.id); !bytes.Equal(p, o.data) {
 				t.Fatalf("commit %s: differs from cat-file -p", o.id)
 			}
 		case "tag":
@@ -112,7 +112,7 @@ func checkAgainstGit(t *testing.T, dir string, objs []rawObject, sample int) (co
 			if err != nil {
 				t.Fatalf("tag %s: %v", o.id, err)
 			}
-			if got := tg.Encode(); !bytes.Equal(got, o.data) {
+			if got := mustEncode(t, tg); !bytes.Equal(got, o.data) {
 				t.Fatalf("tag %s: Encode differs\n%q\n%q", o.id, got, o.data)
 			}
 			if p := gitOut(t, dir, nil, nil, "cat-file", "-p", o.id); !bytes.Equal(p, o.data) {
@@ -123,7 +123,7 @@ func checkAgainstGit(t *testing.T, dir string, objs []rawObject, sample int) (co
 			if err != nil {
 				t.Fatalf("tree %s: %v", o.id, err)
 			}
-			if got := tr.Encode(); !bytes.Equal(got, o.data) {
+			if got := mustEncode(t, tr); !bytes.Equal(got, o.data) {
 				t.Fatalf("tree %s: Encode differs", o.id)
 			}
 			if p := gitOut(t, dir, nil, nil, "cat-file", "-p", o.id); string(p) != prTree(tr) {
@@ -225,14 +225,20 @@ func TestModes(t *testing.T) {
 	tree := func(mode, name string) []byte {
 		return append([]byte(mode+" "+name+"\x00"), make([]byte, 20)...)
 	}
-	for mode, want := range map[string]Mode{"100644": ModeRegular, "100755": ModeExecutable, "100664": ModeDeprecated, "040000": ModeDir, "40000": ModeDir, "120000": ModeSymlink, "160000": ModeSubmodule} {
+	for mode, want := range map[string]Mode{"100644": ModeRegular, "100755": ModeExecutable, "100664": ModeDeprecated, "40000": ModeDir, "120000": ModeSymlink, "160000": ModeSubmodule} {
 		tr, err := DecodeTree(tree(mode, "x"))
 		if err != nil || tr.Entries[0].Mode != want {
 			t.Errorf("%s: %v %v", mode, tr, err)
 		}
 	}
-	for _, mode := range []string{"", "8", "100644x", "10000000", "010000", "140000", "60000", "100694", "00000040000", "10064x"} {
+	for _, mode := range []string{"", "8", "100644x", "10000000", "010000", "140000", "60000", "100694", "00000040000", "10064x", "10100644", "10000100644", "40000100644", "400000100644"} {
 		if _, err := DecodeTree(tree(mode, "x")); !errors.Is(err, ErrCorrupt) {
+			t.Errorf("mode %q: err = %v", mode, err)
+		}
+	}
+	// Zero-padded modes are what git reads and Encode would not write.
+	for _, mode := range []string{"040000", "0100644", "0040000"} {
+		if _, err := DecodeTree(tree(mode, "x")); !errors.Is(err, ErrNonCanonical) || !errors.Is(err, ErrCorrupt) {
 			t.Errorf("mode %q: err = %v", mode, err)
 		}
 	}
@@ -243,6 +249,10 @@ func TestModes(t *testing.T) {
 	}
 	if !ModeDir.IsDir() || ModeRegular.IsDir() || !ModeSubmodule.IsSubmodule() || ModeDir.IsSubmodule() {
 		t.Error("IsDir / IsSubmodule")
+	}
+	if !ModeSubmodule.IsGitlink() || ModeDir.IsGitlink() || !ModeSymlink.IsSymlink() || ModeRegular.IsSymlink() ||
+		!ModeRegular.IsRegular() || !ModeExecutable.IsRegular() || ModeSymlink.IsRegular() || ModeDir.IsRegular() {
+		t.Error("IsGitlink / IsSymlink / IsRegular")
 	}
 	if ModeDir.String() != "40000" {
 		t.Error(ModeDir.String())
@@ -311,18 +321,48 @@ func TestCommitRefusals(t *testing.T) {
 		"continuation":    "tree " + id + "\nauthor A <a> 1 +0000\ncommitter C <c> 2 +0100\n orphan\n\n",
 		"continuation EF": "tree " + id + "\nauthor A <a> 1 +0000\ncommitter C <c> 2 +0100\nk v\n cont",
 	} {
+		// The blank line is added so that its absence is not what refuses the
+		// object: each case must be refused for the fault it names.
+		if strings.HasSuffix(s, "\n") {
+			s += "\n"
+		}
 		if _, err := DecodeCommit([]byte(s)); !errors.Is(err, ErrCorrupt) {
 			t.Errorf("%s: err = %v", name, err)
 		}
 	}
-	// A commit without a blank line, and an empty name, are accepted.
-	c, err := DecodeCommit([]byte("tree " + id + "\nauthor <a> 1 +0000\ncommitter  <c> 2 +0100\nk v\n"))
+	// An empty name is written " <a>" (one space), and "k " is a header.
+	c, err := DecodeCommit([]byte("tree " + id + "\nauthor  <a> 1 +0000\ncommitter  <c> 2 +0100\nk v\n\n"))
 	if err != nil || c.Author.Name != "" || c.Committer.Name != "" || c.Message != "" || len(c.Headers) != 1 || c.Headers[0].Key != "k" {
 		t.Fatalf("%+v %v", c, err)
 	}
-	if _, err := DecodeCommit([]byte("tree " + id + "\nauthor <a> 1 +0000\ncommitter <c> 2 +0100\nkey\n\n")); err != nil {
+	// What git reads but Encode would not write is refused as non-canonical.
+	head := "tree " + id + "\nauthor A <a> 1 +0000\ncommitter C <c> 2 +0000\n"
+	for name, s := range map[string]string{
+		"no blank line":    head + "k v\n",
+		"no blank, no hdr": head,
+		"no name no space": "tree " + id + "\nauthor <a> 1 +0000\ncommitter C <c> 2 +0000\n\n",
+		"zero-padded date": "tree " + id + "\nauthor A <a> 007 +0000\ncommitter C <c> 2 +0000\n\n",
+		"key without ' '":  head + "key\n\n",
+		"continuation EOF": head + "k v\n cont",
+		"header EOF":       head + "k v",
+	} {
+		if _, err := DecodeCommit([]byte(s)); !errors.Is(err, ErrNonCanonical) || !errors.Is(err, ErrCorrupt) {
+			t.Errorf("%s: err = %v", name, err)
+		}
+	}
+	// "0" is the date zero, not a padded one.
+	if _, err := DecodeCommit([]byte("tree " + id + "\nauthor A <a> 0 +0000\ncommitter C <c> 2 +0000\n\n")); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func mustEncode(t *testing.T, e interface{ Encode() ([]byte, error) }) []byte {
+	t.Helper()
+	b, err := e.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
 }
 
 func TestTagRefusals(t *testing.T) {
@@ -343,18 +383,31 @@ func TestTagRefusals(t *testing.T) {
 		"bad tagger":   base + "tagger nobody\n\nmsg",
 		"extra header": base + "other x\n\nmsg",
 		"no LF header": base + "tagger",
+		"bare type":    "object " + id + "\ncommit\ntag t\n\nmsg",
+		"no blank":     base,
+		"no blank tgr": base + "tagger T <t> 1 +0000\n",
+		"no blank EOF": base + "tagger T <t> 1 +0000",
 	} {
+		// See TestCommitRefusals: the blank line must not be what refuses.
+		if strings.HasSuffix(s, "\n") && !strings.HasPrefix(name, "no blank") {
+			s += "\n"
+		}
 		if _, err := DecodeTag([]byte(s)); !errors.Is(err, ErrCorrupt) {
 			t.Errorf("%s: err = %v", name, err)
 		}
 	}
-	for _, s := range []string{base, base + "\n", base + "\nmsg", base + "tagger T <t> 1 +0000\n\nmsg\n"} {
+	for _, s := range []string{base, base + "tagger T <t> 1 +0000\n"} {
+		if _, err := DecodeTag([]byte(s)); !errors.Is(err, ErrNonCanonical) {
+			t.Errorf("%q: err = %v", s, err)
+		}
+	}
+	for _, s := range []string{base + "\n", base + "\nmsg", base + "tagger T <t> 1 +0000\n\nmsg\n"} {
 		if _, err := DecodeTag([]byte(s)); err != nil {
 			t.Errorf("%q: %v", s, err)
 		}
 	}
 	for _, typ := range []string{"commit", "tree", "blob", "tag"} {
-		tg, err := DecodeTag([]byte("object " + id + "\ntype " + typ + "\ntag t\n"))
+		tg, err := DecodeTag([]byte("object " + id + "\ntype " + typ + "\ntag t\n\n"))
 		if err != nil || tg.TargetType.String() != typ {
 			t.Errorf("%s: %v %v", typ, tg, err)
 		}

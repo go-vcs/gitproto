@@ -7,9 +7,9 @@ import (
 
 // Entry is a tree entry.
 type Entry struct {
-	// Mode is the entry's mode as written. Legacy spellings are accepted:
-	// "040000" and "40000" both give ModeDir, "100664" gives ModeDeprecated
-	// (use Mode.Canonical for what git writes today).
+	// Mode is the entry's mode as written, without a leading zero ("040000" is
+	// refused as non-canonical, see ErrNonCanonical); "100664" gives
+	// ModeDeprecated (use Mode.Canonical for what git writes today).
 	Mode Mode
 	Name string
 	ID   ID
@@ -21,15 +21,30 @@ type TreeObject struct {
 }
 
 // Encode returns the object content as git writes it (modes without a leading
-// zero).
-func (t *TreeObject) Encode() []byte {
+// zero). It refuses what DecodeTree refuses (a mode that is not a file, symlink,
+// directory or gitlink, an empty name, ".", "..", a name holding '/' or NUL, too
+// many entries or too large an object), so it only emits what DecodeTree reads
+// back as the same value.
+func (t *TreeObject) Encode() ([]byte, error) {
+	if len(t.Entries) > maxTreeEntries {
+		return nil, limit("tree: more than %d entries", maxTreeEntries)
+	}
 	var b strings.Builder
 	for _, e := range t.Entries {
+		if !e.Mode.valid() {
+			return nil, corrupt("tree: bad mode %o", uint32(e.Mode))
+		}
+		if err := checkEntryName([]byte(e.Name)); err != nil {
+			return nil, err
+		}
 		b.WriteString(e.Mode.String() + " " + e.Name)
 		b.WriteByte(0)
 		b.Write(e.ID[:])
+		if err := checkSize(b.Len()); err != nil {
+			return nil, err
+		}
 	}
-	return []byte(b.String())
+	return []byte(b.String()), nil
 }
 
 // DecodeTree decodes the inflated content of a tree object. Entries stay in
@@ -75,24 +90,28 @@ func parseMode(b []byte) (Mode, error) {
 	if len(b) > 7 { // more digits could wrap the uint32 into a valid-looking mode
 		return 0, corrupt("tree: bad mode %q", clip(b))
 	}
-	var m Mode
+	var m Mode // an empty mode is 0, which valid refuses
 	for _, c := range b {
 		if c < '0' || c > '7' {
 			return 0, corrupt("tree: bad mode %q", clip(b))
 		}
 		m = m<<3 | Mode(c-'0')
 	}
-	switch m & 0o170000 {
-	case 0o100000, 0o120000, 0o040000, 0o160000:
-		return m, nil
+	if !m.valid() {
+		return 0, corrupt("tree: bad mode %q", clip(b))
 	}
-	return 0, corrupt("tree: bad mode %q", clip(b))
+	if b[0] == '0' { // "040000", "0100644": git reads them, Encode would not write them
+		return 0, noncanon("tree: zero-padded mode %q", clip(b))
+	}
+	return m, nil
 }
 
 func checkEntryName(name []byte) error {
 	switch {
 	case len(name) == 0:
 		return corrupt("tree: empty entry name")
+	case bytes.IndexByte(name, 0) >= 0:
+		return corrupt("tree: NUL in the entry name")
 	case bytes.IndexByte(name, '/') >= 0:
 		return corrupt("tree: '/' in the entry name %q", clip(name))
 	case string(name) == "." || string(name) == "..":

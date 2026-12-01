@@ -30,15 +30,49 @@ type TagObject struct {
 	Signature string
 }
 
-// Encode returns the object content as git writes it.
-func (t *TagObject) Encode() []byte {
+// Encode returns the object content as git writes it. It refuses what
+// DecodeTag would not read back as the same value: a TargetType that is not one
+// of the four, an empty name or one holding a control byte, a bad tagger, a
+// Message and Signature that do not split back at the same place (a Signature
+// that does not begin at a marker line, or a marker line inside the Message
+// after which a Signature follows), an object over MaxObjectBytes.
+func (t *TagObject) Encode() ([]byte, error) {
+	switch t.TargetType {
+	case Commit, Tree, Blob, Tag:
+	default:
+		return nil, corrupt("tag: unknown target type %d", uint8(t.TargetType))
+	}
+	if err := checkTagName([]byte(t.Name)); err != nil {
+		return nil, err
+	}
 	var b strings.Builder
 	b.WriteString("object " + t.Target.String() + "\ntype " + t.TargetType.String() + "\ntag " + t.Name + "\n")
 	if t.Tagger != nil {
+		if err := t.Tagger.check(); err != nil {
+			return nil, err
+		}
 		b.WriteString("tagger " + t.Tagger.String() + "\n")
 	}
+	if msg, sig := splitSignature(t.Message + t.Signature); msg != t.Message || sig != t.Signature {
+		return nil, corrupt("tag: the message and the signature do not split back where they were")
+	}
 	b.WriteString("\n" + t.Message + t.Signature)
-	return []byte(b.String())
+	if err := checkSize(b.Len()); err != nil {
+		return nil, err
+	}
+	return []byte(b.String()), nil
+}
+
+func checkTagName(v []byte) error {
+	if len(v) == 0 {
+		return corrupt("tag: empty tag name")
+	}
+	for _, c := range v {
+		if c < 32 || c == 127 {
+			return corrupt("tag: control byte in the tag name")
+		}
+	}
+	return nil
 }
 
 // DecodeTag decodes the inflated content of an annotated tag.
@@ -58,8 +92,10 @@ func DecodeTag(data []byte) (*TagObject, error) {
 		return nil, corrupt("tag: malformed object id")
 	}
 	line, b = nextLine(b)
-	// Without the "type " prefix the line is not a type name either.
-	v, _ = bytes.CutPrefix(line, []byte("type "))
+	v, has = bytes.CutPrefix(line, []byte("type "))
+	if !has {
+		return nil, corrupt("tag: second line is not a type line")
+	}
 	switch string(v) {
 	case "commit":
 		t.TargetType = Commit
@@ -73,13 +109,11 @@ func DecodeTag(data []byte) (*TagObject, error) {
 		return nil, corrupt("tag: unknown target type")
 	}
 	line, b = nextLine(b)
-	if v, has = bytes.CutPrefix(line, []byte("tag ")); !has || len(v) == 0 {
+	if v, has = bytes.CutPrefix(line, []byte("tag ")); !has {
 		return nil, corrupt("tag: missing tag line")
 	}
-	for _, c := range v {
-		if c < 32 || c == 127 {
-			return nil, corrupt("tag: control byte in the tag name")
-		}
+	if err := checkTagName(v); err != nil {
+		return nil, err
 	}
 	t.Name = string(v)
 	line, rest := nextLine(b)
@@ -91,27 +125,30 @@ func DecodeTag(data []byte) (*TagObject, error) {
 		t.Tagger = &s
 		b = rest
 	}
-	// Whatever follows is the blank line and the message; a tag object with
-	// neither is accepted.
-	if len(b) > 0 {
-		line, rest := nextLine(b)
-		if len(line) != 0 {
-			return nil, corrupt("tag: unexpected header after the tagger")
-		}
-		b = rest
+	// The blank line is required: without it Encode would add one, and the two
+	// objects would read the same.
+	if len(b) == 0 {
+		return nil, noncanon("tag: no blank line after the headers")
 	}
-	msg, sig := splitSignature(string(b))
+	if b[0] != '\n' {
+		return nil, corrupt("tag: unexpected header after the tagger")
+	}
+	msg, sig := splitSignature(string(b[1:]))
 	t.Message, t.Signature = msg, sig
 	return &t, nil
 }
 
-// splitSignature cuts s at the first line that begins a signature.
+// splitSignature cuts s at the LAST line that begins a signature, as git's
+// parse_signed_buffer (gpg-interface.c) does: it keeps the match of the last
+// such line, so an earlier marker line stays in the message.
 func splitSignature(s string) (msg, sig string) {
+	cut := len(s)
 	for i := 0; i < len(s); {
 		line := s[i:]
 		for _, m := range signatureMarkers {
 			if strings.HasPrefix(line, m) {
-				return s[:i], s[i:]
+				cut = i
+				break
 			}
 		}
 		j := strings.IndexByte(line, '\n')
@@ -120,5 +157,5 @@ func splitSignature(s string) (msg, sig string) {
 		}
 		i += j + 1
 	}
-	return s, ""
+	return s[:cut], s[cut:]
 }

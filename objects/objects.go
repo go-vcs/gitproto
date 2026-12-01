@@ -19,6 +19,7 @@
 package objects
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"strconv"
@@ -66,6 +67,23 @@ var (
 	ErrLimit = packfile.ErrLimit
 )
 
+// ErrNonCanonical reports content that git may accept but that Encode would not
+// write back byte for byte (a zero-padded date or mode, a missing blank line, a
+// header without a space...). Such an error also wraps ErrCorrupt.
+//
+// The decoders keep one invariant: for every input b, DecodeX(b) either fails
+// or returns a value v with v.Encode() == b. Two different byte strings, which
+// are two different object ids, therefore never decode to the same value, and a
+// caller that re-encodes a decoded object hashes the object it was given. The
+// price is that an object written in a legacy or sloppy form (a "040000" tree
+// mode, a commit with no blank line) is refused: read it as bytes and use
+// ComputeHash for its id.
+var ErrNonCanonical = errors.New("objects: non-canonical encoding")
+
+func noncanon(format string, a ...any) error {
+	return fmt.Errorf("%w: %w: %s", ErrCorrupt, ErrNonCanonical, fmt.Sprintf(format, a...))
+}
+
 func corrupt(format string, a ...any) error {
 	return fmt.Errorf("%w: %s", ErrCorrupt, fmt.Sprintf(format, a...))
 }
@@ -104,6 +122,28 @@ func (m Mode) IsDir() bool { return m&0o170000 == ModeDir }
 
 // IsSubmodule reports whether the entry is a gitlink.
 func (m Mode) IsSubmodule() bool { return m&0o170000 == ModeSubmodule }
+
+// IsGitlink is IsSubmodule.
+func (m Mode) IsGitlink() bool { return m.IsSubmodule() }
+
+// IsSymlink reports whether the entry is a symbolic link.
+func (m Mode) IsSymlink() bool { return m&0o170000 == ModeSymlink }
+
+// IsRegular reports whether the entry is a regular file (executable or not).
+func (m Mode) IsRegular() bool { return m&0o170000 == 0o100000 }
+
+// valid reports whether m is a mode DecodeTree accepts: at most seven octal
+// digits, and the file type of a file, a symlink, a directory or a gitlink.
+func (m Mode) valid() bool {
+	if m > 0o7777777 {
+		return false
+	}
+	switch m & 0o170000 {
+	case 0o100000, 0o120000, 0o040000, 0o160000:
+		return true
+	}
+	return false
+}
 
 // Canonical maps a legacy mode to the one git writes today, the way git's
 // canon_mode does: a regular file is 100644 or 100755 by its owner-execute

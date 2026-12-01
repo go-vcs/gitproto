@@ -30,6 +30,11 @@ func (a Algo) String() string {
 // ErrAlgo reports an algorithm this package does not implement.
 var ErrAlgo = errors.New("objects: unsupported hash algorithm")
 
+// ErrType reports a hash requested for a type that is not commit, tree, blob or
+// tag: git has no such object, and hashing it under a made-up header would give
+// an id nothing can read back.
+var ErrType = errors.New("objects: unknown object type")
+
 // ErrSize reports a Hasher that received other than the declared size.
 var ErrSize = errors.New("objects: hashed bytes differ from the declared size")
 
@@ -62,6 +67,11 @@ var _ io.Writer = (*Hasher)(nil)
 func NewHasher(a Algo, t Type, size int64) (*Hasher, error) {
 	if a != SHA1 {
 		return nil, ErrAlgo
+	}
+	switch t {
+	case Commit, Tree, Blob, Tag:
+	default:
+		return nil, fmt.Errorf("%w: %d", ErrType, uint8(t))
 	}
 	if size < 0 {
 		return nil, fmt.Errorf("objects: negative size %d", size)

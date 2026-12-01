@@ -15,11 +15,14 @@ func seedCommits(f *testing.F) {
 		"tree " + fzID + "\nauthor A <a> 1 +0000\ncommitter C <c> 2 -0130\n\nmsg\n",
 		"tree " + fzID + "\nparent " + fzID + "\nparent " + fzID + "\nauthor A <a> 1 +0000\ncommitter C <c> 2 +0530\ngpgsig -----BEGIN PGP SIGNATURE-----\n \n abc\n -----END PGP SIGNATURE-----\nencoding latin1\n\nsigned\n",
 		"tree " + fzID + "\nauthor <a> 1 +0000\ncommitter  <c> 2 +0100\nk\n",
+		"tree " + fzID + "\nauthor  <a> 1 +0000\ncommitter  <c> 2 +0100\nk \n\n",
 	} {
 		f.Add([]byte(s))
 	}
 }
 
+// The property of all three decoders (see ErrNonCanonical): an input either is
+// refused or encodes back to the very bytes it came from.
 func FuzzDecodeCommit(f *testing.F) {
 	seedCommits(f)
 	f.Fuzz(func(t *testing.T, data []byte) {
@@ -30,10 +33,8 @@ func FuzzDecodeCommit(f *testing.F) {
 			}
 			return
 		}
-		// Whatever decodes re-encodes to something that decodes to the same.
-		c2, err := DecodeCommit(c.Encode())
-		if err != nil || !bytes.Equal(c2.Encode(), c.Encode()) {
-			t.Fatalf("re-decode: %v", err)
+		if enc, err := c.Encode(); err != nil || !bytes.Equal(enc, data) {
+			t.Fatalf("Encode(Decode(b)) != b: %v\n%q\n%q", err, enc, data)
 		}
 		_ = c.Author.OffsetSeconds()
 	})
@@ -44,6 +45,7 @@ func FuzzDecodeTag(f *testing.F) {
 		"",
 		"object " + fzID + "\ntype commit\ntag v1\ntagger T <t> 1 +0000\n\nmsg\n-----BEGIN PGP SIGNATURE-----\nx\n-----END PGP SIGNATURE-----\n",
 		"object " + fzID + "\ntype tree\ntag old\n\nno tagger",
+		"object " + fzID + "\ntype tree\ntag old\n\n-----BEGIN PGP SIGNATURE-----\na\n-----BEGIN SSH SIGNATURE-----\nb\n",
 	} {
 		f.Add([]byte(s))
 	}
@@ -55,9 +57,8 @@ func FuzzDecodeTag(f *testing.F) {
 			}
 			return
 		}
-		tg2, err := DecodeTag(tg.Encode())
-		if err != nil || !bytes.Equal(tg2.Encode(), tg.Encode()) {
-			t.Fatalf("re-decode: %v", err)
+		if enc, err := tg.Encode(); err != nil || !bytes.Equal(enc, data) {
+			t.Fatalf("Encode(Decode(b)) != b: %v\n%q\n%q", err, enc, data)
 		}
 	})
 }
@@ -81,10 +82,8 @@ func FuzzDecodeTree(f *testing.F) {
 			}
 			return
 		}
-		// Legacy spellings ("040000") normalize, so compare after a round trip.
-		tr2, err := DecodeTree(tr.Encode())
-		if err != nil || !bytes.Equal(tr2.Encode(), tr.Encode()) || len(tr2.Entries) != len(tr.Entries) {
-			t.Fatalf("re-decode: %v", err)
+		if enc, err := tr.Encode(); err != nil || !bytes.Equal(enc, data) {
+			t.Fatalf("Encode(Decode(b)) != b: %v\n%q\n%q", err, enc, data)
 		}
 		for _, e := range tr.Entries {
 			if e.Name == "" || strings.ContainsAny(e.Name, "/") || e.Name == "." || e.Name == ".." {
