@@ -59,7 +59,7 @@ func (ix *indexer) finish(dir string, read int64, sum ID) (*Result, error) {
 
 	idx := buildIdx(ix.ents, order, sum)
 	// The idx is written to the quarantine too: it is charged like the pack.
-	if err := ix.b.chargeDisk(int64(len(idx))); err != nil {
+	if err := ix.b.chargeIdx(int64(len(idx))); err != nil {
 		return nil, err
 	}
 	if err := ix.f.Sync(); err != nil {
@@ -129,26 +129,31 @@ func idxFileSize(n, nbig int64) int64 {
 	return 8 + 1024 + n*(20+4+4) + nbig*8 + 40
 }
 
-// autoQuarantineCap is the ceiling of an automatic MaxQuarantineBytes: twice
-// MaxPackBytes for the pack as received and the thin bases appended to it, plus
-// the idx written beside it. The idx is larger than the pack's bytes per object
-// (28 bytes per object, a pack object at least 9), so it gets its own room, but
-// no more than the pack could need: the size of the idx of the most objects the
-// pack may hold, which is the smaller of twice MaxObjects (a thin pack appends
-// at most one base per received delta, see Validate) and twice MaxPackBytes / 9
-// (a pack object is at least 9 bytes, bases included), every offset past 2 GiB
-// counted as a large one only as far as twice MaxPackBytes can reach. A pack
-// that fits MaxPackBytes is therefore never refused for the size of its idx, and
-// the room left for the idx cannot be spent on bases: it is a few bytes per
-// possible object, not the idx of MaxObjects objects whatever the pack is.
+// autoQuarantineCap is what an automatic MaxQuarantineBytes allows in all: twice
+// MaxPackBytes for the pack as received and the thin bases appended to it (its
+// own counter, as at v0.5.0), plus autoIdxRoom for the idx written beside it
+// (another counter, so the idx's room cannot be spent on bases).
 func autoQuarantineCap(l Limits) int64 {
+	return satAdd(mulSat(l.MaxPackBytes, 2), autoIdxRoom(l))
+}
+
+// autoIdxRoom is the room the idx has in an automatic quarantine. The idx is
+// larger than the pack's bytes per object (28 bytes per object, a pack object at
+// least 9), so it has a room of its own, but no more than the pack could need:
+// the size of the idx of the most objects the pack may hold, the smaller of
+// twice MaxObjects (a thin pack appends at most one base per received delta, see
+// Validate) and twice MaxPackBytes / 9 (a pack object is at least 9 bytes, bases
+// included), every offset past 2 GiB counted as a large one only as far as twice
+// MaxPackBytes can reach. A pack that fits MaxPackBytes is therefore never
+// refused for the size of its idx.
+func autoIdxRoom(l Limits) int64 {
 	pack := mulSat(l.MaxPackBytes, 2)
 	n := min(2*int64(l.MaxObjects), pack/9)
 	big := int64(0)
 	if pack > 1<<31 {
 		big = min(n, (pack-1<<31)/9)
 	}
-	return satAdd(pack, idxFileSize(n, big))
+	return idxFileSize(n, big)
 }
 
 // countBig is how many entries have an offset that does not fit the 31 bits of

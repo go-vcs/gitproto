@@ -304,7 +304,7 @@ func (d diskCount) saw(n int) {
 		d.c.idxWrote += int64(n)
 	}
 	if b := d.c.bud(); b != nil {
-		d.c.note("disk writes", d.c.written, b.disk)
+		d.c.note("disk writes", d.c.written, b.disk+b.idxDisk)
 	} else {
 		d.c.note("disk writes", d.c.written, 0)
 	}
@@ -368,15 +368,16 @@ func detCheck(t testing.TB, name string, m measure, lim Limits) {
 	if m.deltaOut > m.b.byChan[chDelta] {
 		t.Errorf("%s: produced %d bytes of delta results, charged %d", name, m.deltaOut, m.b.byChan[chDelta])
 	}
-	if m.written > m.b.disk {
-		t.Errorf("%s: wrote %d bytes to the quarantine, charged %d", name, m.written, m.b.disk)
+	// The pack file and the idx are charged on two counters, never both short.
+	if m.written > m.b.disk+m.b.idxDisk {
+		t.Errorf("%s: wrote %d bytes to the quarantine, charged %d", name, m.written, m.b.disk+m.b.idxDisk)
 	}
 	if m.err == nil {
 		// An accepted call did exactly what it charged, channel by channel.
 		if m.counted != m.b.byChan[chInflate] || m.storeRead != m.b.byChan[chStore] ||
-			m.deltaOut != m.b.byChan[chDelta] || m.written != m.b.disk {
+			m.deltaOut != m.b.byChan[chDelta] || m.written != m.b.disk+m.b.idxDisk {
 			t.Errorf("%s: accepted, but charged inflate %d store %d delta %d disk %d for %d, %d, %d, %d done",
-				name, m.b.byChan[chInflate], m.b.byChan[chStore], m.b.byChan[chDelta], m.b.disk,
+				name, m.b.byChan[chInflate], m.b.byChan[chStore], m.b.byChan[chDelta], m.b.disk+m.b.idxDisk,
 				m.counted, m.storeRead, m.deltaOut, m.written)
 		}
 		if m.walked != m.objects {
