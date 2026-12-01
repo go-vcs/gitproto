@@ -247,6 +247,43 @@ budget and the deadline), and a deadline overrun is an error, in `Parse` and in
 `TestRealGitPush` runs the real `git push` against a server built on the
 package. The pack side (index, delta resolution, bounds) is a separate package.
 
+## Object decoding: `objects`
+
+Step 1 of [#23](https://github.com/go-vcs/gitproto/issues/23) (no `git`
+binary): the inflated content of an object, decoded.
+
+```go
+c, err := objects.DecodeCommit(data) // Tree, Parents, Author, Committer (Name,
+                                     // Email, When, TZ as written), Headers
+                                     // (gpgsig, mergetag, encoding, verbatim),
+                                     // Message
+t, err := objects.DecodeTag(data)    // Target, TargetType, Name, Tagger (nil on
+                                     // an old tag), Message, Signature
+tr, err := objects.DecodeTree(data)  // Entries: Mode, Name, ID
+id, err := objects.ComputeHash(objects.SHA1, objects.Blob, data) // "blob <len>\0"
+h, err := objects.NewHasher(objects.SHA1, objects.Blob, size)    // streamed
+```
+
+Modes are `ModeRegular`, `ModeExecutable`, `ModeSymlink`, `ModeDir`,
+`ModeSubmodule` and the legacy `ModeDeprecated` (100664); `"040000"` and
+`"40000"` both read as `ModeDir`, and `Mode.Canonical` gives what git writes
+today. A tree name that is empty, `.`, `..` or holds `/` or NUL is refused. Each
+object type has `Encode`, which returns the bytes git wrote (the tests check it
+against `git cat-file -p` on this repository and on a synthetic one with
+`-0130` zones, a `gpgsig`, a `mergetag`, an `encoding` header and an old tag
+with no tagger). The decoders are lenient where git is; the strict fsck rules
+(entry order, `.git` spellings) stay in `packfile.ParseObject`.
+
+Bounds: an object over `MaxObjectBytes` (64 MiB), a tree over `MaxTreeEntries`
+(2^20), or more than `MaxHeaders` extra commit headers, is refused with
+`ErrLimit`; malformed input is `ErrCorrupt` (both wrap the `packfile` errors).
+`ComputeHash` uses SHA-1DC and reports `packfile.ErrCollision`. `Algo` is the
+hook for SHA-256: it will come with a wider id type. Every decoder has a fuzz
+target (`FuzzDecodeCommit`, `FuzzDecodeTag`, `FuzzDecodeTree`,
+`FuzzComputeHash`) with a committed corpus, and the `Bomb` tests assert the
+refusals under `GOMEMLIMIT` in CI. `BenchmarkDecode` reads
+`GITPROTO_BENCH_REPO`.
+
 ## Benchmark
 
 See [BENCHMARK.md](BENCHMARK.md).
