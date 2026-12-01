@@ -158,8 +158,12 @@ bytes are a program that builds entries with the real zlib writer: types,
 delta bases and announced sizes are steered, so refusals deep in the reader
 are reached), all with committed corpora. Bomb tests (`TestBomb*`) run in a
 child process under `GOMEMLIMIT` and, on Linux, `ulimit -v`; the
-`TestBombDefault*` ones use `DefaultLimits`, the numbers an unconfigured
-server runs with. `internal/refusalcov` replays a cover profile and lists any
+`TestBombDefault*` ones use `DefaultLimits` for the object count and size, the
+numbers an unconfigured server runs with; the delta-depth and delta-fan-out
+ones run the same code at scaled values (depth 256 instead of 4095, a total of
+256 MiB instead of 4 GiB) because the race detector cannot afford the
+defaults, and assert the default depth is the 4095 stated here.
+`internal/refusalcov` replays a cover profile and lists any
 refusal branch never executed:
 
     GITPROTO_BOMB_INPROCESS=1 go test -coverprofile=c.out ./packfile

@@ -463,8 +463,9 @@ var foldAllocBounds = map[string]float64{
 // foldTotalBounds were measured against.
 const xtextMeasured = "v0.44.0"
 
-// TestFoldBoundsAreMeasuredAgainstThisXText fails when go.mod requires another
-// x/text than the one the non-ASCII bounds were measured against.
+// TestFoldBoundsAreMeasuredAgainstThisXText fails when the x/text this build
+// links (go.mod's requirement, or its replacement) is not the one the
+// non-ASCII bounds were measured against.
 func TestFoldBoundsAreMeasuredAgainstThisXText(t *testing.T) {
 	const remeasure = "re-measure the bounds (TestFoldCollisionAllocationIsBounded, TestFoldCollisionPerRefBound), then update xtextMeasured and the comment on foldAllocBounds"
 	bi, ok := debug.ReadBuildInfo()
@@ -487,7 +488,14 @@ func TestFoldBoundsAreMeasuredAgainstThisXText(t *testing.T) {
 		// answer, replace directives included.
 		out, err := exec.Command("go", "list", "-m", "-json", "golang.org/x/text").Output()
 		if err != nil {
-			t.Fatalf("the linked x/text version is unknown (no dependency in the build info, go list: %v): %s", err, remeasure)
+			// An environment failure (no go binary, no module cache, no
+			// network), not a refusal of the version: say so, with go's stderr.
+			var stderr []byte
+			var ee *exec.ExitError
+			if errors.As(err, &ee) {
+				stderr = ee.Stderr
+			}
+			t.Fatalf("ENVIRONMENT, not a version refusal: the linked x/text version cannot be determined (no dependency in the build info, and go list failed: %v, stderr: %s); once the environment is fixed: %s", err, stderr, remeasure)
 		}
 		var m struct {
 			Path, Version string
