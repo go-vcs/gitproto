@@ -139,3 +139,50 @@ earlier tables in this file, whose numbers therefore do not compare with these.
 gitproto 272-285 allocs/op and about 631 KB/op. Pack bytes per clone: gitproto
 8 418 351, git 8 425 958. gitproto is 4-7 % faster than `git upload-pack` in
 every run (the benchmark interleaves the two).
+
+## `packfile.Index` against `git index-pack` (2026-11-28, commit of this file's PR)
+
+Host `fractal` (linux/amd64), git 2.43.0, one core (`GOMAXPROCS=1`, `taskset -c
+13`, `pack.threads=1`), 1-min load 1.3-1.4 (the harness refuses a round above
+`GITPROTO_BENCH_MAXLOAD`, here 2). The test binary was cross-compiled and
+copied; both binaries were deleted afterwards. Command:
+`GITPROTO_BENCH=1 GITPROTO_BENCH_MAXLOAD=2 ./packfile.test -test.run TestBenchAgainstGit`.
+Each round times `Index` and `git index-pack --stdin --strict --fix-thin` on the
+same pack in alternating order (ABBA); 14 rounds, median reported, 0 skipped.
+Input: 200 commits of a generated repository, packed by `git pack-objects`.
+
+| Pack | Size | Index | git index-pack | ratio |
+|---|---:|---:|---:|---:|
+| 200 commits, deltas (window 50) | 67 442 B | 8.50 ms | 15.74 ms | 0.54 |
+| 200 commits, no deltas (`--window=0`) | 566 128 B | 10.43 ms | 19.83 ms | 0.53 |
+
+Two runs; the other gave 8.59 / 15.41 ms (0.56) and 10.35 / 18.70 ms (0.55).
+Control: the same implementation in both slots (A/A) differs by 1 % without
+deltas (10.35 / 10.24 ms) and by 17 % with them (10.30 / 8.55 ms, a noisy pair),
+so the second table row's ratio is good to about that much, still below 1.
+
+History: before the pack file was written in 256 KiB steps instead of one
+write per entry, the same measurement gave 1.39 (no deltas) and 1.58 (deltas),
+`Index` slower than git; 70 % of its time was in `write(2)`. That defect is
+fixed by the step buffering and not present in these numbers.
+
+### Re-measured with SHA-1DC (2026-11-29)
+
+`Index` now hashes every object with SHA-1DC (`github.com/pjbgf/sha1cd`, the
+collision detection git itself is built with), which costs more than
+`crypto/sha1`. Same host, same harness and command (1-min load 1.06, one core,
+14 rounds, 0 skipped), binary cross-compiled and deleted afterwards:
+
+| Pack | Size | Index | git index-pack | ratio |
+|---|---:|---:|---:|---:|
+| 200 commits, deltas (window 50) | 67 442 B | 10.68 ms | 16.15 ms | 0.66 |
+| 200 commits, no deltas (`--window=0`) | 566 128 B | 12.71 ms | 27.33 ms | 0.47 |
+
+One run. A/A control (the same implementation in both slots): 10.14 / 10.73 ms
+on the pack with deltas, 12.46 / 12.82 ms without, i.e. 6 % and 3 %. `Index` is
+about 25 % slower than before the collision detection (8.50 and 10.43 ms) and
+still faster than git on both packs. The unchanged claim: "not slower than git
+on 70 KB to 570 KB packs".
+
+Small packs only: no pack of tens of MB was measured, so the claim is "not
+slower on 70 KB to 570 KB packs".

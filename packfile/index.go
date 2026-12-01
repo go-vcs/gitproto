@@ -32,6 +32,9 @@ type Result struct {
 	Objects int
 	// Appended is the number of thin-pack bases appended from the store.
 	Appended int
+	// Bases are the ids of those appended bases: objects of the store, not of
+	// the push.
+	Bases []ID
 	// Types maps every object of the pack to its type.
 	Types map[ID]Type
 	// Links are the references of the pack's objects, collected for a
@@ -117,6 +120,7 @@ type indexer struct {
 	nOrig    int32 // the entries before this index were in the received pack; the rest are appended bases (0: none yet)
 	appendAt int64 // where thin bases are appended: the end of the received entries
 	appended int
+	bases    []ID
 
 	hooks *testHooks
 }
@@ -741,9 +745,12 @@ func (ix *indexer) hashEntry(zr io.Reader, e *entry) error {
 		if err := inflateExact(zr, int(e.size), io.MultiWriter(h, w)); err != nil {
 			return err
 		}
-		if err := ix.check(e.typ, w.b); err != nil {
+		id, err := objectID(h)
+		if err != nil {
 			return err
 		}
+		e.id = id
+		return ix.check(id, e.typ, w.b)
 	}
 	id, err := objectID(h)
 	if err != nil {
@@ -756,13 +763,16 @@ func (ix *indexer) hashEntry(zr io.Reader, e *entry) error {
 // check parses an object strictly and keeps its links, which are charged as
 // they are stored (a parse stops at the first link past MaxLinks or past the
 // budget).
-func (ix *indexer) check(t Type, data []byte) error {
+func (ix *indexer) check(id ID, t Type, data []byte) error {
 	n := len(ix.links)
 	s := &linkSink{b: ix.b, links: ix.links, max: ix.lim.MaxLinks, alive: ix.aliveCheck}
 	err := parseInto(t, data, s)
 	if err != nil {
 		ix.links = s.links[:n] // the links of a refused object are dropped
 		return err
+	}
+	for i := n; i < len(s.links); i++ {
+		s.links[i].From = id
 	}
 	ix.links = s.links
 	return nil
@@ -919,7 +929,7 @@ func (ix *indexer) walk(i int32, typ Type, data []byte) error {
 				return err
 			}
 			if !skip {
-				if err := ix.check(typ, res); err != nil {
+				if err := ix.check(id, typ, res); err != nil {
 					return err
 				}
 			}
@@ -1135,5 +1145,6 @@ func (ix *indexer) appendBase(id ID, typ Type, data []byte) (int32, error) {
 		return 0, err
 	}
 	ix.appended++
+	ix.bases = append(ix.bases, id)
 	return idx, nil
 }

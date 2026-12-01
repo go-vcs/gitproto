@@ -21,7 +21,8 @@ as v0.1.0, serves `ls-refs` and `fetch` from an on-disk repository; there is
 no shallow and no filters. A full clone takes 0.93 to 0.96 of the time of
 `git upload-pack` (six interleaved runs on one reference repository, v0.1.0,
 see [BENCHMARK.md](BENCHMARK.md)). You can try `receivepack` in the
-[browser playground](https://go-vcs.github.io/playground/).
+[browser playground](https://go-vcs.github.io/playground/). The pack side of
+a push (the `packfile` indexer and the connectivity check) is not yet released.
 
 ## Use
 
@@ -171,6 +172,32 @@ refusal branch never executed:
 
 (63 of 63 refusal blocks executed.) Only SHA-1 repositories
 (`object-format sha1`).
+
+### Connectivity
+
+`packfile.CheckConnectivity(ctx, res, store, tips)` is the check a receiving
+server runs before it publishes refs: every link of every object of the pack
+(commit tree and parents, tag target, tree entries other than gitlinks) must
+resolve to an object of the pack or of the `Store`, with the type the referrer
+requires, and every tip must exist with the type its ref requires. It refuses
+a missing object with `ErrNotConnected`, a type mismatch as `ErrCorrupt`. It is
+stricter than git in one way: it checks the links of every object the pack
+carries, not only those a tip reaches. `packfile.CheckReferenced` is the other
+direction: it refuses with `ErrUnreferenced` a pack carrying an object that no
+tip reaches (the bases a thin pack was completed with excepted), so a push
+cannot fill a store with unrelated objects. `Result.Bases` lists those bases.
+Store lookups are made once per distinct id.
+
+### Migrating go-vcs/agentd
+
+agentd's `ParsePack` becomes: `Index` into a scratch directory with a `Store`
+supplying its lookups for thin bases, then `Result.Walk` to stream the
+verified objects, then delete the scratch directory. Caveat: `ParsePack`
+supports sha256 and this package is sha1-only, so a sha256 repository cannot
+migrate until that is added here.
+
+Measured against `git index-pack` on small packs, `Index` takes 0.53 to 0.56
+of its time (see [BENCHMARK.md](BENCHMARK.md)).
 
 ## Push (receive-pack), request side: `receivepack`
 

@@ -46,6 +46,11 @@ func TestCollisionIsReportedWhereverAnObjectIsHashed(t *testing.T) {
 
 	var received packBuilder
 	received.blob(bad)
+	// A received commit is hashed and parsed whole: the collision wins over
+	// a parse that would have passed.
+	var commit packBuilder
+	cm := append(commitOf(ID{1}), collisionMarker...)
+	commit.add(pobj{typ: 1, data: cm}, cm, 1)
 	var delta packBuilder
 	b := delta.blob(pattern(500, 1))
 	d, res := delta.grown(b, []byte(collisionMarker))
@@ -61,6 +66,7 @@ func TestCollisionIsReportedWhereverAnObjectIsHashed(t *testing.T) {
 		st   Store
 	}{
 		{"a received object", fastPack(received.objs), nil},
+		{"a received commit", fastPack(commit.objs), nil},
 		{"a delta result", fastPack(delta.objs), nil},
 		{"a base read from the store", fastPack(thin.objs), st},
 	} {

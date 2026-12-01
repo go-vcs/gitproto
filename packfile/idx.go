@@ -91,7 +91,7 @@ func (ix *indexer) finish(dir string, read int64, sum ID) (*Result, error) {
 	// budget after Index.
 	ix.b.releaseLive(n*4 + idxSize(n, nbig))
 	return &Result{PackPath: base + ".pack", IdxPath: base + ".idx", Checksum: sum,
-		Objects: len(ix.ents), Appended: ix.appended, Types: types, Links: ix.links, Bytes: read, ix: ix}, nil
+		Objects: len(ix.ents), Appended: ix.appended, Bases: ix.bases, Types: types, Links: ix.links, Bytes: read, ix: ix}, nil
 }
 
 func writeFileSync(dir, final string, data []byte) error {

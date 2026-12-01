@@ -13,6 +13,8 @@ import (
 
 // Link is a reference from one object to another, as `git fsck` follows them.
 type Link struct {
+	// From is the referring object (set by Index, not by ParseObject).
+	From ID
 	// To is the referenced object.
 	To ID
 	// Want is the type the reference requires (a tree entry of mode 40000
