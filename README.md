@@ -106,6 +106,68 @@ dangling symbolic ref), and `Refs` is compared with `git for-each-ref` on nine; 
 `git index-pack --strict --fix-thin` and `git fsck`; `git clone` and
 `git fetch` run through the built binary.
 
+## Push, pack side: `packfile`
+
+`packfile.Index(ctx, src, dir, store, limits)` reads a pack stream as
+`git index-pack --stdin --strict --fix-thin` does and writes
+`pack-<sha1>.pack` and `.idx` (version 2) into `dir`, a quarantine the caller
+owns. Nothing the client says is believed: every object id is recomputed from
+the inflated content, the trailer is verified, commits, trees and tags are
+parsed strictly (`ParseObject`: one tree line, well-formed idents, tree entry
+modes and order, no `.`/`..`/`.git` names in any case nor in their NTFS
+(`git~1`, trailing spaces and dots, `:stream`) and HFS+ (ignorable code points)
+spellings, no symbolic link named `.gitmodules`; the content of a `.gitmodules`
+blob is not checked), duplicates are refused, and a `REF_DELTA` whose base is
+not in the pack is read from the `Store` and appended (a thin pack is
+completed, also when a delta's base is itself a delta on a thin base). Object
+ids are SHA-1DC (`github.com/pjbgf/sha1cd`, the collision detection git is
+built with): an input carrying the signature of a collision attack is refused
+as `ErrCollision` (wrapping `ErrCorrupt`), and an object whose id the `Store`
+already holds is compared with the stored content, as `git index-pack` does.
+Every `Store` method takes the context of the call. `Result` carries the type of every object and the
+links between them, for the connectivity check. On any error `dir` is left
+empty.
+
+Every resource has a bound, defaults in `DefaultLimits`, each refused with an
+error wrapping `ErrLimit` and proved by a test that runs in a child process
+under `GOMEMLIMIT` and, on Linux, `RLIMIT_AS`: object count (a header
+announcing 2^32-1), one object's size (declared 1 GiB, 5 bytes shipped), total
+inflated bytes, delta result size, delta chain depth, a fan-out of deltas on one
+base, live memory while resolving, tree/commit links, the pack stream length
+(an endless zlib stream), and the timeout. The timeout and the context also
+interrupt a read of the source that blocks (`Index` returns as soon as they
+end; a source with `SetReadDeadline` is given the deadline; the source must
+not be used after such an error). The memory held is bounded by
+`MaxLiveBytes`, scratch buffer and collected links included. A zlib bomb (the stream inflates
+past the size it announced) is refused as `ErrCorrupt` without being inflated
+past that size.
+
+`Result.Walk(ctx, fn)` streams the verified objects (id, type, content, deltas
+resolved), so a consumer that keeps objects in memory or in its own cache
+needs no pack on disk: index into a scratch directory, `Walk`, delete. A
+consumer migrating from its own parser supplies its lookup as the `Store`.
+
+Tested against git: `git pack-objects` output (OFS and REF deltas, window 50)
+yields a `.idx` byte-identical to `git index-pack`'s; a thin pack from
+`git pack-objects --thin` is completed and its idx equals git's; empty pack,
+and 25 corrupt-pack shapes. Fuzzed: `FuzzIndex`, `FuzzIndexBody` (trailer and
+count recomputed so the inflate and delta code is reached),
+`FuzzIndexAgentd` (the 160-input corpus of go-vcs/agentd's `FuzzParsePack`),
+`FuzzApplyDelta`, `FuzzParseObject`, and `FuzzIndexStructured` (the fuzzed
+bytes are a program that builds entries with the real zlib writer: types,
+delta bases and announced sizes are steered, so refusals deep in the reader
+are reached), all with committed corpora. Bomb tests (`TestBomb*`) run in a
+child process under `GOMEMLIMIT` and, on Linux, `ulimit -v`; the
+`TestBombDefault*` ones use `DefaultLimits`, the numbers an unconfigured
+server runs with. `internal/refusalcov` replays a cover profile and lists any
+refusal branch never executed:
+
+    GITPROTO_BOMB_INPROCESS=1 go test -coverprofile=c.out ./packfile
+    go run ./internal/refusalcov --module github.com/go-vcs/gitproto --dir . c.out
+
+(63 of 63 refusal blocks executed.) Only SHA-1 repositories
+(`object-format sha1`).
+
 ## Push (receive-pack), request side: `receivepack`
 
 `receivepack.Parse(pktline.NewReader(conn), limits)` reads the command list
@@ -198,6 +260,12 @@ file does not say whether it names a tag); git refuses to write a non-commit
 under `refs/heads/`, so those are taken as commits. Bounds, refused with an
 error: packed-refs 256 MiB, 8 KiB per line or loose file, a million refs, 64
 directory levels under `refs/`. `FuzzParsePackedRefs` covers the parser.
+
+Opened and used for the pack reader (git-scm.com, read 2026-11-28):
+`gitformat-pack` — entry header, OFS/REF delta encodings, delta instructions
+(copy size 0 means 0x10000, instruction 0 reserved), idx v2 layout, CRC32 of
+the whole entry, trailer. `git-index-pack(1)` was not opened: only its
+observable output is compared, with the git binary.
 
 Push, opened and used (git-scm.com/docs, read 2026-11-28): `gitprotocol-pack`
 (update-requests grammar, "packfile MUST NOT be sent if the only command is

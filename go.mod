@@ -3,6 +3,7 @@ module github.com/go-vcs/gitproto
 go 1.26.0
 
 require (
+	github.com/pjbgf/sha1cd v0.7.0
 	github.com/spf13/cobra v1.10.2
 	golang.org/x/text v0.44.0
 )

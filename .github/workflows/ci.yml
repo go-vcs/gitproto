@@ -40,6 +40,20 @@ jobs:
           fi
       - run: go test -count=1 ./...
 
+  # 32-bit int: sizes, offsets and limits must not overflow (the tests run on
+  # linux/386 under the amd64 runner's kernel).
+  i386:
+    name: test (linux/386)
+    runs-on: ubuntu-latest
+    env:
+      GOARCH: "386"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with: { go-version-file: go.mod, check-latest: true, cache: true }
+      - run: go vet ./...
+      - run: go test -count=1 ./...
+
   race:
     name: race detector
     runs-on: ubuntu-latest
@@ -59,9 +73,16 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with: { go-version-file: go.mod, check-latest: true, cache: true }
-      # Bomb*, plus the receivepack allocation and charge-before-work tests
-      # (round 4: the lane ran 'Bomb' only, which matches none of them).
-      - run: GOMEMLIMIT=64MiB go test -count=1 -run 'Bomb|TestParseCharge|TestParseAllocation|TestFoldCollisionAllocation|TestFoldCollisionIsCharged|TestFoldCollisionCharges|TestDefaultMemoryIsFinite' ./...
+      # GOMEMLIMIT is a soft target for the collector; ulimit -v is the hard
+      # wall: an allocation past 3 GiB of address space fails the test run
+      # instead of growing until the runner dies. Everything is compiled
+      # first, outside the limit. Bomb*, plus the receivepack allocation and
+      # charge-before-work tests (round 4: the lane ran 'Bomb' only, which
+      # matches none of them).
+      - run: |
+          go test -count=1 -run '^$' ./...
+          ulimit -v 3145728
+          GOMEMLIMIT=64MiB go test -count=1 -run 'Bomb|TestParseCharge|TestParseAllocation|TestFoldCollisionAllocation|TestFoldCollisionIsCharged|TestFoldCollisionCharges|TestDefaultMemoryIsFinite' ./...
 
   # Each fuzz target for 20 s; the committed corpus under testdata/fuzz is
   # always replayed by the test job.
@@ -77,6 +98,12 @@ jobs:
       - run: go test -run '^$' -fuzz '^FuzzParseFetch$' -fuzztime 20s .
       - run: go test -run '^$' -fuzz '^FuzzParseLsRefs$' -fuzztime 20s .
       - run: go test -run '^$' -fuzz '^FuzzServe$' -fuzztime 20s .
+      - run: go test -run '^$' -fuzz '^FuzzIndex$' -fuzztime 20s ./packfile
+      - run: go test -run '^$' -fuzz '^FuzzIndexBody$' -fuzztime 20s ./packfile
+      - run: go test -run '^$' -fuzz '^FuzzIndexStructured$' -fuzztime 20s ./packfile
+      - run: go test -run '^$' -fuzz '^FuzzIndexAgentd$' -fuzztime 20s ./packfile
+      - run: go test -run '^$' -fuzz '^FuzzApplyDelta$' -fuzztime 20s ./packfile
+      - run: go test -run '^$' -fuzz '^FuzzParseObject$' -fuzztime 20s ./packfile
       - run: go test -run '^$' -fuzz '^FuzzParse$' -fuzztime 20s ./receivepack
 
   # The toolchain is the one go.mod names, so a floor too low to carry the
