@@ -29,6 +29,10 @@ func inBombChild(t *testing.T) bool {
 		limitAddressSpace(t)
 		return true
 	}
+	// The parent only waits for its child, which has its own heap and limits:
+	// the bombs run side by side, after the serial tests (the detector's heap
+	// readings among them) have finished.
+	t.Parallel()
 	cmd := exec.Command(os.Args[0], "-test.run=^"+t.Name()+"$", "-test.count=1", "-test.v")
 	cmd.Env = append(os.Environ(), bombChild+"=1", "GOMEMLIMIT=192MiB")
 	out, err := cmd.CombinedOutput()
@@ -45,8 +49,9 @@ func TestBombZlibInflatesBeyondDeclaredSize(t *testing.T) {
 	if !inBombChild(t) {
 		return
 	}
-	// 64 MiB of zeros deflate to ~64 KiB; the entry announces 10 bytes.
-	zeros := make([]byte, 64<<20)
+	// 8 MiB of zeros deflate to ~8 KiB; the entry announces 10 bytes (64 MiB
+	// took 25 s to build under the race detector).
+	zeros := make([]byte, 8<<20)
 	pack := withTrailer(append(append(packHeader(1), entryHeader(3, 10)...), zdeflate(zeros)...))
 	zeros = nil
 	refuses(t, "zlib bomb", pack, nil, Limits{}, ErrCorrupt, "more than the announced")

@@ -12,11 +12,14 @@ package receivepack
 import (
 	"bufio"
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"testing"
@@ -439,13 +442,130 @@ func foldShapes() map[string][]string {
 	}
 }
 
+// foldAllocBounds: allocated bytes over request bytes, per shape. Measured:
+// slash 1.035, ascii 1.035, marks 5.24, U+0587 18.82, slash+U+1D160 26.48,
+// U+1D160 29.09.
+//
+// The non-ASCII ratios measure the copies golang.org/x/text makes (cases, norm),
+// measured against x/text v0.44.0 (xtextMeasured below): a new x/text may move
+// them with no change here, and TestFoldBoundsAreMeasuredAgainstThisXText then
+// fails and says to re-measure. The ASCII bounds do not depend on x/text.
+var foldAllocBounds = map[string]float64{
+	"slash /x":       1.06,
+	"ascii upper":    1.06,
+	"marks e+30x301": 5.35,
+	"U+0587":         19.2,
+	"slash+U+1D160":  27.0,
+	"U+1D160":        29.8,
+}
+
+// xtextMeasured is the golang.org/x/text version foldAllocBounds and
+// foldTotalBounds were measured against.
+const xtextMeasured = "v0.44.0"
+
+// TestFoldBoundsAreMeasuredAgainstThisXText fails when go.mod requires another
+// x/text than the one the non-ASCII bounds were measured against.
+func TestFoldBoundsAreMeasuredAgainstThisXText(t *testing.T) {
+	const remeasure = "re-measure the bounds (TestFoldCollisionAllocationIsBounded, TestFoldCollisionPerRefBound), then update xtextMeasured and the comment on foldAllocBounds"
+	bi, ok := debug.ReadBuildInfo()
+	if !ok {
+		t.Fatal("no build info in this test binary, so the linked x/text version is unknown: " + remeasure)
+	}
+	// What is linked is the replacement, if there is one.
+	var linked, path string
+	for _, d := range bi.Deps {
+		if d.Path == "golang.org/x/text" {
+			linked, path = d.Version, d.Path
+			if d.Replace != nil {
+				linked, path = d.Replace.Version, d.Replace.Path
+			}
+		}
+	}
+	if path == "" {
+		// A test binary built by some toolchains (go1.26 on CI) carries no
+		// dependency list: the build list the go command resolves is the same
+		// answer, replace directives included.
+		out, err := exec.Command("go", "list", "-m", "-json", "golang.org/x/text").Output()
+		if err != nil {
+			t.Fatalf("the linked x/text version is unknown (no dependency in the build info, go list: %v): %s", err, remeasure)
+		}
+		var m struct {
+			Path, Version string
+			Replace       *struct{ Path, Version string }
+		}
+		if err := json.Unmarshal(out, &m); err != nil {
+			t.Fatalf("go list -m -json golang.org/x/text: %v: %s", err, remeasure)
+		}
+		linked, path = m.Version, m.Path
+		if m.Replace != nil {
+			linked, path = m.Replace.Version, m.Replace.Path
+		}
+	}
+	if path != "golang.org/x/text" || linked != xtextMeasured {
+		t.Fatalf("%s %q is linked but the fold allocation bounds were measured against golang.org/x/text %s: %s", path, linked, xtextMeasured, remeasure)
+	}
+}
+
+// foldTotalBounds: TOTAL bytes allocated by FoldCollision over 9000 refs of 17
+// bytes plus a suffix, where the fixed cost of a ref is most of the allocation.
+// Each total was measured on 2026-11-30 (x/text v0.44.0, go1.27.4, arm64; 44.9,
+// 1276.9, 1324.9 and 636.9 bytes per ref; the noise is at most 1 byte per ref
+// across go1.26/1.27, arm64/amd64 and -race) and the bound is that total plus
+// foldSlackPerRef bytes per ref, compared without integer division. An
+// uncharged allocation of 8 bytes or more per ref, anywhere in the call, goes
+// red on every shape it touches (one in the non-ASCII pipeline only on the
+// non-ASCII shapes). Under 4 bytes per ref, or an allocation per ref that Go's
+// size classes round to 0, is not caught.
+const foldSlackPerRef = 4
+
+var foldTotalBounds = []struct {
+	name, suffix string
+	total        int64
+}{
+	{"ascii", "", 404432},
+	{"e-acute", "é", 11492528},
+	{"U+1D160", "\U0001d160", 11924528},
+	{"U+0587", "և", 5732528},
+}
+
+// TestFoldCollisionPerRefBound: the per-shape ratio bounds above are over refs of
+// 800 bytes, where a per-ref allocation of a few dozen bytes is lost (an extra
+// make([]byte, 80) after the non-ASCII pipeline left every shape green).
+func TestFoldCollisionPerRefBound(t *testing.T) {
+	const n = 9000
+	for _, c := range foldTotalBounds {
+		refs := make([]string, n)
+		for i := range refs {
+			refs[i] = fmt.Sprintf("refs/heads/%06d%s", i, c.suffix)
+		}
+		in := pktCommands(refs)
+		req, err := Parse(pktline.NewReader(bytes.NewReader(in)), Limits{MaxRequestBytes: int64(len(in)) + 1, Timeout: time.Hour})
+		if err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		req.deadline = time.Now().Add(time.Hour)
+		var ferr error
+		alloc := allocOf(func() { _, _, _, ferr = req.FoldCollision() })
+		if ferr != nil {
+			t.Fatalf("%s: %v", c.name, ferr)
+		}
+		bound := c.total + foldSlackPerRef*n
+		t.Logf("%-8s %d bytes in all (measured %d, bound %d)", c.name, alloc, c.total, bound)
+		if alloc > bound {
+			t.Errorf("%s: FoldCollision allocated %d bytes for %d refs, bound %d (%.1f per ref over the measure)", c.name, alloc, n, bound, float64(alloc-c.total)/n)
+		}
+	}
+}
+
 // TestFoldCollisionAllocationIsBounded: the round-3 shapes allocated up to
 // 240 times the request (cases.Fold() allocated per component); the allocation
 // is now a small multiple of what is charged.
 func TestFoldCollisionAllocationIsBounded(t *testing.T) {
 	for name, refs := range foldShapes() {
 		in := pktCommands(refs)
-		req, err := Parse(pktline.NewReader(bytes.NewReader(in)), Limits{MaxRequestBytes: int64(len(in)) + 1})
+		// Parse's own 30 s limit also expires on the slowest shape under -race on a
+		// loaded machine (seen once in 20 runs): the time is not what is measured.
+		req, err := Parse(pktline.NewReader(bytes.NewReader(in)), Limits{MaxRequestBytes: int64(len(in)) + 1, Timeout: time.Hour})
 		if err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
@@ -461,12 +581,17 @@ func TestFoldCollisionAllocationIsBounded(t *testing.T) {
 		if req.mem.used != before {
 			t.Errorf("%s: the budget holds %d after the call, %d before", name, req.mem.used, before)
 		}
-		// The keys (3x), the copies the pipeline makes of a ref that is not
-		// ASCII, one per step and freed at once (the transient charge, 24x,
-		// is their peak), the index: about 30x over the whole call for the
-		// worst shape, none of the 240x of the review (an ASCII ref costs 1x).
-		if bound := (transientFactor + keyFactor + 5) * int64(len(in)); alloc > bound {
-			t.Errorf("%s: FoldCollision allocated %d bytes for a %d-byte request (bound %d)", name, alloc, len(in), bound)
+		// One bound per shape, each the ratio measured on 2026-11-30 (go1.x,
+		// allocation counts are exact) plus a margin of about 2 %. A single 32x
+		// bound let ASCII (measured 1.035x) allocate 30x more unnoticed: a literal
+		// +40 bytes per ref (+0.045x here) was GREEN. The copies the pipeline makes
+		// of a ref that is not ASCII, one per step, are what separate the shapes.
+		bound := int64(foldAllocBounds[name] * float64(len(in)))
+		if foldAllocBounds[name] == 0 {
+			t.Fatalf("%s: no allocation bound for this shape", name)
+		}
+		if alloc > bound {
+			t.Errorf("%s: FoldCollision allocated %d bytes for a %d-byte request (bound %d, %.3fx)", name, alloc, len(in), bound, foldAllocBounds[name])
 		}
 		t.Logf("%-16s request %8d alloc %9d (%.1fx)", name, len(in), alloc, float64(alloc)/float64(len(in)))
 	}
@@ -477,7 +602,9 @@ func TestFoldCollisionAllocationIsBounded(t *testing.T) {
 func TestFoldCollisionIsChargedBeforeItAllocates(t *testing.T) {
 	refs := foldShapes()["slash+U+1D160"]
 	in := pktCommands(refs)
-	req, err := Parse(pktline.NewReader(bytes.NewReader(in)), Limits{MaxRequestBytes: int64(len(in)) + 1})
+	// Parse's own default 30 s expired once under -race at load 22 (10.9 s measured
+	// on this shape): the time is not what is tested.
+	req, err := Parse(pktline.NewReader(bytes.NewReader(in)), Limits{MaxRequestBytes: int64(len(in)) + 1, Timeout: time.Hour})
 	if err != nil {
 		t.Fatal(err)
 	}

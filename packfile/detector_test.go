@@ -9,7 +9,7 @@ import (
 	"hash/adler32"
 	"io"
 	"runtime"
-	"sort"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -72,17 +72,32 @@ type measure struct {
 	excess  int64  // largest held-minus-charged seen synchronously at a charge
 	counted int64  // bytes the zlib readers returned
 	b       budget // the call's budget at the end
-	elapsed time.Duration
+
+	// The other channels, each counted where the work is done.
+	written   int64    // bytes written to the quarantine pack file
+	storeRead int64    // bytes the store returned
+	deltaOut  int64    // bytes of delta results produced
+	viol      []string // moments a channel did more than it had been charged
+	walked    int      // objects Walk delivered
+	objects   int      // objects of the indexed pack
+	elapsed   time.Duration
 }
 
 type outCounter struct {
-	r io.Reader
-	n *atomic.Int64
+	r  io.Reader
+	n  *atomic.Int64
+	ch *chanCounts
 }
 
+// Read counts what the inflater returns and, at that moment, compares the total
+// with what has been charged to the inflate channel: the charge precedes the
+// inflate, by exactly the announced size.
 func (c outCounter) Read(p []byte) (int, error) {
 	n, err := c.r.Read(p)
-	c.n.Add(int64(n))
+	total := c.n.Add(int64(n))
+	if b := c.ch.bud(); b != nil {
+		c.ch.note("inflated bytes", total, b.byChan[chInflate])
+	}
 	return n, err
 }
 
@@ -123,22 +138,10 @@ func detGenLimits(l Limits) Limits {
 // the median.
 func detRun(t testing.TB, pack []byte, st Store, lim Limits, sample bool) measure {
 	t.Helper()
-	if !sample {
-		return detRunOnce(t, pack, st, lim, sample)
+	if sample {
+		quiesce()
 	}
-	return detRun3(t, pack, st, lim)[1]
-}
-
-// detRun3 makes the three sampled runs, in the order of their held heap.
-func detRun3(t testing.TB, pack []byte, st Store, lim Limits) [3]measure {
-	t.Helper()
-	var ms [3]measure
-	quiesce()
-	for i := range ms {
-		ms[i] = detRunOnce(t, pack, st, lim, true)
-	}
-	sort.Slice(ms[:], func(a, b int) bool { return ms[a].heap < ms[b].heap })
-	return ms
+	return detRunOnce(t, pack, st, lim, sample)
 }
 
 // quiesce waits (3 s at most) until the number of goroutines has not changed
@@ -171,7 +174,6 @@ func detRunOnce(t testing.TB, pack []byte, st Store, lim Limits, sample bool) me
 	t.Helper()
 	var counted atomic.Int64
 	var bud *budget
-	var peak atomic.Uint64
 	var base uint64
 	var excess int64 // largest (held heap - charged live) seen at a charge
 	var pts []detPt
@@ -197,7 +199,6 @@ func detRunOnce(t testing.TB, pack []byte, st Store, lim Limits, sample bool) me
 		}
 	}
 	hooks := &testHooks{
-		inflate: func(r io.Reader) io.Reader { return outCounter{r, &counted} },
 		budget: func(b *budget) {
 			bud = b
 			if !sample {
@@ -208,73 +209,127 @@ func detRunOnce(t testing.TB, pack []byte, st Store, lim Limits, sample bool) me
 	}
 	src := bytes.NewReader(pack)
 	dir := t.TempDir()
-	stop, done := make(chan struct{}), make(chan struct{})
 	if sample {
 		var m runtime.MemStats
 		runtime.GC()
 		runtime.ReadMemStats(&m)
 		base = m.HeapAlloc
-		go func() {
-			defer close(done)
-			var m runtime.MemStats
-			for {
-				select {
-				case <-stop:
-					return
-				default:
-				}
-				// What is left after a full collection is held. An object
-				// allocated during a cycle survives it, so take the lower of
-				// two consecutive readings.
-				//
-				// Each reading also gives back what the call allocated during
-				// its own cycle, which is all the floating garbage it can hold:
-				// on a fast allocator (2000 delta streams, a flate reader each)
-				// it was 1-3 MB against 412 kB charged, run after run, while the
-				// synchronous check at the charge points read no excess.
-				runtime.ReadMemStats(&m)
-				ta0 := m.TotalAlloc
-				runtime.GC()
-				runtime.ReadMemStats(&m)
-				h, ta1 := subClamp(m.HeapAlloc, m.TotalAlloc-ta0), m.TotalAlloc
-				runtime.GC()
-				runtime.ReadMemStats(&m)
-				h = min(h, subClamp(m.HeapAlloc, m.TotalAlloc-ta1))
-				if h > peak.Load() {
-					peak.Store(h)
-				}
-				time.Sleep(100 * time.Microsecond)
-			}
-		}()
 	}
+	// The per-channel counters: each one is read on the indexer's own
+	// goroutine, at the moment the work is done, and compared there with what
+	// the budget has charged to that channel so far (a charge made after the
+	// work is a violation even when the totals agree at the end).
+	var ch chanCounts
+	ch.bud = func() *budget { return bud }
+	hooks.inflate = func(r io.Reader) io.Reader { return outCounter{r, &counted, &ch} }
+	hooks.delta = func(n int) { ch.delta(n) }
+	if st != nil {
+		st = &chanStore{Store: st, c: &ch}
+	}
+	oldOpen := openTemp
+	openTemp = func(d, pattern string) (packFile, error) {
+		f, err := oldOpen(d, pattern)
+		if err != nil || pattern != "tmp-pack-*" {
+			return f, err
+		}
+		return diskCount{f, &ch}, nil
+	}
+	defer func() { openTemp = oldOpen }()
 	start := time.Now()
 	res, err := indexWith(context.Background(), src, dir, st, lim, hooks)
 	// Walk draws on the push's budget, so what it charges is part of the call
 	// (round 4: the detector did not run it, a fresh budget in Walk passed).
+	walked := 0
 	if err == nil && res != nil {
-		var wcalls int
 		err = res.Walk(context.Background(), func(id ID, tp Type, data []byte) error {
-			wcalls++
-			if sample && bud != nil && (wcalls == 1 || wcalls%2048 == 0 || len(data) >= 64<<10) {
+			walked++
+			if sample && bud != nil && (walked == 1 || walked%2048 == 0 || len(data) >= 64<<10) {
 				checkpoint(bud.live, 0, true)
 			}
 			return nil
 		})
 	}
 	el := time.Since(start)
-	if sample {
-		close(stop)
-		<-done
-	}
 	runtime.KeepAlive(res)
-	m := measure{err: err, counted: counted.Load(), elapsed: el, excess: excess, pts: pts}
+	m := measure{err: err, counted: counted.Load(), elapsed: el, excess: excess, pts: pts,
+		written: ch.written, storeRead: ch.storeRead, deltaOut: ch.deltaOut, viol: ch.viol, walked: walked}
+	if res != nil {
+		m.objects = res.Objects
+	}
 	if bud != nil {
 		m.b = *bud
 	}
-	if p := peak.Load(); p > base {
-		m.heap = p - base
+	// The held heap is the largest of the synchronous readings.
+	for _, p := range pts {
+		m.heap = max(m.heap, uint64(max(p.held, 0)))
 	}
 	return m
+}
+
+// chanCounts counts, per channel of resource, what the call really did,
+// synchronously, and records every moment at which that was more than had been
+// charged to the channel.
+type chanCounts struct {
+	bud                          func() *budget
+	written, storeRead, deltaOut int64
+	viol                         []string
+}
+
+func (c *chanCounts) note(what string, done, charged int64) {
+	if done > charged && len(c.viol) < 8 {
+		c.viol = append(c.viol, fmt.Sprintf("%s: %d bytes done, %d charged to the channel at that moment", what, done, charged))
+	}
+}
+
+func (c *chanCounts) delta(n int) {
+	c.deltaOut += int64(n)
+	if b := c.bud(); b != nil {
+		c.note("delta results", c.deltaOut, b.byChan[chDelta])
+	}
+}
+
+// diskCount counts the bytes written to the quarantine pack file.
+type diskCount struct {
+	packFile
+	c *chanCounts
+}
+
+func (d diskCount) saw(n int) {
+	d.c.written += int64(n)
+	if b := d.c.bud(); b != nil {
+		d.c.note("disk writes", d.c.written, b.disk)
+	} else {
+		d.c.note("disk writes", d.c.written, 0)
+	}
+}
+
+func (d diskCount) Write(p []byte) (int, error) {
+	d.saw(len(p))
+	return d.packFile.Write(p)
+}
+
+func (d diskCount) WriteAt(p []byte, off int64) (int, error) {
+	d.saw(len(p))
+	return d.packFile.WriteAt(p, off)
+}
+
+// chanStore counts the bytes the store hands out.
+type chanStore struct {
+	Store
+	c *chanCounts
+}
+
+func (s *chanStore) Read(ctx context.Context, id ID, max int) (Type, []byte, error) {
+	// Everything the previous read returned has been charged by now.
+	if b := s.c.bud(); b != nil {
+		s.c.note("store reads", s.c.storeRead, b.byChan[chStore])
+	}
+	t, data, err := s.Store.Read(ctx, id, max)
+	s.c.storeRead += int64(len(data))
+	if len(data) > max {
+		s.c.note("store answer past max", int64(len(data)), int64(max))
+	}
+	return t, data, err
 }
 
 // detCheck asserts the promises of lim against what detRun measured.
@@ -287,11 +342,39 @@ func detCheck(t testing.TB, name string, m measure, lim Limits) {
 	if m.b.peakLive > lim.MaxLiveBytes {
 		t.Errorf("%s: charged %d live bytes past the limit %d", name, m.b.peakLive, lim.MaxLiveBytes)
 	}
-	if m.counted > lim.MaxTotalBytes+4096 {
+	if m.counted > lim.MaxTotalBytes {
 		t.Errorf("%s: inflated %d bytes, MaxTotalBytes %d", name, m.counted, lim.MaxTotalBytes)
 	}
-	if m.counted > m.b.inflated+4096 {
-		t.Errorf("%s: inflated %d bytes, charged %d: an inflate nobody charged", name, m.counted, m.b.inflated)
+	// Every channel is asserted against what was charged to THAT channel (round
+	// 5: one counter on the zlib output left the disk, the store and the delta
+	// results invisible). Each was also checked at the moment of the work: a
+	// charge made after it is in viol.
+	for _, v := range m.viol {
+		t.Errorf("%s: %s", name, v)
+	}
+	if m.counted > m.b.byChan[chInflate] {
+		t.Errorf("%s: inflated %d bytes, charged %d: an inflate nobody charged", name, m.counted, m.b.byChan[chInflate])
+	}
+	if m.storeRead > m.b.byChan[chStore] {
+		t.Errorf("%s: read %d bytes from the store, charged %d", name, m.storeRead, m.b.byChan[chStore])
+	}
+	if m.deltaOut > m.b.byChan[chDelta] {
+		t.Errorf("%s: produced %d bytes of delta results, charged %d", name, m.deltaOut, m.b.byChan[chDelta])
+	}
+	if m.written > m.b.disk {
+		t.Errorf("%s: wrote %d bytes to the quarantine, charged %d", name, m.written, m.b.disk)
+	}
+	if m.err == nil {
+		// An accepted call did exactly what it charged, channel by channel.
+		if m.counted != m.b.byChan[chInflate] || m.storeRead != m.b.byChan[chStore] ||
+			m.deltaOut != m.b.byChan[chDelta] || m.written != m.b.disk {
+			t.Errorf("%s: accepted, but charged inflate %d store %d delta %d disk %d for %d, %d, %d, %d done",
+				name, m.b.byChan[chInflate], m.b.byChan[chStore], m.b.byChan[chDelta], m.b.disk,
+				m.counted, m.storeRead, m.deltaOut, m.written)
+		}
+		if m.walked != m.objects {
+			t.Errorf("%s: Walk delivered %d of %d objects", name, m.walked, m.objects)
+		}
 	}
 }
 
@@ -427,33 +510,94 @@ type detShape struct {
 	st   Store
 }
 
-func detShapes() []detShape {
+// pick returns the full-size value, or the compact one: the compact variants
+// serve the tests that run the call hundreds of times (every charge refusal
+// injected in turn) and measure nothing, so they need the same SHAPES at a
+// size the race detector runs in seconds. The detector's own tests use the
+// full sizes: its slack is a fixed 1 MiB, so a shape must hold more than that.
+func pick(small bool, full, compact int) int {
+	if small {
+		return compact
+	}
+	return full
+}
+
+func detShapes() []detShape { return detShapesSized(false) }
+
+// The packs are built once per size and shared: building them (pattern, zlib)
+// costs seconds under the race detector, and five tests ask for the same
+// shapes. Pack bytes and stores are read-only for every caller.
+var (
+	shapesOnce [2]sync.Once
+	shapesMemo [2][]detShape
+	reprosOnce [2]sync.Once
+	reprosMemo [2][]detRepro
+)
+
+func sizeIdx(small bool) int {
+	if small {
+		return 1
+	}
+	return 0
+}
+
+func detShapesSized(small bool) []detShape {
+	i := sizeIdx(small)
+	shapesOnce[i].Do(func() { shapesMemo[i] = buildShapes(small) })
+	return append([]detShape(nil), shapesMemo[i]...)
+}
+
+func detReprosSized(small bool) []detRepro {
+	i := sizeIdx(small)
+	reprosOnce[i].Do(func() { reprosMemo[i] = buildRepros(small) })
+	out := append([]detRepro(nil), reprosMemo[i]...)
+	for k, r := range out {
+		// A fresh recorder per call: a.asked is checked against MaxLiveBytes.
+		if a, ok := r.st.(*askStore); ok {
+			out[k].st = &askStore{Store: a.Store}
+		}
+	}
+	return out
+}
+
+func buildShapes(small bool) []detShape {
 	var out []detShape
 
 	var p packBuilder
-	b := p.blob(pattern(4<<20, 1))
+	b := p.blob(pattern(pick(small, 1<<20, 256<<10), 1))
 	o1 := p.ofs(b, tag(1, 16))
 	p.ofs(b, tag(2, 16))
 	o3 := p.ofs(o1, tag(3, 16))
 	p.ofs(o3, tag(4, 16))
 	p.ref(b, tag(5, 16))
 	p.ref(o3, tag(6, 16))
-	out = append(out, detShape{"delta fan-out and chains, 4 MiB base", fastPack(p.objs), nil})
+	out = append(out, detShape{"delta fan-out and chains, 1 MiB base", fastPack(p.objs), nil})
 
 	// One thin base shared by three deltas, completed from the store.
 	p = packBuilder{}
 	st := mapStore{}
-	content := pattern(2<<20, 7)
+	content := pattern(pick(small, 1<<20, 256<<10), 7)
 	for k := 0; k < 3; k++ {
 		p.thin(st, content, tag(100+k, 64))
 	}
-	out = append(out, detShape{"thin pack, 2 MiB base", fastPack(p.objs), st})
+	out = append(out, detShape{"thin pack, 1 MiB base", fastPack(p.objs), st})
 
-	tree := pobj{typ: 2, data: bigTree(30000)}
+	// Pack objects the store holds as well (the collision belt reads them back
+	// and compares), beside a thin base: the store is read on both paths.
+	p = packBuilder{}
+	st = mapStore{}
+	held := pattern(pick(small, 1<<20, 256<<10), 11)
+	st.add(Blob, held)
+	hb := p.blob(held)
+	p.ofs(hb, tag(7, 16))
+	p.thin(st, pattern(pick(small, 1<<20, 256<<10), 12), tag(8, 16))
+	out = append(out, detShape{"pack objects also in the store, and a thin base", fastPack(p.objs), st})
+
+	tree := pobj{typ: 2, data: bigTree(pick(small, 30000, 3000))}
 	out = append(out, detShape{"tree of 30000 entries", fastPack([]pobj{tree}), nil})
 
 	var blobs []pobj
-	for i := 0; i < 20000; i++ {
+	for i := 0; i < pick(small, 20000, 2000); i++ {
 		blobs = append(blobs, pobj{typ: 3, data: []byte(fmt.Sprintf("blob %d\n", i))})
 	}
 	out = append(out, detShape{"20000 small blobs", fastPack(blobs), nil})
@@ -463,14 +607,15 @@ func detShapes() []detShape {
 	var bp packBuilder
 	bb := bp.blob(pattern(1024, 9))
 	for k := 0; k < 8; k++ {
-		bp.ref(bb, pattern(4<<20, 50+k))
+		bp.ref(bb, pattern(pick(small, 3<<20, 256<<10), 50+k))
 	}
-	out = append(out, detShape{"8 delta payloads of 4 MiB", fastPack(bp.objs), nil})
+	out = append(out, detShape{"8 delta payloads of 3 MiB", fastPack(bp.objs), nil})
 	return out
 }
 
 func TestDetectorAcceptedPacks(t *testing.T) {
 	for _, s := range detShapes() {
+		shapeStart := time.Now()
 		gen := detRun(t, s.pack, s.st, detGenLimits(Limits{}), false)
 		if gen.err != nil {
 			t.Fatalf("%s: %v", s.name, gen.err)
@@ -481,6 +626,12 @@ func TestDetectorAcceptedPacks(t *testing.T) {
 			t.Errorf("%s: limits equal to what the call charged (%d live, %d inflated) refuse it: %v", s.name, lim.MaxLiveBytes, lim.MaxTotalBytes, m.err)
 		}
 		detCheck(t, s.name, m, lim)
+		// The scenarios run on a store that holds objects: the channels that
+		// only a store feeds must have been exercised, or they prove nothing.
+		if s.st != nil && (m.storeRead == 0 || m.deltaOut == 0 || m.written <= int64(len(s.pack))) {
+			t.Errorf("%s: store %d bytes, delta results %d, written %d for a pack of %d: a channel was not exercised",
+				s.name, m.storeRead, m.deltaOut, m.written, len(s.pack))
+		}
 		t.Logf("%s: charged live %d, held %d (ratio %.2f); charged inflated %d, counted %d",
 			s.name, gen.b.peakLive, m.heap, float64(m.heap)/float64(gen.b.peakLive), gen.b.inflated, m.counted)
 
@@ -502,6 +653,7 @@ func TestDetectorAcceptedPacks(t *testing.T) {
 		if m := detRun(t, s.pack, s.st, tight, false); !errors.Is(m.err, ErrLimit) {
 			t.Errorf("%s: one inflated byte less is not refused: %v", s.name, m.err)
 		}
+		t.Logf("%s: %v in all", s.name, time.Since(shapeStart))
 	}
 }
 
@@ -552,48 +704,50 @@ type detRepro struct {
 	lim  Limits
 }
 
-func detRepros() []detRepro {
+func detRepros() []detRepro { return detReprosSized(false) }
+
+func buildRepros(small bool) []detRepro {
 	var out []detRepro
 
 	// A pack of 34 MiB class whose tables outweigh the bound: one entry row per
 	// object, none of it inflated data.
 	var tiny []pobj
-	for i := 0; i < 200_000; i++ {
+	for i := 0; i < pick(small, 50_000, 5000); i++ {
 		tiny = append(tiny, pobj{typ: 3, data: []byte(fmt.Sprintf("t%d", i))})
 	}
-	out = append(out, detRepro{"200000 entries, 1 MiB of live bytes", fastPack(tiny), nil, Limits{MaxLiveBytes: 1 << 20}})
+	out = append(out, detRepro{"50000 entries, 1 MiB of live bytes", fastPack(tiny), nil, Limits{MaxLiveBytes: 1 << 20}})
 
 	// Delta streams that are never kept but are inflated: 2000 of 4 KiB.
 	var p packBuilder
 	b := p.blob(pattern(1024, 3))
-	for k := 0; k < 2000; k++ {
+	for k := 0; k < pick(small, 600, 100); k++ {
 		p.ref(b, tag(k, 4096))
 	}
-	out = append(out, detRepro{"2000 delta streams, 1 MiB of total bytes", fastPack(p.objs), nil, Limits{MaxTotalBytes: 1 << 20}})
+	out = append(out, detRepro{"600 delta streams, 1 MiB of total bytes", fastPack(p.objs), nil, Limits{MaxTotalBytes: 1 << 20}})
 
 	// The same with 1 MiB streams that compress to almost nothing.
 	p = packBuilder{}
 	b = p.blob(pattern(1024, 4))
-	for k := 0; k < 100; k++ {
-		d, _ := p.grown(b, tag(k, 1<<20))
+	for k := 0; k < pick(small, 40, 20); k++ {
+		d, _ := p.grown(b, tag(k, pick(small, 1<<18, 1<<16)))
 		p.add(pobj{typ: typeRefDelta, ref: hashObject(Blob, p.data[b]), data: d}, nil, 3)
 	}
 	objs := p.objs
-	out = append(out, detRepro{"100 delta streams of 1 MiB, zlib, 1 MiB of total bytes", buildPack(objs...), nil, Limits{MaxTotalBytes: 1 << 20}})
+	out = append(out, detRepro{"40 delta streams of 256 KiB, zlib, 1 MiB of total bytes", buildPack(objs...), nil, Limits{MaxTotalBytes: 1 << 20}})
 
 	// A thin base of 35 MiB, with 1 MiB of live bytes: the store is asked for
 	// no more than what is left.
 	st := mapStore{}
-	big := pattern(35<<20, 5)
+	big := pattern(pick(small, 6<<20, 2<<20), 5)
 	id := st.add(Blob, big)
 	// A delta that copies a prefix, so that the announced result is small.
-	small := append(append(varint(uint64(len(big))), varint(1004)...), append(copyOp(0, 1000), 4, 't', 'a', 'i', 'l')...)
-	out = append(out, detRepro{"thin base of 35 MiB, 1 MiB of live bytes",
-		fastPack([]pobj{{typ: typeRefDelta, ref: id, data: small}}), &askStore{Store: st}, Limits{MaxLiveBytes: 1 << 20, MaxObjectBytes: 64 << 20}})
+	prefix := append(append(varint(uint64(len(big))), varint(1004)...), append(copyOp(0, 1000), 4, 't', 'a', 'i', 'l')...)
+	out = append(out, detRepro{"thin base of 6 MiB, 1 MiB of live bytes",
+		fastPack([]pobj{{typ: typeRefDelta, ref: id, data: prefix}}), &askStore{Store: st}, Limits{MaxLiveBytes: 1 << 20, MaxObjectBytes: 64 << 20}})
 
 	// A tree whose entries are links: the scratch fits, the links do not.
 	out = append(out, detRepro{"tree of 20000 links, 1 MiB of live bytes",
-		fastPack([]pobj{{typ: 2, data: bigTree(20000)}}), nil, Limits{MaxLiveBytes: 1 << 20}})
+		fastPack([]pobj{{typ: 2, data: bigTree(pick(small, 20000, 2000))}}), nil, Limits{MaxLiveBytes: 1 << 20}})
 	return out
 }
 

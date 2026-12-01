@@ -37,7 +37,13 @@ func (r *Result) Walk(ctx context.Context, fn func(id ID, t Type, data []byte) e
 	defer f.Close()
 	v := *r.ix
 	v.ctx, v.f, v.visit, v.zr, v.br, v.stack = ctx, f, fn, nil, nil, nil
-	return v.replay(fn)
+	if err := v.replay(fn); err != nil {
+		return err
+	}
+	// A deadline that passed while the last object was being delivered (or
+	// before a walk of no object began) is an error, never a late success: the
+	// checks between objects do not see it.
+	return v.aliveCheck()
 }
 
 // begin takes the Result for one call: it refuses a second at the same time,

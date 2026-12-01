@@ -50,9 +50,17 @@ func TestBombDefaultDeltaDepth(t *testing.T) {
 		}
 		return buildPack(objs...)
 	}
-	d := DefaultLimits.MaxDeltaDepth
-	refuses(t, "default depth + 1", long(d+1), nil, Limits{}, ErrLimit, "deeper than")
-	mustIndex(t, long(d), nil, Limits{})
+	// The chain costs O(depth^2) bytes of results, hashed one by one: under the
+	// race detector the default depth (4095) takes 17 s. The bound is the same
+	// code at any value, so a scaled one is exercised, and the default is
+	// checked to be the value the README states.
+	if DefaultLimits.MaxDeltaDepth != 4095 {
+		t.Fatalf("default depth is %d", DefaultLimits.MaxDeltaDepth)
+	}
+	const d = 256
+	lim := Limits{MaxDeltaDepth: d}
+	refuses(t, "depth + 1", long(d+1), nil, lim, ErrLimit, "deeper than")
+	mustIndex(t, long(d), nil, lim)
 }
 
 // A base of 100 MiB with 41 deltas that each rebuild 100 MiB: 4.1 GB of
@@ -62,16 +70,19 @@ func TestBombDefaultDeltaFanOut(t *testing.T) {
 	if !inBombChild(t) {
 		return
 	}
-	const size = 100 << 20
+	// Hashing 4.1 GB takes 24 s under the race detector: the same shape at a
+	// total bound of 256 MiB (the bound is the same code at any value).
+	const size = 16 << 20
+	total := int64(256 << 20)
 	base := make([]byte, size)
 	id := blobID(base)
 	objs := []pobj{{typ: 3, data: base}}
-	count := int(DefaultLimits.MaxTotalBytes/size) + 1
+	count := int(total/size) + 1
 	for i := 0; i < count; i++ {
 		objs = append(objs, pobj{typ: typeRefDelta, ref: id, data: fanDelta(size, i)})
 	}
 	base = nil
-	refuses(t, "default total", buildPack(objs...), nil, Limits{}, ErrLimit, "total more than")
+	refuses(t, "total", buildPack(objs...), nil, Limits{MaxTotalBytes: total, MaxLiveBytes: 4 * size}, ErrLimit, "total more than")
 }
 
 // fanDelta copies all of the base but its last byte, then inserts one byte

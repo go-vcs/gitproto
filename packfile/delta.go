@@ -41,6 +41,9 @@ func ApplyDelta(base, delta []byte, maxResult int) ([]byte, error) {
 	if bs != uint64(len(base)) {
 		return nil, corrupt("delta base size %d, base has %d bytes", bs, len(base))
 	}
+	if maxResult < 0 {
+		return nil, limitErr("delta result bound %d is negative", maxResult)
+	}
 	if rs > uint64(maxResult) {
 		return nil, limitErr("delta result of %d bytes exceeds %d", rs, maxResult)
 	}

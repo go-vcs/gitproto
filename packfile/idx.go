@@ -17,6 +17,14 @@ import (
 // names a pack that is not there.
 func (ix *indexer) finish(dir string, read int64, sum ID) (*Result, error) {
 	if ix.appended > 0 {
+		// The count, the trailer and the pass that rehashes the whole file are
+		// charged before they are done.
+		if err := ix.b.chargeDisk(4 + sha1.Size); err != nil {
+			return nil, err
+		}
+		if err := ix.b.chargeWork(chHash, ix.appendAt); err != nil {
+			return nil, err
+		}
 		if err := ix.f.Truncate(ix.appendAt); err != nil {
 			return nil, err
 		}
