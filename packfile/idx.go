@@ -131,16 +131,19 @@ func idxFileSize(n, nbig int64) int64 {
 
 // autoQuarantineCap is the ceiling of an automatic MaxQuarantineBytes: twice
 // MaxPackBytes for the pack as received and the thin bases appended to it, plus
-// the idx written beside it. The idx is not bounded by the pack's size but by
-// its object count, so it gets its own room: the size of the idx of the most
-// objects the pack may hold (twice MaxObjects: a thin pack appends at most one
-// base per received delta, see Validate), every offset past 2 GiB counted as a
-// large one only as far as twice MaxPackBytes can reach (a pack object is at
-// least 9 bytes). A pack that fits MaxPackBytes is therefore never refused for
-// the size of its idx.
+// the idx written beside it. The idx is larger than the pack's bytes per object
+// (28 bytes per object, a pack object at least 9), so it gets its own room, but
+// no more than the pack could need: the size of the idx of the most objects the
+// pack may hold, which is the smaller of twice MaxObjects (a thin pack appends
+// at most one base per received delta, see Validate) and twice MaxPackBytes / 9
+// (a pack object is at least 9 bytes, bases included), every offset past 2 GiB
+// counted as a large one only as far as twice MaxPackBytes can reach. A pack
+// that fits MaxPackBytes is therefore never refused for the size of its idx, and
+// the room left for the idx cannot be spent on bases: it is a few bytes per
+// possible object, not the idx of MaxObjects objects whatever the pack is.
 func autoQuarantineCap(l Limits) int64 {
-	n := 2 * int64(l.MaxObjects)
 	pack := mulSat(l.MaxPackBytes, 2)
+	n := min(2*int64(l.MaxObjects), pack/9)
 	big := int64(0)
 	if pack > 1<<31 {
 		big = min(n, (pack-1<<31)/9)

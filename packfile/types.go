@@ -127,9 +127,11 @@ type Limits struct {
 	// delta can name a base of any size in the store, and the base is written
 	// whole), and the idx. Left at zero it is autoFloor plus 9 times the bytes
 	// received so far, at most twice MaxPackBytes plus the size of the idx of
-	// twice MaxObjects objects (8 + 1024 + 28 per object + 8 per offset past
-	// 2 GiB + 40 bytes; the idx depends on the object count, not on the size
-	// of the pack); a thin base above that needs it set.
+	// min(twice MaxObjects, twice MaxPackBytes / 9) objects (8 + 1024 + 28 per
+	// object + 8 per offset past 2 GiB + 40 bytes: the idx depends on the object
+	// count, and a pack object takes at least 9 bytes, so the room is no more
+	// than the pack could need and cannot be spent on thin bases); a thin base
+	// above that needs it set.
 	MaxQuarantineBytes int64
 	// Timeout bounds the whole call, on top of the context's deadline. It is
 	// the deadline of the push: Result.Walk and the connectivity checks run

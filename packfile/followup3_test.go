@@ -50,8 +50,8 @@ func TestAutoQuarantineAcceptsAPackThatFitsMaxPackBytes(t *testing.T) {
 }
 
 // The formula of the automatic quarantine cap, value by value: twice
-// MaxPackBytes, plus the idx of twice MaxObjects objects (8 + 1024 + 28 per
-// object + 8 per offset past 2 GiB + 40), saturating.
+// MaxPackBytes, plus the idx of min(twice MaxObjects, twice MaxPackBytes / 9)
+// objects (8 + 1024 + 28 per object + 8 per offset past 2 GiB + 40), saturating.
 func TestAutoQuarantineCapFormula(t *testing.T) {
 	const gib = int64(1) << 30
 	for _, c := range []struct {
@@ -62,7 +62,9 @@ func TestAutoQuarantineCapFormula(t *testing.T) {
 		{"small pack, no large offset", Limits{MaxObjects: 10, MaxPackBytes: 100}, 200 + 8 + 1024 + 20*28 + 40},
 		{"pack of 1 GiB: twice is 2 GiB, no offset past it", Limits{MaxObjects: 1000, MaxPackBytes: gib}, 2*gib + 8 + 1024 + 2000*28 + 40},
 		{"4 GiB: every object may be past 2 GiB", Limits{MaxObjects: 1000, MaxPackBytes: 4 * gib}, 8*gib + 8 + 1024 + 2000*28 + 2000*8 + 40},
-		{"4 GiB, few can be past 2 GiB: (8-2) GiB / 9 per object", Limits{MaxObjects: 1 << 29, MaxPackBytes: 4 * gib}, 8*gib + 8 + 1024 + (1<<30)*28 + 6*gib/9*8 + 40},
+		{"4 GiB, MaxObjects the smaller bound: every object may be past 2 GiB", Limits{MaxObjects: 1 << 28, MaxPackBytes: 4 * gib}, 8*gib + 8 + 1024 + (1<<29)*28 + (1<<29)*8 + 40},
+		{"MaxObjects above what the pack can hold: 2 * MaxPackBytes / 9 objects", Limits{MaxObjects: 1 << 29, MaxPackBytes: 4 * gib}, 8*gib + 8 + 1024 + (8*gib/9)*28 + (6*gib/9)*8 + 40},
+		{"a thin pack of 116 bytes: 25 objects of idx, not MaxObjects", Limits{MaxPackBytes: 116}, 232 + 8 + 1024 + 25*28 + 40},
 	} {
 		if got := c.l.withDefaults().MaxQuarantineBytes; got != c.want {
 			t.Errorf("%s: %d, want %d", c.name, got, c.want)

@@ -138,8 +138,9 @@ type Tip struct {
 // that links to such an object. The walk of the whole store that would close
 // the difference is not made.
 //
-// ErrNotConnected names the first missing object; a type mismatch wraps
-// ErrCorrupt. Lookups in st are made once per distinct id, so their number is
+// ErrNotConnected names the first missing object; a type mismatch, and a store
+// answer that is not one of the four object types, wrap ErrCorrupt. Lookups in
+// st are made once per distinct link target and once per tip, so their number is
 // bounded by the pack's MaxLinks plus the tips.
 func CheckConnectivity(ctx context.Context, res *Result, st Store, tips []Tip) error {
 	ctx, release, err := res.begin(ctx)
@@ -150,15 +151,18 @@ func CheckConnectivity(ctx context.Context, res *Result, st Store, tips []Tip) e
 	if err := res.alive(ctx); err != nil {
 		return err
 	}
-	// The store's answers are kept so that an id is asked for once. An absent
-	// answer is never kept: the check ends on the first object that is missing,
-	// so an absent id is asked for once anyway. Each kept answer is charged to
-	// the push's budget before it is stored, at seenEntryBytes, and all of them
-	// are given back when the check returns.
+	// The store's answers about the links are kept so that a target is asked for
+	// once. An absent answer is never kept: the check ends on the first object
+	// that is missing, so an absent id is asked for once anyway. A tip's answer is
+	// not kept either: the tips are the caller's, one lookup each (a mirror push
+	// has 100 000 of them on a tiny pack), and keeping them would charge the push
+	// for a table nothing reads again but a link to the same object. Each kept
+	// answer is charged to the push's budget before it is stored, at
+	// seenEntryBytes, and all of them are given back when the check returns.
 	var charged int64
 	defer func() { res.ix.b.releaseLive(charged) }()
 	seen := map[ID]Type{}
-	typeOf := func(id ID) (Type, bool, error) {
+	typeOf := func(id ID, keep bool) (Type, bool, error) {
 		if t, ok := res.Types[id]; ok {
 			return t, true, nil
 		}
@@ -181,6 +185,14 @@ func CheckConnectivity(ctx context.Context, res *Result, st Store, tips []Tip) e
 		if !ok {
 			return 0, false, nil
 		}
+		// A store that holds an object holds one of the four types: anything else
+		// is a broken store, not an object that is present.
+		if t < Commit || t > Tag {
+			return 0, false, corrupt("the store answers %s for %s", t, id)
+		}
+		if !keep {
+			return t, true, nil
+		}
 		if err := res.ix.b.chargeLive(seenEntryBytes); err != nil {
 			return 0, false, err
 		}
@@ -188,8 +200,8 @@ func CheckConnectivity(ctx context.Context, res *Result, st Store, tips []Tip) e
 		seen[id] = t
 		return t, true, nil
 	}
-	check := func(id ID, want Type, what string) error {
-		t, ok, err := typeOf(id)
+	check := func(id ID, want Type, what string, keep bool) error {
+		t, ok, err := typeOf(id, keep)
 		if err != nil {
 			return err
 		}
@@ -202,7 +214,7 @@ func CheckConnectivity(ctx context.Context, res *Result, st Store, tips []Tip) e
 		return nil
 	}
 	for i, tip := range tips {
-		if err := check(tip.ID, tip.Want, "ref tip"); err != nil {
+		if err := check(tip.ID, tip.Want, "ref tip", false); err != nil {
 			return err
 		}
 		if i%1024 == 0 {
@@ -212,7 +224,7 @@ func CheckConnectivity(ctx context.Context, res *Result, st Store, tips []Tip) e
 		}
 	}
 	for i, l := range res.Links {
-		if err := check(l.To, l.Want, "referenced object"); err != nil {
+		if err := check(l.To, l.Want, "referenced object", true); err != nil {
 			return err
 		}
 		if i%4096 == 0 {
