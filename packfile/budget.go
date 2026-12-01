@@ -30,10 +30,14 @@ type budget struct {
 	// byChan splits inflated by channel; its sum is inflated.
 	byChan [nChannels]int64
 
-	// disk is what has been written to the quarantine directory's pack file
-	// (the received stream, then each appended base), against maxDisk.
+	// disk is what has been written to the quarantine directory (the received
+	// stream, then each appended base, then the idx), against maxDisk.
 	maxDisk int64
 	disk    int64
+	// idxDisk is what the idx has been charged against maxIdx, its own room, when
+	// the quarantine limit is automatic.
+	maxIdx  int64
+	idxDisk int64
 
 	// auto says which of the three limits above are caps that grow with recv,
 	// the bytes received so far (the stream's counter), not fixed numbers.
@@ -61,10 +65,16 @@ type budget struct {
 // called only by indexWith (the one entry point); the tests make theirs there
 // too, through the hooks.
 func newBudget(lim Limits) *budget {
-	return &budget{
+	b := &budget{
 		maxLive: lim.MaxLiveBytes, maxInfl: lim.MaxTotalBytes, maxDisk: lim.MaxQuarantineBytes,
 		auto: lim.auto,
 	}
+	if lim.auto&autoDisk != 0 {
+		// The pack file's ceiling is twice MaxPackBytes, the idx has its own room.
+		b.maxDisk = mulSat(lim.MaxPackBytes, 2)
+		b.maxIdx = lim.idxRoom
+	}
+	return b
 }
 
 // grown is floor + k*received, saturating, at most max.
@@ -97,8 +107,11 @@ func (b *budget) inflLimit() int64 {
 	return b.maxInfl
 }
 
-// diskLimit counts the received stream itself (charged first) and then K
-// times it for the thin bases appended.
+// diskLimit counts the received stream itself (charged first), then K times it
+// for the thin bases appended: the pack file, at most twice MaxPackBytes as at
+// v0.5.0. An automatic limit keeps the idx on its own counter (chargeIdx,
+// against maxIdx), so that room for the idx cannot be spent on bases; a limit
+// the caller set covers both, as the caller wrote it.
 func (b *budget) diskLimit() int64 {
 	if b.auto&autoDisk != 0 {
 		return b.grown(b.maxDisk, 1+autoDiskK)
@@ -106,7 +119,25 @@ func (b *budget) diskLimit() int64 {
 	return b.maxDisk
 }
 
-// chargeDisk accounts n bytes about to be written to the quarantine pack file.
+// chargeIdx accounts the bytes of the idx about to be written: against its own
+// room when the quarantine limit is automatic, against the caller's single
+// limit otherwise.
+func (b *budget) chargeIdx(n int64) error {
+	if b.auto&autoDisk == 0 {
+		return b.chargeDisk(n)
+	}
+	if n < 0 {
+		panic("packfile: negative charge")
+	}
+	if n > b.maxIdx-b.idxDisk || b.inject != nil && b.inject() {
+		return limitErr("more than %d bytes of idx written to the quarantine", b.maxIdx)
+	}
+	b.idxDisk += n
+	return nil
+}
+
+// chargeDisk accounts n bytes about to be written to the quarantine (pack file,
+// and the idx when the limit is the caller's).
 func (b *budget) chargeDisk(n int64) error {
 	if n < 0 {
 		panic("packfile: negative charge")

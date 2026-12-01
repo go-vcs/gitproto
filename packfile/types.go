@@ -118,13 +118,21 @@ type Limits struct {
 	// formula of MaxPackBytes).
 	MaxLiveBytes int64
 	// MaxLinks bounds the references (tree entries, parents, tag targets)
-	// collected for the connectivity check.
+	// collected for the connectivity check. A link is 41 bytes (the referrer,
+	// the target and the required type), charged to MaxLiveBytes: a table at
+	// the default 4 Mi links is 164 MiB, 246 MiB while it doubles.
 	MaxLinks int
 	// MaxQuarantineBytes bounds what the call writes to its directory: the
 	// pack as received plus the thin bases appended to it (a few bytes of
 	// delta can name a base of any size in the store, and the base is written
-	// whole). Left at zero it is autoFloor plus 9 times the bytes received so
-	// far, at most twice MaxPackBytes; a thin base above that needs it set.
+	// whole), and the idx. Left at zero the pack file has autoFloor plus 9
+	// times the bytes received so far, at most twice MaxPackBytes, and the idx
+	// a counter of its own, the size of the idx of min(twice MaxObjects, twice
+	// MaxPackBytes / 9) objects (8 + 1024 + 28 per object + 8 per offset past
+	// 2 GiB + 40 bytes: a pack object takes at least 9 bytes), so that the
+	// idx's room cannot be spent on thin bases; the field then reads as the
+	// sum. A thin base above twice MaxPackBytes needs it set, as one number
+	// for both.
 	MaxQuarantineBytes int64
 	// Timeout bounds the whole call, on top of the context's deadline. It is
 	// the deadline of the push: Result.Walk and the connectivity checks run
@@ -134,6 +142,9 @@ type Limits struct {
 	// auto records which of the limits above were left at zero and so follow
 	// the bytes received (see autoFloor); withDefaults sets it.
 	auto uint8
+	// idxRoom is the idx's own part of an automatic MaxQuarantineBytes
+	// (autoIdxRoom); withDefaults sets it with autoDisk.
+	idxRoom int64
 }
 
 // DefaultLimits are used for every zero field of Limits.
@@ -240,7 +251,8 @@ func (l Limits) withDefaults() Limits {
 		l.MaxLinks = d.MaxLinks
 	}
 	if l.MaxQuarantineBytes == 0 {
-		l.MaxQuarantineBytes = mulSat(l.MaxPackBytes, 2)
+		l.MaxQuarantineBytes = autoQuarantineCap(l)
+		l.idxRoom = autoIdxRoom(l)
 		l.auto |= autoDisk
 	}
 	if l.Timeout == 0 {

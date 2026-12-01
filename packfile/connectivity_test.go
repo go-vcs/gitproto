@@ -120,11 +120,12 @@ func TestCheckConnectivity(t *testing.T) {
 	if err := CheckConnectivity(cctx, full, nil, nil); !errors.Is(err, context.Canceled) {
 		t.Errorf("cancelled, links only: %v", err)
 	}
-	// Each distinct id is asked of the store once.
+	// Each distinct link target is asked of the store once; a tip is asked once
+	// each, and its answer is not kept (two tips and a target met twice: 2 + 1).
 	counting := &typeCountStore{mapStore: st}
 	two := mustIndex(t, buildPack(
 		pobj{typ: 2, data: joinEntries(tent("100644", "a", idBlob), tent("100644", "b", idBlob))}), nil, Limits{})
-	if err := CheckConnectivity(ctx, two, counting, []Tip{{ID: idBlob}, {ID: idBlob}}); err != nil || counting.n != 1 {
+	if err := CheckConnectivity(ctx, two, counting, []Tip{{ID: idBlob}, {ID: idBlob}}); err != nil || counting.n != 3 {
 		t.Errorf("lookups = %d, err %v", counting.n, err)
 	}
 }

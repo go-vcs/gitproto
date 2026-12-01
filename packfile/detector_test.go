@@ -74,7 +74,8 @@ type measure struct {
 	b       budget // the call's budget at the end
 
 	// The other channels, each counted where the work is done.
-	written   int64    // bytes written to the quarantine pack file
+	written   int64    // bytes written to the quarantine (pack file and idx)
+	idxWrote  int64    // of which, the bytes of the idx
 	storeRead int64    // bytes the store returned
 	deltaOut  int64    // bytes of delta results produced
 	viol      []string // moments a channel did more than it had been charged
@@ -233,7 +234,7 @@ func detRunOnce(t testing.TB, pack []byte, st Store, lim Limits, sample bool) me
 		if err != nil || pattern != "tmp-pack-*" && pattern != "tmp-idx-*" {
 			return f, err
 		}
-		return diskCount{f, &ch}, nil
+		return diskCount{f, &ch, pattern == "tmp-idx-*"}, nil
 	}
 	defer func() { openTemp = oldOpen }()
 	start := time.Now()
@@ -253,7 +254,7 @@ func detRunOnce(t testing.TB, pack []byte, st Store, lim Limits, sample bool) me
 	el := time.Since(start)
 	runtime.KeepAlive(res)
 	m := measure{err: err, counted: counted.Load(), elapsed: el, excess: excess, pts: pts,
-		written: ch.written, storeRead: ch.storeRead, deltaOut: ch.deltaOut, viol: ch.viol, walked: walked}
+		written: ch.written, idxWrote: ch.idxWrote, storeRead: ch.storeRead, deltaOut: ch.deltaOut, viol: ch.viol, walked: walked}
 	if res != nil {
 		m.objects = res.Objects
 	}
@@ -273,6 +274,7 @@ func detRunOnce(t testing.TB, pack []byte, st Store, lim Limits, sample bool) me
 type chanCounts struct {
 	bud                          func() *budget
 	written, storeRead, deltaOut int64
+	idxWrote                     int64 // part of written that went to the idx
 	viol                         []string
 }
 
@@ -292,13 +294,17 @@ func (c *chanCounts) delta(n int) {
 // diskCount counts the bytes written to the quarantine (pack file and idx).
 type diskCount struct {
 	packFile
-	c *chanCounts
+	c   *chanCounts
+	idx bool // the file is the idx
 }
 
 func (d diskCount) saw(n int) {
 	d.c.written += int64(n)
+	if d.idx {
+		d.c.idxWrote += int64(n)
+	}
 	if b := d.c.bud(); b != nil {
-		d.c.note("disk writes", d.c.written, b.disk)
+		d.c.note("disk writes", d.c.written, b.disk+b.idxDisk)
 	} else {
 		d.c.note("disk writes", d.c.written, 0)
 	}
@@ -362,15 +368,16 @@ func detCheck(t testing.TB, name string, m measure, lim Limits) {
 	if m.deltaOut > m.b.byChan[chDelta] {
 		t.Errorf("%s: produced %d bytes of delta results, charged %d", name, m.deltaOut, m.b.byChan[chDelta])
 	}
-	if m.written > m.b.disk {
-		t.Errorf("%s: wrote %d bytes to the quarantine, charged %d", name, m.written, m.b.disk)
+	// The pack file and the idx are charged on two counters, never both short.
+	if m.written > m.b.disk+m.b.idxDisk {
+		t.Errorf("%s: wrote %d bytes to the quarantine, charged %d", name, m.written, m.b.disk+m.b.idxDisk)
 	}
 	if m.err == nil {
 		// An accepted call did exactly what it charged, channel by channel.
 		if m.counted != m.b.byChan[chInflate] || m.storeRead != m.b.byChan[chStore] ||
-			m.deltaOut != m.b.byChan[chDelta] || m.written != m.b.disk {
+			m.deltaOut != m.b.byChan[chDelta] || m.written != m.b.disk+m.b.idxDisk {
 			t.Errorf("%s: accepted, but charged inflate %d store %d delta %d disk %d for %d, %d, %d, %d done",
-				name, m.b.byChan[chInflate], m.b.byChan[chStore], m.b.byChan[chDelta], m.b.disk,
+				name, m.b.byChan[chInflate], m.b.byChan[chStore], m.b.byChan[chDelta], m.b.disk+m.b.idxDisk,
 				m.counted, m.storeRead, m.deltaOut, m.written)
 		}
 		if m.walked != m.objects {
@@ -631,9 +638,16 @@ func TestDetectorAcceptedPacks(t *testing.T) {
 		detCheck(t, s.name, m, lim)
 		// The scenarios run on a store that holds objects: the channels that
 		// only a store feeds must have been exercised, or they prove nothing.
-		if s.st != nil && (m.storeRead == 0 || m.deltaOut == 0 || m.written <= int64(len(s.pack))) {
-			t.Errorf("%s: store %d bytes, delta results %d, written %d for a pack of %d: a channel was not exercised",
-				s.name, m.storeRead, m.deltaOut, m.written, len(s.pack))
+		// The idx is counted apart: it is written whatever the pack, so it says
+		// nothing about the appended bases, and the idx must be the size of the
+		// objects the pack holds (the thin bases included).
+		packWrote := m.written - m.idxWrote
+		if s.st != nil && (m.storeRead == 0 || m.deltaOut == 0 || packWrote <= int64(len(s.pack))) {
+			t.Errorf("%s: store %d bytes, delta results %d, pack written %d for a pack of %d: a channel was not exercised",
+				s.name, m.storeRead, m.deltaOut, packWrote, len(s.pack))
+		}
+		if want := idxFileSize(int64(m.objects), 0); m.idxWrote != want {
+			t.Errorf("%s: wrote %d idx bytes for %d objects, %d expected", s.name, m.idxWrote, m.objects, want)
 		}
 		t.Logf("%s: charged live %d, held %d (ratio %.2f); charged inflated %d, counted %d",
 			s.name, gen.b.peakLive, m.heap, float64(m.heap)/float64(gen.b.peakLive), gen.b.inflated, m.counted)
