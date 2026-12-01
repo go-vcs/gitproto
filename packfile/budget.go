@@ -30,8 +30,8 @@ type budget struct {
 	// byChan splits inflated by channel; its sum is inflated.
 	byChan [nChannels]int64
 
-	// disk is what has been written to the quarantine directory's pack file
-	// (the received stream, then each appended base), against maxDisk.
+	// disk is what has been written to the quarantine directory (the received
+	// stream, then each appended base, then the idx), against maxDisk.
 	maxDisk int64
 	disk    int64
 
@@ -97,8 +97,10 @@ func (b *budget) inflLimit() int64 {
 	return b.maxInfl
 }
 
-// diskLimit counts the received stream itself (charged first) and then K
-// times it for the thin bases appended.
+// diskLimit counts the received stream itself (charged first), then K times it
+// for the thin bases appended; the idx (about 3 times the received bytes at
+// most: 28 bytes per object of at least 9) draws on the same allowance. The
+// ceiling of an automatic limit is autoQuarantineCap.
 func (b *budget) diskLimit() int64 {
 	if b.auto&autoDisk != 0 {
 		return b.grown(b.maxDisk, 1+autoDiskK)
@@ -106,7 +108,8 @@ func (b *budget) diskLimit() int64 {
 	return b.maxDisk
 }
 
-// chargeDisk accounts n bytes about to be written to the quarantine pack file.
+// chargeDisk accounts n bytes about to be written to the quarantine (pack file
+// or idx).
 func (b *budget) chargeDisk(n int64) error {
 	if n < 0 {
 		panic("packfile: negative charge")

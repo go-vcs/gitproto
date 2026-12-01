@@ -180,9 +180,22 @@ server runs before it publishes refs: every link of every object of the pack
 (commit tree and parents, tag target, tree entries other than gitlinks) must
 resolve to an object of the pack or of the `Store`, with the type the referrer
 requires, and every tip must exist with the type its ref requires. It refuses
-a missing object with `ErrNotConnected`, a type mismatch as `ErrCorrupt`. It is
-stricter than git in one way: it checks the links of every object the pack
-carries, not only those a tip reaches. `packfile.CheckReferenced` is the other
+a missing object with `ErrNotConnected`, a type mismatch as `ErrCorrupt`.
+
+The `Store` invariant: every object the store holds is connected, that is, its
+whole closure is in the store (what git assumes of the objects its refs reach).
+An object found in the store is trusted and not walked. Two differences from
+git, one each way. It is stricter: it checks the links of every object the pack
+carries, not only those a tip reaches. It is laxer in one case: git walks from
+the tip down to what the refs reach (`rev-list --objects <tip> --not --all`), so
+it also finds the hole of a dangling object of the repository (one that no ref
+reaches and whose closure is incomplete, such as a commit whose tree is missing)
+and refuses the push with "bad tree object"; this check accepts a push that
+links to it. A store that keeps unreachable objects it did not verify must
+verify them itself or not report them; walking the whole store on every push
+is not done. `TestConnectivityTrustsADanglingStoreObject` holds both sides.
+
+`packfile.CheckReferenced` is the other
 direction: it refuses with `ErrUnreferenced` a pack carrying an object that no
 tip reaches (the bases a thin pack was completed with excepted), so a push
 cannot fill a store with unrelated objects. `Result.Bases` lists those bases.
@@ -196,8 +209,9 @@ verified objects, then delete the scratch directory. Caveat: `ParsePack`
 supports sha256 and this package is sha1-only, so a sha256 repository cannot
 migrate until that is added here.
 
-Measured against `git index-pack` on small packs, `Index` takes 0.53 to 0.56
-of its time (see [BENCHMARK.md](BENCHMARK.md)).
+Measured against `git index-pack` on small packs, `Index` takes 0.47 to 0.66
+of its time, the range of the runs with SHA-1DC (see
+[BENCHMARK.md](BENCHMARK.md)).
 
 ## Push (receive-pack), request side: `receivepack`
 

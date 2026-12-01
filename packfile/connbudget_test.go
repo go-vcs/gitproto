@@ -26,6 +26,26 @@ func chainPack(n int) ([]byte, ID) {
 	return buildPack(objs...), tip
 }
 
+// chainPackStored is chainPack without its blobs, which the returned store holds
+// instead: CheckConnectivity asks the store for each of them, and charges the
+// answers.
+func chainPackStored(n int) ([]byte, mapStore, ID) {
+	st := mapStore{}
+	var objs []pobj
+	var prev []ID
+	var tip ID
+	for i := 0; i < n; i++ {
+		blob := []byte(fmt.Sprintf("blob %d", i))
+		st.add(Blob, blob)
+		tree := tent("100644", "f", blobID(blob))
+		commit := commitOf(hashObject(Tree, tree), prev...)
+		objs = append(objs, pobj{typ: 2, data: tree}, pobj{typ: 1, data: commit})
+		tip = hashObject(Commit, commit)
+		prev = []ID{tip}
+	}
+	return buildPack(objs...), st, tip
+}
+
 // connCharges runs both checks on res, which must ACCEPT, and returns what each
 // charged.
 func connCharges(t *testing.T, res *Result, st Store, tips []Tip) (referenced, connectivity int64) {
@@ -34,13 +54,15 @@ func connCharges(t *testing.T, res *Result, st Store, tips []Tip) (referenced, c
 	// the watch seam sees, and it is given back when the check returns.
 	b := res.ix.b
 	var charge int64
-	b.watch = func(_, n int64) { charge = n }
+	b.watch = func(_, n int64) { charge += n }
 	defer func() { b.watch = nil }()
 	live := b.live
 	if err := CheckReferenced(context.Background(), res, tips); err != nil {
 		t.Fatalf("CheckReferenced refused an accepted push: %v", err)
 	}
 	referenced = charge
+	// CheckConnectivity charges each store answer as it keeps it: the sum.
+	charge = 0
 	if err := CheckConnectivity(context.Background(), res, st, tips); err != nil {
 		t.Fatalf("CheckConnectivity refused an accepted push: %v", err)
 	}
@@ -79,10 +101,10 @@ func TestConnectivityChargeIsProportionalAndCoversTheAllocation(t *testing.T) {
 // A budget refusal is an error naming the limit and nothing is answered: exactly
 // at the charge the check passes, one byte under it, it is refused.
 func TestConnectivityRefusesWhenItsTablesDoNotFit(t *testing.T) {
-	pack, tip := chainPack(300)
+	pack, st, tip := chainPackStored(300)
 	res := mustIndex(t, pack, nil, Limits{})
 	tips := []Tip{{ID: tip, Want: Commit}}
-	ref, conn := connCharges(t, res, nil, tips)
+	ref, conn := connCharges(t, res, st, tips)
 	if ref == 0 || conn == 0 {
 		t.Fatalf("charges %d and %d: nothing is charged", ref, conn)
 	}
@@ -92,7 +114,7 @@ func TestConnectivityRefusesWhenItsTablesDoNotFit(t *testing.T) {
 		run    func() error
 	}{
 		"referenced":   {ref, func() error { return CheckReferenced(ctx, res, tips) }},
-		"connectivity": {conn, func() error { return CheckConnectivity(ctx, res, nil, tips) }},
+		"connectivity": {conn, func() error { return CheckConnectivity(ctx, res, st, tips) }},
 	}
 	// The limit is the push's: what Index still holds counts, so the checks fit
 	// at exactly live + charge (round 3, C1: each check had a fresh budget and
@@ -192,13 +214,13 @@ func TestConnectivityChecksAreOneAtATime(t *testing.T) {
 
 // Every charge point in turn refused: each refusal is an error.
 func TestConnectivityEveryChargeRefusalIsAnError(t *testing.T) {
-	pack, tip := chainPack(20)
+	pack, st, tip := chainPackStored(20)
 	res := mustIndex(t, pack, nil, Limits{})
 	tips := []Tip{{ID: tip, Want: Commit}}
 	ctx := context.Background()
 	for name, run := range map[string]func() error{
 		"referenced":   func() error { return CheckReferenced(ctx, res, tips) },
-		"connectivity": func() error { return CheckConnectivity(ctx, res, nil, tips) },
+		"connectivity": func() error { return CheckConnectivity(ctx, res, st, tips) },
 	} {
 		calls := 0
 		res.ix.b.inject = func() bool { calls++; return true }
@@ -234,7 +256,9 @@ func TestConnectivityOfAThinPushIntoANonEmptyRepository(t *testing.T) {
 	}
 	tips := []Tip{{ID: hashObject(Commit, commit), Want: Commit}}
 	ref, conn := connCharges(t, res, st, tips)
-	if ref == 0 || conn == 0 {
+	// The pack and the appended base answer every link: only CheckReferenced's
+	// tables are charged, CheckConnectivity has no store answer to keep.
+	if ref == 0 || conn != 0 {
 		t.Errorf("charges %d and %d", ref, conn)
 	}
 	// The same push refused under a budget one byte short of its charge.

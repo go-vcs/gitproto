@@ -186,3 +186,18 @@ on 70 KB to 570 KB packs".
 
 Small packs only: no pack of tens of MB was measured, so the claim is "not
 slower on 70 KB to 570 KB packs".
+
+The README quotes the range of the SHA-1DC runs, 0.47 to 0.66 (the first runs,
+without SHA-1DC, gave 0.53 to 0.56 and are history).
+
+## `CheckConnectivity` against `git rev-list --objects <tip> --not --all`
+
+Harness: `GITPROTO_BENCH=1 go test -run TestBenchConnectivityAgainstGit -v
+./packfile`, one core (`GOMAXPROCS=1`), 14 ABBA rounds, A/A control, the load
+guard of the other table. Both sides hold the same pack already indexed; only the
+connectivity step is timed. git's figure includes starting the process, which
+git pays at this point of a push too.
+
+2026-12-01: not measured. The 1-min load of the host was 12.4 when the harness
+was written (limit 8), so the run is deferred, not skipped silently; the
+numbers go here when it is run.

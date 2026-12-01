@@ -47,12 +47,7 @@ func (ix *indexer) finish(dir string, read int64, sum ID) (*Result, error) {
 	n := int64(len(ix.ents))
 	ix.b.releaseLive(ix.reserved)
 	ix.reserved = 0
-	nbig := int64(0)
-	for i := range ix.ents {
-		if ix.ents[i].off >= 1<<31 {
-			nbig++
-		}
-	}
+	nbig := countBig(ix.ents)
 	if err := ix.b.chargeLive(n*4 + idxSize(n, nbig) + n*typesEntryBytes); err != nil {
 		return nil, err
 	}
@@ -123,7 +118,46 @@ const typesEntryBytes = 64
 // offsets, the 8-byte offsets, the two checksums. The slice of the 8-byte
 // offsets (8 bytes each) is included.
 func idxSize(n, nbig int64) int64 {
-	return 8 + 1024 + n*28 + nbig*8*2 + 40
+	return idxFileSize(n, nbig) + nbig*8
+}
+
+// idxFileSize is the exact size of the idx file of n objects, nbig of which
+// have an offset of 2 GiB or more (gitformat-pack): magic and version (8), the
+// fanout (1024), 20 bytes of name + 4 of CRC + 4 of offset per object (28), 8
+// bytes per large offset, and the two 20-byte checksums (40).
+func idxFileSize(n, nbig int64) int64 {
+	return 8 + 1024 + n*(20+4+4) + nbig*8 + 40
+}
+
+// autoQuarantineCap is the ceiling of an automatic MaxQuarantineBytes: twice
+// MaxPackBytes for the pack as received and the thin bases appended to it, plus
+// the idx written beside it. The idx is not bounded by the pack's size but by
+// its object count, so it gets its own room: the size of the idx of the most
+// objects the pack may hold (twice MaxObjects: a thin pack appends at most one
+// base per received delta, see Validate), every offset past 2 GiB counted as a
+// large one only as far as twice MaxPackBytes can reach (a pack object is at
+// least 9 bytes). A pack that fits MaxPackBytes is therefore never refused for
+// the size of its idx.
+func autoQuarantineCap(l Limits) int64 {
+	n := 2 * int64(l.MaxObjects)
+	pack := mulSat(l.MaxPackBytes, 2)
+	big := int64(0)
+	if pack > 1<<31 {
+		big = min(n, (pack-1<<31)/9)
+	}
+	return satAdd(pack, idxFileSize(n, big))
+}
+
+// countBig is how many entries have an offset that does not fit the 31 bits of
+// the idx's 4-byte offset table (the idx then holds it in the 8-byte table).
+func countBig(ents []entry) int64 {
+	var nbig int64
+	for i := range ents {
+		if ents[i].off >= 1<<31 {
+			nbig++
+		}
+	}
+	return nbig
 }
 
 // buildIdx lays out a version 2 index (gitformat-pack: magic, version, fanout,
@@ -131,14 +165,9 @@ func idxSize(n, nbig int64) int64 {
 // 8-byte table, the 8-byte table, pack checksum, index checksum).
 func buildIdx(ents []entry, order []int32, pack ID) []byte {
 	n := len(ents)
-	nbig := 0
-	for i := range ents {
-		if ents[i].off >= 1<<31 {
-			nbig++
-		}
-	}
+	nbig := countBig(ents)
 	big := make([]uint64, 0, nbig)
-	b := make([]byte, 0, idxSize(int64(n), int64(nbig)))
+	b := make([]byte, 0, idxFileSize(int64(n), nbig))
 	b = append(b, 0xff, 't', 'O', 'c', 0, 0, 0, 2)
 	var fan [256]uint32
 	for _, i := range order {

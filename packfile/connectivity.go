@@ -90,7 +90,13 @@ const (
 	idBytes           = 20
 	adjEntryBytes     = 96 // map[ID][]ID: key, slice header, overhead
 	visitedEntryBytes = 48 // map[ID]bool
-	typeEntryBytes    = 48 // map[ID]Type
+	// seenEntryBytes is what one store answer costs in CheckConnectivity's
+	// map[ID]Type, which grows by doubling: the table it ends with RETAINS up to
+	// 52.5 bytes per entry (measured with 1000 to 200000 entries, Go 1.27), and
+	// the tables it allocated on the way add up to 105.0 bytes per entry, the
+	// two being what is held at once while it grows, at most. The charge is the
+	// larger one, rounded up (TestConnectivityChargeCoversItsStoreTable).
+	seenEntryBytes = 112
 )
 
 // alive is the question "may the check go on?", asked at each of its loops; the
@@ -121,10 +127,16 @@ type Tip struct {
 // tree entries other than gitlinks) must resolve to an object of the pack or of
 // st, with the type the referrer requires, and every tip must exist with the
 // type it requires. The pack's own objects were parsed by Index; an object of
-// st is trusted to have its closure present (the Store invariant). It is
+// st is trusted to have its closure present (the Store invariant: every object
+// the store holds is connected, as git assumes of what a ref reaches). It is
 // stricter than git in one way: it checks the links of every object the pack
 // carries, not only those reachable from a tip, so a pack with a dangling
-// object is refused too.
+// object is refused too. It is laxer than git in one way: git walks from the
+// tip down to what the refs reach (`--not --all`), so it also finds the hole of
+// a dangling object of the repository (one that no ref reaches and whose closure
+// is incomplete); this check stops at "the store holds it" and accepts a push
+// that links to such an object. The walk of the whole store that would close
+// the difference is not made.
 //
 // ErrNotConnected names the first missing object; a type mismatch wraps
 // ErrCorrupt. Lookups in st are made once per distinct id, so their number is
@@ -138,20 +150,20 @@ func CheckConnectivity(ctx context.Context, res *Result, st Store, tips []Tip) e
 	if err := res.alive(ctx); err != nil {
 		return err
 	}
-	// The store answers kept below are at most one per link and per tip: they
-	// are charged for that many before the table grows, to the push's budget.
-	charged := (int64(len(res.Links)) + int64(len(tips))) * typeEntryBytes
-	if err := res.ix.b.chargeLive(charged); err != nil {
-		return err
-	}
-	defer res.ix.b.releaseLive(charged)
-	seen := map[ID]Type{} // store answers; 0 means absent
+	// The store's answers are kept so that an id is asked for once. An absent
+	// answer is never kept: the check ends on the first object that is missing,
+	// so an absent id is asked for once anyway. Each kept answer is charged to
+	// the push's budget before it is stored, at seenEntryBytes, and all of them
+	// are given back when the check returns.
+	var charged int64
+	defer func() { res.ix.b.releaseLive(charged) }()
+	seen := map[ID]Type{}
 	typeOf := func(id ID) (Type, bool, error) {
 		if t, ok := res.Types[id]; ok {
 			return t, true, nil
 		}
 		if t, ok := seen[id]; ok {
-			return t, t != 0, nil
+			return t, true, nil
 		}
 		if st == nil {
 			return 0, false, nil
@@ -167,10 +179,14 @@ func CheckConnectivity(ctx context.Context, res *Result, st Store, tips []Tip) e
 			return 0, false, err
 		}
 		if !ok {
-			t = 0
+			return 0, false, nil
 		}
+		if err := res.ix.b.chargeLive(seenEntryBytes); err != nil {
+			return 0, false, err
+		}
+		charged += seenEntryBytes
 		seen[id] = t
-		return t, ok, nil
+		return t, true, nil
 	}
 	check := func(id ID, want Type, what string) error {
 		t, ok, err := typeOf(id)
