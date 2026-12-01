@@ -115,8 +115,9 @@ func TestEveryChargeRefusalIsAnError(t *testing.T) {
 	}
 	// The scenarios share nothing (each call has its own hooks and directory,
 	// no global is written) and nothing here measures the heap, so they run in
-	// parallel: parallel tests start only once every serial test of the package
-	// has finished, so they cannot disturb the heap readings of the detector.
+	// parallel with each other. They are parallel SUBtests: they all finish
+	// before this test returns, hence before the next top-level test (the
+	// detector, which reads the heap) starts, so they cannot disturb its readings.
 	for _, s := range all {
 		t.Run(s.name, func(t *testing.T) {
 			t.Parallel()

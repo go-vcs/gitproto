@@ -58,28 +58,38 @@ func TestR5QuarantineBoundDuringReception(t *testing.T) {
 // R5-2: a Walk that overruns the push's deadline in its last object returns nil.
 func TestR5WalkOverrunIsAnError(t *testing.T) {
 	pack := buildPack(pobj{typ: 3, data: []byte("slow consumer")})
-	res, _, err := index(t, pack, nil, Limits{Timeout: 300 * time.Millisecond})
+	// 2 s of Timeout leaves indexing room under -race; the callback then
+	// sleeps to a point past the deadline measured from before index() ran.
+	const timeout = 2 * time.Second
+	start := time.Now()
+	res, _, err := index(t, pack, nil, Limits{Timeout: timeout})
 	if err != nil {
 		t.Fatal(err)
 	}
 	err = res.Walk(context.Background(), func(ID, Type, []byte) error {
-		time.Sleep(700 * time.Millisecond)
+		time.Sleep(time.Until(start.Add(timeout)) + 300*time.Millisecond)
 		return nil
 	})
 	if err == nil {
-		t.Errorf("a Walk that ended 400 ms after the deadline returned nil")
+		t.Errorf("a Walk that ended after the deadline returned nil")
 	}
 }
 
 // R5-2b: a Walk STARTED after the deadline, over a pack of no object, returns nil.
 func TestR5WalkAfterDeadlineEmptyPack(t *testing.T) {
-	res, _, err := index(t, buildPack(), nil, Limits{Timeout: 100 * time.Millisecond})
+	// The Timeout must dwarf the time index() takes even under -race on a loaded
+	// runner (100 ms did not: the empty pack itself timed out), and the sleep
+	// is computed from the moment before index() started, so the Walk starts
+	// past the deadline whatever indexing cost.
+	const timeout = 3 * time.Second
+	start := time.Now()
+	res, _, err := index(t, buildPack(), nil, Limits{Timeout: timeout})
 	if err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(300 * time.Millisecond)
+	time.Sleep(time.Until(start.Add(timeout)) + 200*time.Millisecond)
 	if err := res.Walk(context.Background(), func(ID, Type, []byte) error { return nil }); err == nil {
-		t.Errorf("a Walk started 200 ms after the deadline returned nil")
+		t.Errorf("a Walk started after the deadline returned nil")
 	}
 }
 

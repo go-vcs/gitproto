@@ -63,6 +63,10 @@ func (ix *indexer) finish(dir string, read int64, sum ID) (*Result, error) {
 	sort.Slice(order, func(a, b int) bool { return bytes.Compare(ix.ents[order[a]].id[:], ix.ents[order[b]].id[:]) < 0 })
 
 	idx := buildIdx(ix.ents, order, sum)
+	// The idx is written to the quarantine too: it is charged like the pack.
+	if err := ix.b.chargeDisk(int64(len(idx))); err != nil {
+		return nil, err
+	}
 	if err := ix.f.Sync(); err != nil {
 		return nil, err
 	}
