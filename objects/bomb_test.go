@@ -33,8 +33,15 @@ func TestBombObjectSize(t *testing.T) {
 		"tag":    func() error { _, err := DecodeTag(big); return err },
 		"tree":   func() error { _, err := DecodeTree(big); return err },
 	} {
+		// TotalAlloc is process-wide, so one run can carry another
+		// goroutine's allocations; the minimum of several runs is the
+		// refusal's own cost.
 		var err error
-		if n := heapGrowth(func() { err = f() }); !errors.Is(err, ErrLimit) || n > 4<<10 {
+		n := ^uint64(0)
+		for i := 0; i < 7; i++ {
+			n = min(n, heapGrowth(func() { err = f() }))
+		}
+		if !errors.Is(err, ErrLimit) || n > 4<<10 {
 			t.Errorf("%s: err = %v after allocating %d bytes", name, err, n)
 		}
 	}
