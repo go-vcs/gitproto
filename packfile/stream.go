@@ -1,7 +1,6 @@
 package packfile
 
 import (
-	"errors"
 	"hash"
 	"hash/crc32"
 	"io"
@@ -73,8 +72,10 @@ func (s *stream) drain() {
 
 func (s *stream) fill() error {
 	s.flush()
-	if s.err != nil && errors.Is(s.err, ErrLimit) {
-		return s.err // the quarantine is full: read no further
+	if s.err != nil {
+		// The quarantine is full (ErrLimit) or a write to it failed (a full
+		// disk): read no further, the rest of the pack could not be kept.
+		return s.err
 	}
 	s.pos, s.end, s.mark = 0, 0, 0
 	for tries := 0; tries < 100; tries++ {

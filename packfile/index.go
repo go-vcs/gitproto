@@ -34,7 +34,8 @@ type Result struct {
 	Appended int
 	// Types maps every object of the pack to its type.
 	Types map[ID]Type
-	// Links are the references of the pack's objects, for CheckConnectivity.
+	// Links are the references of the pack's objects, collected for a
+	// connectivity check (not yet provided by this package).
 	Links []Link
 	// Bytes is the size of the pack stream that was read.
 	Bytes int64

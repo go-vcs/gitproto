@@ -229,7 +229,8 @@ func detRunOnce(t testing.TB, pack []byte, st Store, lim Limits, sample bool) me
 	oldOpen := openTemp
 	openTemp = func(d, pattern string) (packFile, error) {
 		f, err := oldOpen(d, pattern)
-		if err != nil || pattern != "tmp-pack-*" {
+		// The pack file and the idx are both charged to the quarantine.
+		if err != nil || pattern != "tmp-pack-*" && pattern != "tmp-idx-*" {
 			return f, err
 		}
 		return diskCount{f, &ch}, nil
@@ -288,7 +289,7 @@ func (c *chanCounts) delta(n int) {
 	}
 }
 
-// diskCount counts the bytes written to the quarantine pack file.
+// diskCount counts the bytes written to the quarantine (pack file and idx).
 type diskCount struct {
 	packFile
 	c *chanCounts
@@ -514,7 +515,9 @@ type detShape struct {
 // serve the tests that run the call hundreds of times (every charge refusal
 // injected in turn) and measure nothing, so they need the same SHAPES at a
 // size the race detector runs in seconds. The detector's own tests use the
-// full sizes: its slack is a fixed 1 MiB, so a shape must hold more than that.
+// full sizes: the slack (detSlackFor, 448 KiB above 1 MiB charged, 768 KiB
+// under it) is a floor for uncharged buffers, so a shape must charge more than
+// that for an undercharge to show above it.
 func pick(small bool, full, compact int) int {
 	if small {
 		return compact
