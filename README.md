@@ -313,6 +313,44 @@ target (`FuzzDecodeCommit`, `FuzzDecodeTag`, `FuzzDecodeTree`,
 refusals under `GOMEMLIMIT` in CI. `BenchmarkDecode` reads
 `GITPROTO_BENCH_REPO`.
 
+## On-disk object store: `odb`
+
+Step 2 of [#23](https://github.com/go-vcs/gitproto/issues/23): a read-only
+object database that implements `packfile.Store`, with no `git` binary.
+
+```go
+s, err := odb.Open("/srv/git/x.git/objects", odb.Limits{})
+defer s.Close()
+ty, ok, err := s.Type(ctx, id)        // header only for a loose or packed object
+ty, data, err := s.Read(ctx, id, max) // an absent object wraps packfile.ErrNotFound
+```
+
+It reads loose objects and packs with a version 2 `.idx` (pack version 2 or 3),
+OFS and REF deltas included (a REF base may be loose). Every id is verified for a
+loose object; `Limits.VerifyPacked` recomputes it for packed ones too (SHA-1DC,
+`packfile.ErrCollision`). A pack that appears after `Open` (a `git gc`, a push)
+is found by a rescan on a miss; a malformed pack is an error, never "absent".
+
+Bounds, each refused with `packfile.ErrLimit` and tested: one object
+(`MaxObjectBytes`, 64 MiB), the bytes inflated by one call (`MaxInflateBytes`),
+delta chain depth (`MaxDeltaDepth`, cycles refused as `ErrCorrupt`), the size of
+an idx (`MaxIdxBytes`), the number of packs (`MaxPacks`). An idx is validated in
+full on load (fanout, ordering, offsets inside the pack, the 64-bit table); a
+zlib stream longer or shorter than declared, a bad adler32 and a symlink where an
+object file should be are `ErrCorrupt`.
+
+Refused or ignored, and said so: SHA-256 repositories and a non-sha1
+`extensions.objectformat` (`ErrUnsupported`), `objects/info/alternates` with
+entries (refused), idx version 1 (refused), multi-pack-index and commit-graph
+(ignored, they only speed up lookups), http-alternates (not read).
+
+Tests: git is the oracle (`cat-file --batch-all-objects --batch`) on loose, gc'd,
+repacked with chains 48 deep, REF-delta and mixed repositories, and a pack added
+after `Open`; crafted packs for each refusal, a sparse pack over 2 GiB, zlib
+bombs under a memory limit; fuzz targets `FuzzParseIdx`, `FuzzEntryHeader`,
+`FuzzLooseDecode`, `FuzzPackEntry` with committed corpora. Bibliography opened:
+`gitformat-pack` and `gitrepository-layout` (git-scm.com/docs, read 2026-12-02).
+
 ## Benchmark
 
 See [BENCHMARK.md](BENCHMARK.md).

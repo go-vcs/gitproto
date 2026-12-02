@@ -19,6 +19,9 @@ import (
 // git runs git: in tests only, as the oracle.
 func git(t testing.TB, dir string, args ...string) []byte {
 	t.Helper()
+	if testing.Short() {
+		t.Skip("git oracle tests are skipped in -short mode (the mutation sweep runs -short)")
+	}
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git not installed")
 	}

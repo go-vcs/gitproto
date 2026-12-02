@@ -3,6 +3,7 @@ package odb
 import (
 	"context"
 	"errors"
+	"hash"
 	"io"
 	"io/fs"
 	"os"
@@ -148,13 +149,19 @@ func (s *Store) decodeLoose(ctx context.Context, r io.Reader, id packfile.ID, ma
 	return t, body, nil
 }
 
+// newSHA1 is a variable only so that a test can stand a hash that reports a
+// collision (no real colliding input is committed).
+var newSHA1 = func() hash.Hash { return sha1cd.New() }
+
 // hashObject is the object id of (t, data), computed with SHA-1DC as git is.
 func hashObject(t packfile.Type, data []byte) (packfile.ID, error) {
 	var id packfile.ID
-	h := sha1cd.New()
+	h := newSHA1()
 	h.Write([]byte(t.String() + " " + strconv.Itoa(len(data)) + "\x00"))
 	h.Write(data)
-	sum, collision := h.(sha1cd.CollisionResistantHash).CollisionResistantSum(nil)
+	sum, collision := h.(interface {
+		CollisionResistantSum([]byte) ([]byte, bool)
+	}).CollisionResistantSum(nil)
 	if collision {
 		return id, packfile.ErrCollision
 	}

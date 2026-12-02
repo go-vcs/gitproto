@@ -55,12 +55,13 @@ func parseEntryHeader(b []byte) (entryHeader, error) {
 		if i >= len(b) {
 			return h, corrupt("pack entry header truncated")
 		}
-		if i >= 8 {
-			return h, limitf("pack entry size varint longer than 8 bytes")
-		}
 		c = b[i]
 		i++
-		h.size |= uint64(c&0x7f) << shift
+		part := uint64(c & 0x7f)
+		if shift >= 64 || part<<shift>>shift != part {
+			return h, limitf("pack entry size does not fit 64 bits")
+		}
+		h.size |= part << shift
 		shift += 7
 	}
 	switch h.kind {
