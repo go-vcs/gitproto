@@ -1,0 +1,303 @@
+package odb
+
+import (
+	"context"
+	"io"
+	"os"
+
+	"github.com/go-vcs/gitproto/packfile"
+)
+
+// pack is one opened pack/idx pair.
+type pack struct {
+	name string
+	f    *os.File
+	size int64
+	idx  *idx
+}
+
+// end is where the entries stop: the 20-byte checksum follows.
+func (p *pack) end() int64 { return p.size - packTrailer }
+
+const (
+	kindOfsDelta = 6
+	kindRefDelta = 7
+	// maxEntryHeader: an 8-byte size varint, then a 10-byte OFS offset or a
+	// 20-byte base name.
+	maxEntryHeader = 8 + 20
+)
+
+// entryHeader is a decoded pack entry header (gitformat-pack, "Pack entry
+// header"): the type, the size of the inflated data (for a delta, of the delta
+// itself), and, for a delta, where its base is.
+type entryHeader struct {
+	kind int
+	size uint64
+	n    int         // header length in bytes
+	rel  uint64      // OFS_DELTA: distance back to the base entry
+	base packfile.ID // REF_DELTA: the base object
+}
+
+// parseEntryHeader decodes the header at the start of b. Types 0 and 5, a size
+// varint longer than 8 bytes (2^60), and an OFS_DELTA offset that overflows are
+// refused.
+func parseEntryHeader(b []byte) (entryHeader, error) {
+	var h entryHeader
+	if len(b) == 0 {
+		return h, corrupt("pack entry header truncated")
+	}
+	c := b[0]
+	h.kind = int(c>>4) & 7
+	h.size = uint64(c & 15)
+	shift := uint(4)
+	i := 1
+	for c&0x80 != 0 {
+		if i >= len(b) {
+			return h, corrupt("pack entry header truncated")
+		}
+		if i >= 8 {
+			return h, limitf("pack entry size varint longer than 8 bytes")
+		}
+		c = b[i]
+		i++
+		h.size |= uint64(c&0x7f) << shift
+		shift += 7
+	}
+	switch h.kind {
+	case int(packfile.Commit), int(packfile.Tree), int(packfile.Blob), int(packfile.Tag):
+	case kindOfsDelta:
+		// off = c & 127; while c & 128 { off += 1; c = next; off = off<<7 + c&127 }
+		if i >= len(b) {
+			return h, corrupt("pack entry header truncated")
+		}
+		c = b[i]
+		i++
+		off := uint64(c & 0x7f)
+		for c&0x80 != 0 {
+			if i >= len(b) {
+				return h, corrupt("pack entry header truncated")
+			}
+			if off >= 1<<56 {
+				return h, corrupt("OFS_DELTA offset overflows")
+			}
+			off++
+			c = b[i]
+			i++
+			off = off<<7 | uint64(c&0x7f)
+		}
+		h.rel = off
+	case kindRefDelta:
+		if len(b)-i < 20 {
+			return h, corrupt("pack entry header truncated")
+		}
+		copy(h.base[:], b[i:])
+		i += 20
+	default:
+		return h, corrupt("pack entry has invalid type %d", h.kind)
+	}
+	h.n = i
+	return h, nil
+}
+
+// readHeader reads and decodes the entry header at off.
+func (p *pack) readHeader(off int64) (entryHeader, error) {
+	var buf [maxEntryHeader]byte
+	n := int64(len(buf))
+	if rest := p.end() - off; rest < n {
+		n = rest
+	}
+	if n <= 0 {
+		return entryHeader{}, corrupt("pack %s: entry at %d is outside the pack", p.name, off)
+	}
+	got, err := p.f.ReadAt(buf[:n], off)
+	if int64(got) < n {
+		if err == nil || err == io.EOF {
+			err = io.ErrUnexpectedEOF
+		}
+		return entryHeader{}, err
+	}
+	return parseEntryHeader(buf[:n])
+}
+
+// step is one entry on a delta chain.
+type step struct {
+	p   *pack
+	off int64
+	h   entryHeader
+}
+
+type visitKey struct {
+	p   *pack
+	off int64
+}
+
+// chain is the entries from an object down to its base. The last step is
+// packed base when baseLoose is false; otherwise the base is the loose object
+// baseID (a REF_DELTA whose base lives outside every pack).
+type chain struct {
+	steps     []step
+	baseLoose bool
+	baseID    packfile.ID
+}
+
+// walk follows OFS_DELTA and REF_DELTA entries from (p, off) to the base,
+// reading headers only. It refuses a chain deeper than MaxDeltaDepth, and a
+// base that was already visited (a cycle: possible through REF_DELTA, since an
+// OFS_DELTA base is always strictly earlier in the file).
+func (s *Store) walk(ctx context.Context, p *pack, off int64) (chain, error) {
+	var c chain
+	var seen map[visitKey]struct{}
+	for {
+		if err := ctx.Err(); err != nil {
+			return c, err
+		}
+		if len(c.steps) > s.lim.MaxDeltaDepth {
+			return c, limitf("delta chain deeper than %d", s.lim.MaxDeltaDepth)
+		}
+		k := visitKey{p, off}
+		if len(c.steps) >= 16 && seen == nil {
+			seen = make(map[visitKey]struct{}, 32)
+			for _, st := range c.steps {
+				seen[visitKey{st.p, st.off}] = struct{}{}
+			}
+		}
+		if seen != nil {
+			if _, dup := seen[k]; dup {
+				return c, corrupt("delta chain loops back to %d in pack %s", off, p.name)
+			}
+			seen[k] = struct{}{}
+		} else {
+			for _, st := range c.steps {
+				if st.p == p && st.off == off {
+					return c, corrupt("delta chain loops back to %d in pack %s", off, p.name)
+				}
+			}
+		}
+		h, err := p.readHeader(off)
+		if err != nil {
+			return c, err
+		}
+		c.steps = append(c.steps, step{p, off, h})
+		switch h.kind {
+		case kindOfsDelta:
+			if h.rel == 0 || h.rel > uint64(off-packHeader) {
+				return c, corrupt("OFS_DELTA at %d points %d bytes back, outside the pack", off, h.rel)
+			}
+			off -= int64(h.rel)
+		case kindRefDelta:
+			bp, bo, ok := s.findPacked(h.base)
+			if !ok {
+				c.baseLoose, c.baseID = true, h.base
+				return c, nil
+			}
+			p, off = bp, bo
+		default:
+			return c, nil
+		}
+	}
+}
+
+// inflateAt inflates the zlib data of the entry (declared size want, at most
+// bound) and charges the budget.
+func (s *Store) inflateAt(ctx context.Context, st step, bound uint64, b *budget) ([]byte, error) {
+	if st.h.size > bound {
+		return nil, limitf("pack entry at %d declares %d bytes, bound is %d", st.off, st.h.size, bound)
+	}
+	if err := b.take(st.h.size); err != nil {
+		return nil, err
+	}
+	start := st.off + int64(st.h.n)
+	in, err := newInflater(io.NewSectionReader(st.p.f, start, st.p.end()-start))
+	if err != nil {
+		return nil, err
+	}
+	defer in.release()
+	return readExact(ctx, in.zr, nil, st.h.size)
+}
+
+// readPacked reconstructs the object at (p, off).
+func (s *Store) readPacked(ctx context.Context, p *pack, off int64, max int, b *budget) (packfile.Type, []byte, error) {
+	c, err := s.walk(ctx, p, off)
+	if err != nil {
+		return 0, nil, err
+	}
+	deltas := c.steps
+	var t packfile.Type
+	var cur []byte
+	if c.baseLoose {
+		t, cur, err = s.readLooseBase(ctx, c.baseID, b)
+		if err != nil {
+			return 0, nil, err
+		}
+	} else {
+		base := c.steps[len(c.steps)-1]
+		deltas = c.steps[:len(c.steps)-1]
+		t = packfile.Type(base.h.kind)
+		bound := uint64(s.lim.MaxObjectBytes)
+		if len(deltas) == 0 && uint64(max) < bound {
+			bound = uint64(max)
+		}
+		cur, err = s.inflateAt(ctx, base, bound, b)
+		if err != nil {
+			return 0, nil, err
+		}
+	}
+	deltaBound := uint64(s.lim.MaxObjectBytes) + uint64(s.lim.MaxObjectBytes)/64 + 32
+	for i := len(deltas) - 1; i >= 0; i-- {
+		if err := ctx.Err(); err != nil {
+			return 0, nil, err
+		}
+		d, err := s.inflateAt(ctx, deltas[i], deltaBound, b)
+		if err != nil {
+			return 0, nil, err
+		}
+		lim := s.lim.MaxObjectBytes
+		if i == 0 && max < lim {
+			lim = max
+		}
+		cur, err = packfile.ApplyDelta(cur, d, lim)
+		if err != nil {
+			return 0, nil, err
+		}
+		if err := b.take(uint64(len(cur))); err != nil {
+			return 0, nil, err
+		}
+	}
+	return t, cur, nil
+}
+
+// typeOfPacked is the type of the object at (p, off): the type of the base of
+// its chain, found from headers alone.
+func (s *Store) typeOfPacked(ctx context.Context, p *pack, off int64) (packfile.Type, error) {
+	c, err := s.walk(ctx, p, off)
+	if err != nil {
+		return 0, err
+	}
+	if c.baseLoose {
+		t, _, ok, err := s.readLoose(ctx, c.baseID, 0, nil, true)
+		if err != nil {
+			return 0, err
+		}
+		if !ok {
+			return 0, missingBase(c.baseID)
+		}
+		return t, nil
+	}
+	return packfile.Type(c.steps[len(c.steps)-1].h.kind), nil
+}
+
+func missingBase(id packfile.ID) error {
+	return wrapf(packfile.ErrMissingBase, "delta base %s is in no pack and not loose", id)
+}
+
+// readLooseBase reads a REF_DELTA base that is a loose object.
+func (s *Store) readLooseBase(ctx context.Context, id packfile.ID, b *budget) (packfile.Type, []byte, error) {
+	t, data, ok, err := s.readLoose(ctx, id, s.lim.MaxObjectBytes, b, false)
+	if err != nil {
+		return 0, nil, err
+	}
+	if !ok {
+		return 0, nil, missingBase(id)
+	}
+	return t, data, nil
+}
