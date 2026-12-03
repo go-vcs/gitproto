@@ -338,3 +338,109 @@ func TestReadRacingCloseReturnsErrClosed(t *testing.T) {
 		t.Errorf("mapClosed on an open store: %v", got)
 	}
 }
+
+// settledWithBadPack opens a store, then plants a corrupt pack pair and makes
+// the directory look settled; one miss remembers the bad pair. It returns the
+// listing counter, which the caller reads.
+func settledWithBadPack(t *testing.T) (s *Store, bad string, lists *int) {
+	t.Helper()
+	dir := newObjects(t)
+	s = mustOpen(t, dir, Limits{})
+	bad = filepath.Join(dir, "pack", "pack-zzbad")
+	pack := append([]byte("PACK\x00\x00\x00\x02"), make([]byte, 24)...)
+	idx := append([]byte("\xfftOc\x00\x00\x00\x02"), make([]byte, 92)...)
+	if err := os.WriteFile(bad+".pack", pack, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bad+".idx", idx, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	settle(t, dir)
+	n := 0
+	lists = &n
+	prev := listed
+	listed = func() { n++ }
+	t.Cleanup(func() { listed = prev })
+	if _, _, err := s.Read(context.Background(), packfile.ID{0xc0}, 10); !errors.Is(err, packfile.ErrCorrupt) {
+		t.Fatalf("first miss: %v", err)
+	}
+	if _, _, err := s.Read(context.Background(), packfile.ID{0xc1}, 10); !errors.Is(err, packfile.ErrCorrupt) || n != 1 {
+		t.Fatalf("second miss: %v after %d listings, want a skip after 1", err, n)
+	}
+	return s, bad, lists
+}
+
+func settle(t *testing.T, dir string) {
+	t.Helper()
+	old := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(filepath.Join(dir, "pack"), old, old); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Each of the bad pack's two files, changed or removed alone, must bring the
+// listing back although the directory's own mtime did not move.
+func TestBadPackFilesAreEachWatched(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		do   func(t *testing.T, bad string)
+	}{
+		{"pack grows", func(t *testing.T, bad string) {
+			f, err := os.OpenFile(bad+".pack", os.O_APPEND|os.O_WRONLY, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.Write([]byte{1})
+			f.Close()
+		}},
+		{"idx grows", func(t *testing.T, bad string) {
+			f, err := os.OpenFile(bad+".idx", os.O_APPEND|os.O_WRONLY, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.Write([]byte{1})
+			f.Close()
+		}},
+		{"pack removed", func(t *testing.T, bad string) { os.Remove(bad + ".pack") }},
+		{"idx removed", func(t *testing.T, bad string) { os.Remove(bad + ".idx") }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s, bad, lists := settledWithBadPack(t)
+			c.do(t, bad)
+			settle(t, filepath.Dir(filepath.Dir(bad)))
+			before := *lists
+			s.Read(context.Background(), packfile.ID{0xc2}, 10)
+			if *lists != before+1 {
+				t.Errorf("%s: %d listings after the change, want %d", c.name, *lists-before, 1)
+			}
+		})
+	}
+}
+
+// listPacks must return a read error, not an empty list that reads as absence.
+func TestListPacksReadError(t *testing.T) {
+	dir := newObjects(t)
+	s := mustOpen(t, dir, Limits{})
+	d, err := os.Open(filepath.Join(dir, "pack"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.Close()
+	if names, err := s.listPacks(d); err == nil {
+		t.Errorf("a closed directory listed as %v with no error", names)
+	}
+}
+
+// A call on a closed store answers ErrClosed before it looks at its context.
+func TestClosedStoreAnswersBeforeContext(t *testing.T) {
+	s := mustOpen(t, newObjects(t), Limits{})
+	s.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, _, err := s.Read(ctx, packfile.ID{1}, 10); !errors.Is(err, ErrClosed) {
+		t.Errorf("Read: %v, want ErrClosed", err)
+	}
+	if _, _, err := s.Type(ctx, packfile.ID{1}); !errors.Is(err, ErrClosed) {
+		t.Errorf("Type: %v, want ErrClosed", err)
+	}
+}
