@@ -148,9 +148,14 @@ const (
 	// timestamp granularity, so an unchanged settled directory need not be
 	// listed again.
 	settleWindow = 2 * time.Second
-	// maxPackDirEntries bounds the entries read from objects/pack.
-	maxPackDirEntries = 1 << 16
 )
+
+// maxPackDirEntries bounds the entries read from objects/pack. A variable so a
+// test can lower it.
+var maxPackDirEntries = 1 << 16
+
+// listed is a test seam, called at each listing of objects/pack.
+var listed = func() {}
 
 // Store is an object store over one objects directory. It is safe for
 // concurrent use.
@@ -245,7 +250,7 @@ const maxSmallFile = 1 << 20
 
 // readSmall reads at most maxSmallFile bytes from a regular file f.
 func readSmall(f *os.File, name string) ([]byte, error) {
-	b, err := io.ReadAll(io.LimitReader(f, maxSmallFile+1))
+	b, err := sys.readAll(io.LimitReader(f, maxSmallFile+1), 512)
 	if err != nil {
 		return nil, err
 	}
@@ -381,6 +386,7 @@ func sameStat(a, b fs.FileInfo) bool {
 
 // listPacks returns the base names (pack-xxx) of the idx files in objects/pack.
 func (s *Store) listPacks() ([]string, error) {
+	listed()
 	d, err := s.root.Open("pack")
 	if err != nil {
 		return nil, err

@@ -48,6 +48,31 @@ func TestFifoNeverBlocks(t *testing.T) {
 	}
 }
 
+func TestUnreadableDirectories(t *testing.T) {
+	notRoot(t)
+	// An objects directory that cannot be opened.
+	dir := newObjects(t)
+	if err := os.Chmod(dir, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(dir, 0o755) })
+	if s, err := Open(dir, Limits{}); err == nil {
+		s.Close()
+		t.Error("an unreadable objects directory was opened")
+	}
+	os.Chmod(dir, 0o755)
+	// An objects/pack that cannot be listed.
+	pd := filepath.Join(dir, "pack")
+	if err := os.Chmod(pd, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(pd, 0o755) })
+	if s, err := Open(dir, Limits{}); err == nil {
+		s.Close()
+		t.Error("an unreadable objects/pack was opened")
+	}
+}
+
 func TestSymlinksAreRefused(t *testing.T) {
 	outside := t.TempDir()
 	body := []byte("outside the objects directory")

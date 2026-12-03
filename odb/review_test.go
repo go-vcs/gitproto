@@ -243,9 +243,8 @@ func TestEmptyBlockStreamsHonourContextAndBound(t *testing.T) {
 		if _, _, err := s.Type(context.Background(), id); err == nil {
 			t.Error("loose Type: accepted")
 		}
-		if _, _, err := s.Type(newCancelAfter(4), id); err == nil {
-			t.Error("loose Type, canceled: accepted")
-		}
+		_, _, err := s.Type(newCancelAfter(4), id)
+		wantMsg(t, "loose Type, canceled", err, context.Canceled)
 	})
 
 	// Loose, header then empty blocks: the compressed bound ends it.
@@ -283,7 +282,7 @@ func TestEmptyBlockStreamsHonourContextAndBound(t *testing.T) {
 	ps := mustOpen(t, pd, Limits{})
 	within(t, "packed Read", 10*time.Second, func() {
 		_, _, err := ps.Read(context.Background(), pid, 5<<20)
-		wantMsg(t, "packed bound", err, nil)
+		wantMsg(t, "packed bound", err, packfile.ErrLimit, "compressed stream")
 		_, _, err = ps.Read(newCancelAfter(6), pid, 5<<20)
 		wantMsg(t, "packed cancel", err, context.Canceled)
 	})
