@@ -278,7 +278,7 @@ func (s *Store) rescan() (bool, error) {
 }
 
 func (s *Store) openPack(base string) (*pack, error) {
-	pf, err := os.Open(base + ".pack")
+	pf, err := sys.open(base + ".pack")
 	if err != nil {
 		return nil, err
 	}
@@ -288,7 +288,7 @@ func (s *Store) openPack(base string) (*pack, error) {
 			pf.Close()
 		}
 	}()
-	fi, err := pf.Stat()
+	fi, err := sys.stat(pf)
 	if err != nil {
 		return nil, err
 	}
@@ -297,23 +297,23 @@ func (s *Store) openPack(base string) (*pack, error) {
 		return nil, corrupt("pack %s is not a regular file of at least %d bytes", name, packHeader+packTrailer)
 	}
 	var hdr [packHeader]byte
-	if _, err := pf.ReadAt(hdr[:], 0); err != nil {
+	if _, err := sys.readAt(pf, hdr[:], 0); err != nil {
 		return nil, err
 	}
 	if string(hdr[:4]) != "PACK" || hdr[4] != 0 || hdr[5] != 0 || hdr[6] != 0 || hdr[7] != 2 && hdr[7] != 3 {
 		return nil, corrupt("pack %s has a bad header", name)
 	}
 	var sum [packTrailer]byte
-	if _, err := pf.ReadAt(sum[:], fi.Size()-packTrailer); err != nil {
+	if _, err := sys.readAt(pf, sum[:], fi.Size()-packTrailer); err != nil {
 		return nil, err
 	}
 
-	xf, err := os.Open(base + ".idx")
+	xf, err := sys.open(base + ".idx")
 	if err != nil {
 		return nil, err
 	}
 	defer xf.Close()
-	xi, err := xf.Stat()
+	xi, err := sys.stat(xf)
 	if err != nil {
 		return nil, err
 	}
@@ -323,7 +323,7 @@ func (s *Store) openPack(base string) (*pack, error) {
 	if xi.Size() > s.lim.MaxIdxBytes {
 		return nil, limitf("idx of pack %s is %d bytes, bound is %d", name, xi.Size(), s.lim.MaxIdxBytes)
 	}
-	data, err := io.ReadAll(io.LimitReader(xf, s.lim.MaxIdxBytes+1))
+	data, err := sys.readAll(io.LimitReader(xf, s.lim.MaxIdxBytes+1))
 	if err != nil {
 		return nil, err
 	}

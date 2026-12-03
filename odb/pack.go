@@ -110,7 +110,7 @@ func (p *pack) readHeader(off int64) (entryHeader, error) {
 	if n <= 0 {
 		return entryHeader{}, corrupt("pack %s: entry at %d is outside the pack", p.name, off)
 	}
-	got, err := p.f.ReadAt(buf[:n], off)
+	got, err := sys.readAt(p.f, buf[:n], off)
 	if int64(got) < n {
 		if err == nil || err == io.EOF {
 			err = io.ErrUnexpectedEOF

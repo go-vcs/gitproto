@@ -38,7 +38,7 @@ func (s *Store) openLoose(id packfile.ID) (*os.File, error) {
 	if !fi.Mode().IsRegular() {
 		return nil, corrupt("loose object %s is not a regular file (%v)", id, fi.Mode().Type())
 	}
-	f, err := os.Open(p)
+	f, err := sys.open(p)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil, nil
