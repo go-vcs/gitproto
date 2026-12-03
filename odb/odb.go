@@ -85,10 +85,12 @@ type Limits struct {
 	// payloads together (default 4 x MaxObjectBytes).
 	MaxInflateBytes int64
 	// MaxDeltaWork bounds the bytes one call materialises by applying deltas,
-	// the sum of the size of every intermediate result (default 64 x
-	// MaxObjectBytes: git's default depth is 50, so a chain of 50 objects of the
-	// largest size still fits). It is what stops a chain of tiny deltas over one
-	// big base from making a call copy depth x size bytes.
+	// the sum of the size of every intermediate result (default 256 x
+	// MaxObjectBytes, about 16 GiB with the default MaxObjectBytes: a chain of
+	// 250 objects of the largest size still fits). It is what stops a chain of
+	// tiny deltas over one big base from making a call copy depth x size bytes,
+	// but one Read may still copy that much: a server should lower it or give
+	// each call a context deadline.
 	MaxDeltaWork int64
 	// MaxDeltaDepth bounds a delta chain (default 4095, git's own maximum
 	// pack depth; its default is 50).
