@@ -33,9 +33,7 @@ func inBombChild(t *testing.T) bool {
 	// the bombs run side by side, after the serial tests (the detector's heap
 	// readings among them) have finished.
 	t.Parallel()
-	cmd := exec.Command(os.Args[0], "-test.run=^"+t.Name()+"$", "-test.count=1", "-test.v")
-	cmd.Env = append(os.Environ(), bombChild+"=1", "GOMEMLIMIT=192MiB")
-	out, err := cmd.CombinedOutput()
+	out, err := bombChildCmd(t).CombinedOutput()
 	if err != nil {
 		t.Fatalf("child failed: %v\n%s", err, out)
 	}
@@ -43,6 +41,71 @@ func inBombChild(t *testing.T) bool {
 		t.Fatalf("child did not run the test:\n%s", out)
 	}
 	return false
+}
+
+// bombChildTimeout bounds one bomb child on its own clock. A bomb refuses in
+// milliseconds; a child that outlives this is looping (a mutant did, and with
+// its parent killed it spun for four days as an orphan, 2026-11-29 to 12-03).
+const bombChildTimeout = 5 * time.Minute
+
+// bombChildCmd re-runs t alone in a child process. The child carries its own
+// -test.timeout, so it panics and exits even when nothing is left to kill it
+// (parent SIGKILLed, PPID 1); the context kills it when the parent test ends.
+func bombChildCmd(t *testing.T) *exec.Cmd {
+	t.Helper()
+	timeout := bombChildTimeout
+	if d, ok := t.Deadline(); ok && time.Until(d) < timeout {
+		timeout = max(time.Until(d), time.Second)
+	}
+	cmd := exec.CommandContext(t.Context(), os.Args[0], bombChildArgs(t.Name(), timeout)...)
+	cmd.WaitDelay = 5 * time.Second
+	cmd.Env = append(os.Environ(), bombChild+"=1", "GOMEMLIMIT=192MiB")
+	return cmd
+}
+
+func bombChildArgs(name string, timeout time.Duration) []string {
+	return []string{"-test.run=^" + name + "$", "-test.count=1", "-test.v", "-test.timeout=" + timeout.String()}
+}
+
+const bombSpin = "GITPROTO_BOMB_SPIN"
+
+// TestBombChildSpins stands for a bomb whose bound is gone: it never returns.
+// It runs only as the child of TestBombChildEndsOnItsOwn.
+func TestBombChildSpins(t *testing.T) {
+	if os.Getenv(bombSpin) != "1" {
+		t.Skip("the child of TestBombChildEndsOnItsOwn")
+	}
+	for {
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// TestBombChildEndsOnItsOwn starts a looping child with the arguments every
+// bomb child gets and no context, as an orphan has nobody to kill it: the
+// child must end by itself, well before the watchdog.
+func TestBombChildEndsOnItsOwn(t *testing.T) {
+	if os.Getenv(bombChild) == "1" || os.Getenv(bombSpin) == "1" {
+		t.Skip("parent only")
+	}
+	cmd := exec.Command(os.Args[0], bombChildArgs("TestBombChildSpins", 2*time.Second)...)
+	cmd.Env = append(os.Environ(), bombSpin+"=1")
+	var out bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &out
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	select {
+	case err := <-done:
+		if err == nil || !bytes.Contains(out.Bytes(), []byte("test timed out after 2s")) {
+			t.Fatalf("child ended with %v, want its own timeout:\n%s", err, out.Bytes())
+		}
+	case <-time.After(60 * time.Second):
+		cmd.Process.Kill()
+		<-done
+		t.Fatal("a looping bomb child outlived 60s with nobody to kill it")
+	}
 }
 
 func TestBombZlibInflatesBeyondDeclaredSize(t *testing.T) {
