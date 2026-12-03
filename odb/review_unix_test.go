@@ -4,6 +4,8 @@ package odb
 
 import (
 	"context"
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -67,9 +69,12 @@ func TestUnreadableDirectories(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { os.Chmod(pd, 0o755) })
-	if s, err := Open(dir, Limits{}); err == nil {
+	s, err := Open(dir, Limits{})
+	if err == nil {
 		s.Close()
 		t.Error("an unreadable objects/pack was opened")
+	} else if !errors.Is(err, fs.ErrPermission) {
+		t.Errorf("an unreadable objects/pack gave %v, want the permission error itself", err)
 	}
 }
 
