@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
@@ -206,5 +207,134 @@ func TestSettledDirectoryIsListedOnce(t *testing.T) {
 	}
 	if lists != 4 {
 		t.Errorf("a fresh directory was listed %d times, want 4", lists)
+	}
+}
+
+// One remembered bad pack must not switch the settled-directory skip off: the
+// misses that follow cost two Lstat calls, not a listing.
+func TestBadPackKeepsSettledDirectorySkip(t *testing.T) {
+	dir := newObjects(t)
+	s := mustOpen(t, dir, Limits{})
+	bad := filepath.Join(dir, "pack", "pack-zzbad")
+	pack := append([]byte("PACK\x00\x00\x00\x02"), make([]byte, 24)...)
+	idx := append([]byte("\xfftOc\x00\x00\x00\x02"), make([]byte, 92)...)
+	if err := os.WriteFile(bad+".pack", pack, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bad+".idx", idx, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(filepath.Join(dir, "pack"), old, old); err != nil {
+		t.Fatal(err)
+	}
+	lists := 0
+	prev := listed
+	listed = func() { lists++ }
+	t.Cleanup(func() { listed = prev })
+	for i := 0; i < 6; i++ {
+		_, _, err := s.Read(context.Background(), packfile.ID{0xb1, byte(i)}, 10)
+		wantMsg(t, "miss next to a bad pack", err, packfile.ErrCorrupt)
+	}
+	// The first miss lists (the directory changed since Open); the rest skip.
+	if lists != 1 {
+		t.Errorf("a settled directory with one bad pack was listed %d times, want 1", lists)
+	}
+	// The bad pack changes in place: the directory mtime does not move, the
+	// pack's stat does, so the next miss must look again.
+	if err := os.WriteFile(bad+".idx", append(idx, 0), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(filepath.Join(dir, "pack"), old, old); err != nil {
+		t.Fatal(err)
+	}
+	s.Read(context.Background(), packfile.ID{0xb2}, 10)
+	if lists != 2 {
+		t.Errorf("a bad pack that changed did not trigger a listing: %d, want 2", lists)
+	}
+	// The bad pack is removed: the miss is a plain absence again.
+	os.Remove(bad + ".pack")
+	os.Remove(bad + ".idx")
+	os.Chtimes(filepath.Join(dir, "pack"), old, old)
+	if _, _, err := s.Read(context.Background(), packfile.ID{0xb3}, 10); !errors.Is(err, packfile.ErrNotFound) {
+		t.Errorf("after the bad pack went away: %v, want ErrNotFound", err)
+	}
+}
+
+func TestDefaultLimitsAreDerivedAndBounded(t *testing.T) {
+	l, err := Limits{}.withDefaults()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if l.MaxDeltaWork != 256*int64(l.MaxObjectBytes) {
+		t.Errorf("MaxDeltaWork %d, want 256 x MaxObjectBytes (a depth-250 chain)", l.MaxDeltaWork)
+	}
+	if l.MaxIdxTotalBytes != 2*l.MaxIdxBytes {
+		t.Errorf("MaxIdxTotalBytes %d, want twice MaxIdxBytes", l.MaxIdxTotalBytes)
+	}
+	if _, err := (Limits{MaxIdxBytes: maxIdxCeiling() + 1}).withDefaults(); err == nil {
+		t.Error("a MaxIdxBytes above the ceiling was accepted")
+	}
+	if _, err := (Limits{MaxIdxBytes: maxIdxCeiling()}).withDefaults(); err != nil {
+		t.Errorf("a MaxIdxBytes at the ceiling was refused: %v", err)
+	}
+	if _, err := (Limits{MaxIdxBytes: math.MaxInt64}).withDefaults(); err == nil {
+		t.Error("MaxIdxBytes = MaxInt64 was accepted")
+	}
+	prev := intBits
+	intBits = 32
+	t.Cleanup(func() { intBits = prev })
+	l, err = Limits{}.withDefaults()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if l.MaxIdxBytes != 1<<27 || l.MaxIdxTotalBytes != 1<<28 {
+		t.Errorf("32-bit defaults %d / %d, want 128 MiB / 256 MiB", l.MaxIdxBytes, l.MaxIdxTotalBytes)
+	}
+	if _, err := (Limits{MaxIdxBytes: math.MaxInt32}).withDefaults(); err == nil {
+		t.Error("32-bit: a MaxIdxBytes of 2^31-1 (size+1 overflows an int) was accepted")
+	}
+	if _, err := (Limits{MaxIdxBytes: math.MaxInt32 - 1}).withDefaults(); err != nil {
+		t.Errorf("32-bit: the largest allowed MaxIdxBytes was refused: %v", err)
+	}
+}
+
+func TestHugeIdxTotalDoesNotOverflow(t *testing.T) {
+	dir := newObjects(t)
+	for i := 0; i < 2; i++ {
+		p, _ := blobPack("huge " + itoa(i))
+		p.install(t, dir)
+	}
+	s, err := Open(dir, Limits{MaxIdxTotalBytes: math.MaxInt64})
+	if err != nil {
+		t.Fatalf("a limit of MaxInt64: %v", err)
+	}
+	s.Close()
+}
+
+// A Read that races Close gets ErrClosed, not the file system's own error.
+func TestReadRacingCloseReturnsErrClosed(t *testing.T) {
+	dir := newObjects(t)
+	body := []byte("loose object")
+	id := oid(packfile.Blob, body)
+	writeLoose(t, dir, id, looseRaw("blob", body))
+	s := mustOpen(t, dir, Limits{})
+	prev := sys.open
+	t.Cleanup(func() { sys.open = prev })
+	sys.open = func(root *os.Root, name string) (*os.File, error) {
+		s.Close() // the close lands between the Lstat and the open
+		return nil, &fs.PathError{Op: "openat", Path: name, Err: fs.ErrClosed}
+	}
+	if _, _, err := s.Read(context.Background(), id, 100); !errors.Is(err, ErrClosed) {
+		t.Errorf("Read racing Close: %v, want ErrClosed", err)
+	}
+	if _, _, err := s.Type(context.Background(), id); !errors.Is(err, ErrClosed) {
+		t.Errorf("Type racing Close: %v, want ErrClosed", err)
+	}
+	// An already-closed error on a store that is NOT closed is left alone.
+	sys.open = prev
+	open :=mustOpen(t, newObjects(t), Limits{})
+	if got := open.mapClosed(fs.ErrClosed); !errors.Is(got, fs.ErrClosed) || errors.Is(got, ErrClosed) {
+		t.Errorf("mapClosed on an open store: %v", got)
 	}
 }

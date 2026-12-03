@@ -24,9 +24,18 @@ func mkfifo(t *testing.T, path string) {
 
 func TestFifoNeverBlocks(t *testing.T) {
 	good, _ := blobPack("good")
-	for _, c := range []string{"pack", "idx", "config"} {
+	for _, c := range []string{"pack", "idx", "config", "packdir", "packdirlink"} {
 		dir := newObjects(t)
 		switch c {
+		case "packdir":
+			os.Remove(filepath.Join(dir, "pack"))
+			mkfifo(t, filepath.Join(dir, "pack"))
+		case "packdirlink":
+			os.Remove(filepath.Join(dir, "pack"))
+			mkfifo(t, filepath.Join(dir, "fifo"))
+			if err := os.Symlink("fifo", filepath.Join(dir, "pack")); err != nil {
+				t.Skipf("symlink: %v", err)
+			}
 		case "pack":
 			mkfifo(t, filepath.Join(dir, "pack", "pack-f.pack"))
 			os.WriteFile(filepath.Join(dir, "pack", "pack-f.idx"), make([]byte, 64), 0o644)
@@ -48,6 +57,32 @@ func TestFifoNeverBlocks(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A FIFO put in place of objects/pack after Open must not hang the misses that
+// rescan it, nor the ones queued behind them on the store's mutex.
+func TestFifoAsPackDirectoryAfterOpenNeverBlocks(t *testing.T) {
+	dir := newObjects(t)
+	s := mustOpen(t, dir, Limits{})
+	if err := os.Remove(filepath.Join(dir, "pack")); err != nil {
+		t.Fatal(err)
+	}
+	mkfifo(t, filepath.Join(dir, "pack"))
+	within(t, "misses", 10*time.Second, func() {
+		done := make(chan error, 4)
+		for i := 0; i < 4; i++ {
+			go func(i int) {
+				_, _, err := s.Read(context.Background(), packfile.ID{0xf1, byte(i)}, 10)
+				done <- err
+			}(i)
+		}
+		for i := 0; i < 4; i++ {
+			err := <-done
+			if err == nil || errors.Is(err, packfile.ErrNotFound) {
+				t.Errorf("miss next to a FIFO objects/pack: %v, want a refusal", err)
+			}
+		}
+	})
 }
 
 func TestUnreadableDirectories(t *testing.T) {

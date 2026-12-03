@@ -49,9 +49,11 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -109,6 +111,18 @@ type Limits struct {
 	TrustPackIndex bool
 }
 
+// intBits is the width of int, a variable so a test can take the 32-bit path.
+var intBits = strconv.IntSize
+
+// maxIdxCeiling is the largest MaxIdxBytes accepted: one byte under what a
+// slice can hold on 32 bits, 1 EiB on 64 (so that 2x it and +1 cannot overflow).
+func maxIdxCeiling() int64 {
+	if intBits == 32 {
+		return math.MaxInt32 - 1
+	}
+	return 1 << 60
+}
+
 func (l Limits) withDefaults() (Limits, error) {
 	if l.MaxObjectBytes < 0 || l.MaxInflateBytes < 0 || l.MaxDeltaWork < 0 || l.MaxDeltaDepth < 0 ||
 		l.MaxIdxBytes < 0 || l.MaxIdxTotalBytes < 0 || l.MaxPacks < 0 {
@@ -124,16 +138,29 @@ func (l Limits) withDefaults() (Limits, error) {
 		l.MaxInflateBytes = 4 * int64(l.MaxObjectBytes)
 	}
 	if l.MaxDeltaWork == 0 {
-		l.MaxDeltaWork = 64 * int64(l.MaxObjectBytes)
+		// 256 = git's own ceiling on a chain it writes (pack-objects --depth
+		// is at most 4095, in practice 50, and 250 for the old gc
+		// --aggressive): a chain of that depth over an object of the largest
+		// size allowed is read with the defaults.
+		l.MaxDeltaWork = 256 * int64(l.MaxObjectBytes)
 	}
 	if l.MaxDeltaDepth == 0 {
 		l.MaxDeltaDepth = 4095
 	}
+	// An idx is read into one slice, so its bound must fit the address space,
+	// with the byte that detects a file that grew, and the sums below must not
+	// overflow.
 	if l.MaxIdxBytes == 0 {
 		l.MaxIdxBytes = 1 << 30
+		if intBits == 32 {
+			l.MaxIdxBytes = 1 << 27
+		}
+	}
+	if l.MaxIdxBytes > maxIdxCeiling() {
+		return l, errors.New("odb: MaxIdxBytes does not fit the address space")
 	}
 	if l.MaxIdxTotalBytes == 0 {
-		l.MaxIdxTotalBytes = 2 * l.MaxIdxBytes
+		l.MaxIdxTotalBytes = 2 * l.MaxIdxBytes // cannot overflow: the ceiling is 2^60
 	}
 	if l.MaxPacks == 0 {
 		l.MaxPacks = 1024
@@ -187,6 +214,7 @@ type badPack struct {
 type dirSig struct {
 	fi      fs.FileInfo
 	settled bool
+	err     error // the remembered bad pack's error, when that is all the scan found
 }
 
 var _ packfile.Store = (*Store)(nil)
@@ -385,13 +413,8 @@ func sameStat(a, b fs.FileInfo) bool {
 }
 
 // listPacks returns the base names (pack-xxx) of the idx files in objects/pack.
-func (s *Store) listPacks() ([]string, error) {
+func (s *Store) listPacks(d *os.File) ([]string, error) {
 	listed()
-	d, err := s.root.Open("pack")
-	if err != nil {
-		return nil, err
-	}
-	defer d.Close()
 	var names []string
 	total := 0
 	for {
@@ -414,17 +437,18 @@ func (s *Store) listPacks() ([]string, error) {
 }
 
 func (s *Store) scan() error {
-	dfi, err := s.root.Stat("pack")
+	d, dfi, err := openDir(s.root, "pack", "objects/pack")
 	var names []string
 	var sig dirSig
 	if err == nil {
-		if sameStat(s.sig.fi, dfi) && s.sig.settled {
-			return nil
+		defer d.Close()
+		if sameStat(s.sig.fi, dfi) && s.sig.settled && s.badUnchanged() {
+			return s.sig.err
 		}
 		// dfi was read before the listing: a change in between shows as a
 		// later mtime at the next scan, never as a missed one.
 		listedAt := time.Now()
-		if names, err = s.listPacks(); err == nil {
+		if names, err = s.listPacks(d); err == nil {
 			sig = dirSig{fi: dfi, settled: listedAt.Sub(dfi.ModTime()) > settleWindow}
 		}
 	}
@@ -454,10 +478,12 @@ func (s *Store) scan() error {
 	}
 	sort.Strings(names)
 	var first error
+	onlyBad := true // every error so far is a remembered bad pack, unchanged
 	note := func(err error) {
 		if first == nil {
 			first = err
 		}
+		onlyBad = false
 	}
 	for _, name := range names {
 		if s.known[name] != nil {
@@ -478,14 +504,16 @@ func (s *Store) scan() error {
 			continue
 		}
 		if b, ok := s.bad[name]; ok && sameStat(b.pack, pi) && sameStat(b.idx, ii) {
-			note(b.err)
+			if first == nil {
+				first = b.err
+			}
 			continue
 		}
 		if len(s.known) >= s.lim.MaxPacks {
 			note(limitf("more than %d packs", s.lim.MaxPacks))
 			break
 		}
-		if ii.Mode().IsRegular() && ii.Size() <= s.lim.MaxIdxBytes && s.idxTotal+ii.Size() > s.lim.MaxIdxTotalBytes {
+		if ii.Mode().IsRegular() && ii.Size() <= s.lim.MaxIdxBytes && ii.Size() > s.lim.MaxIdxTotalBytes-s.idxTotal {
 			note(limitf("pack indexes would hold more than %d bytes in memory", s.lim.MaxIdxTotalBytes))
 			continue
 		}
@@ -495,7 +523,13 @@ func (s *Store) scan() error {
 				continue
 			}
 			if errors.Is(err, packfile.ErrCorrupt) || errors.Is(err, packfile.ErrLimit) || errors.Is(err, ErrUnsupported) {
+				// Remembered from now on: the next scan skips it while its
+				// two files keep their stat, so it does not unsettle the directory.
 				s.bad[name] = badPack{pack: pi, idx: ii, err: err}
+				if first == nil {
+					first = err
+				}
+				continue
 			}
 			note(err)
 			continue
@@ -513,10 +547,30 @@ func (s *Store) scan() error {
 		sort.Slice(next, func(i, j int) bool { return next[i].name < next[j].name })
 		s.packs.Store(&next)
 	}
-	if first == nil {
+	// A remembered bad pack does not keep the directory from settling: the
+	// signature is kept with its error, and badUnchanged re-stats those packs.
+	if first == nil || onlyBad {
+		sig.err = first
 		s.sig = sig
 	}
 	return first
+}
+
+// badUnchanged reports whether every remembered bad pack still has the stat it
+// was remembered with, two Lstat calls per bad pack, so that a settled
+// directory is not listed again for the sake of one corrupt pair.
+func (s *Store) badUnchanged() bool {
+	for name, b := range s.bad {
+		pi, err := s.root.Lstat("pack/" + name + ".pack")
+		if err != nil || !sameStat(b.pack, pi) {
+			return false
+		}
+		ii, err := s.root.Lstat("pack/" + name + ".idx")
+		if err != nil || !sameStat(b.idx, ii) {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Store) openPack(name string) (*pack, error) {
@@ -608,8 +662,22 @@ func retry(err error) bool {
 	return err == nil || errors.Is(err, packfile.ErrMissingBase)
 }
 
+// mapClosed turns the file-system "already closed" error that a call racing
+// Close gets from the os.Root or a pack file into ErrClosed.
+func (s *Store) mapClosed(err error) error {
+	if err != nil && (errors.Is(err, fs.ErrClosed) || errors.Is(err, os.ErrClosed)) && s.closed.Load() {
+		return ErrClosed
+	}
+	return err
+}
+
 // Type implements packfile.Store.
 func (s *Store) Type(ctx context.Context, id packfile.ID) (packfile.Type, bool, error) {
+	t, ok, err := s.typeOf(ctx, id)
+	return t, ok, s.mapClosed(err)
+}
+
+func (s *Store) typeOf(ctx context.Context, id packfile.ID) (packfile.Type, bool, error) {
 	if s.closed.Load() {
 		return 0, false, ErrClosed
 	}
@@ -642,6 +710,11 @@ func (s *Store) lookupType(ctx context.Context, l *lease, id packfile.ID) (packf
 // objects/pack before it answers, so packs installed after Open (by a gc, a
 // push) are found.
 func (s *Store) Read(ctx context.Context, id packfile.ID, max int) (packfile.Type, []byte, error) {
+	t, d, err := s.read(ctx, id, max)
+	return t, d, s.mapClosed(err)
+}
+
+func (s *Store) read(ctx context.Context, id packfile.ID, max int) (packfile.Type, []byte, error) {
 	if max < 0 {
 		return 0, nil, errors.New("odb: negative max")
 	}

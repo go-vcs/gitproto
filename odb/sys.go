@@ -54,12 +54,35 @@ var sys = struct {
 // itself: a symlinked directory that leaves the objects directory is refused.
 // A missing file is an error satisfying fs.ErrNotExist.
 func openRegular(root *os.Root, name, what string) (*os.File, fs.FileInfo, error) {
-	li, err := root.Lstat(name)
+	return openBelow(root, name, what, false)
+}
+
+// openDir is openRegular for a directory (objects/pack). A symlink to a
+// directory that stays inside the objects directory is followed, as it always
+// was; anything that is not a directory once followed is refused.
+func openDir(root *os.Root, name, what string) (*os.File, fs.FileInfo, error) {
+	return openBelow(root, name, what, true)
+}
+
+// openBelow is the ONE way this package opens a path beneath the objects
+// root: never blocking (O_NONBLOCK), the kind checked on the name and again on
+// the opened descriptor, and the two must be the same file. A call site that
+// opened by hand would be one more place a FIFO could hang the store.
+func openBelow(root *os.Root, name, what string, dir bool) (*os.File, fs.FileInfo, error) {
+	kind := "regular file"
+	var li fs.FileInfo
+	var err error
+	if dir {
+		kind = "directory"
+		li, err = root.Stat(name)
+	} else {
+		li, err = root.Lstat(name)
+	}
 	if err != nil {
 		return nil, nil, err
 	}
-	if !li.Mode().IsRegular() {
-		return nil, nil, corrupt("%s is not a regular file (%v)", what, li.Mode().Type())
+	if li.IsDir() != dir || (!dir && !li.Mode().IsRegular()) {
+		return nil, nil, corrupt("%s is not a %s (%v)", what, kind, li.Mode().Type())
 	}
 	f, err := sys.open(root, name)
 	if err != nil {
@@ -70,9 +93,9 @@ func openRegular(root *os.Root, name, what string) (*os.File, fs.FileInfo, error
 		f.Close()
 		return nil, nil, err
 	}
-	if !fi.Mode().IsRegular() {
+	if fi.IsDir() != dir || (!dir && !fi.Mode().IsRegular()) {
 		f.Close()
-		return nil, nil, corrupt("%s is not a regular file (%v)", what, fi.Mode().Type())
+		return nil, nil, corrupt("%s is not a %s (%v)", what, kind, fi.Mode().Type())
 	}
 	if !os.SameFile(li, fi) {
 		f.Close()
