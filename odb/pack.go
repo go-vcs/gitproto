@@ -4,16 +4,69 @@ import (
 	"context"
 	"io"
 	"os"
+	"sync/atomic"
 
 	"github.com/go-vcs/gitproto/packfile"
 )
 
 // pack is one opened pack/idx pair.
 type pack struct {
-	name string
-	f    *os.File
-	size int64
-	idx  *idx
+	name     string
+	f        *os.File
+	size     int64
+	idx      *idx
+	idxBytes int64 // what the idx holds in memory, counted against MaxIdxTotalBytes
+
+	// refs counts the holders: the store while it lists the pack, and every
+	// call that found an object in it (a lease). The file is closed when the
+	// last one lets go, so a pack that gc deleted is closed as soon as no call
+	// reads it, and never under a reader.
+	refs atomic.Int64
+}
+
+// acquire takes a reference unless the pack has already been closed.
+func (p *pack) acquire() bool {
+	for {
+		r := p.refs.Load()
+		if r <= 0 {
+			return false
+		}
+		if p.refs.CompareAndSwap(r, r+1) {
+			return true
+		}
+	}
+}
+
+// unref lets go of a reference and closes the file after the last.
+func (p *pack) unref() error {
+	if p.refs.Add(-1) == 0 {
+		return p.f.Close()
+	}
+	return nil
+}
+
+// lease is the packs one call holds open. A call takes a pack through
+// findPacked and releases them all when it returns.
+type lease struct{ held []*pack }
+
+func (l *lease) take(p *pack) bool {
+	for _, h := range l.held {
+		if h == p {
+			return true
+		}
+	}
+	if !p.acquire() {
+		return false
+	}
+	l.held = append(l.held, p)
+	return true
+}
+
+func (l *lease) release() {
+	for _, p := range l.held {
+		p.unref()
+	}
+	l.held = nil
 }
 
 // end is where the entries stop: the 20-byte checksum follows.
@@ -39,8 +92,10 @@ type entryHeader struct {
 }
 
 // parseEntryHeader decodes the header at the start of b. Types 0 and 5, a size
-// varint longer than 8 bytes (2^60), and an OFS_DELTA offset that overflows are
-// refused.
+// that does not fit 64 bits, and an OFS_DELTA offset that overflows are
+// refused. (A size of 9 or more varint bytes can still be decoded here; the
+// 8-byte room of maxEntryHeader then truncates a REF_DELTA header, which
+// readHeader refuses as corrupt, and such a size is above every bound anyway.)
 func parseEntryHeader(b []byte) (entryHeader, error) {
 	var h entryHeader
 	if len(b) == 0 {
@@ -145,7 +200,7 @@ type chain struct {
 // reading headers only. It refuses a chain deeper than MaxDeltaDepth, and a
 // base that was already visited (a cycle: possible through REF_DELTA, since an
 // OFS_DELTA base is always strictly earlier in the file).
-func (s *Store) walk(ctx context.Context, p *pack, off int64) (chain, error) {
+func (s *Store) walk(ctx context.Context, l *lease, p *pack, off int64) (chain, error) {
 	var c chain
 	var seen map[visitKey]struct{}
 	for {
@@ -186,7 +241,7 @@ func (s *Store) walk(ctx context.Context, p *pack, off int64) (chain, error) {
 			}
 			off -= int64(h.rel)
 		case kindRefDelta:
-			bp, bo, ok := s.findPacked(h.base)
+			bp, bo, ok := s.findPacked(l, h.base)
 			if !ok {
 				c.baseLoose, c.baseID = true, h.base
 				return c, nil
@@ -208,7 +263,8 @@ func (s *Store) inflateAt(ctx context.Context, st step, bound uint64, b *budget)
 		return nil, err
 	}
 	start := st.off + int64(st.h.n)
-	in, err := newInflater(io.NewSectionReader(st.p.f, start, st.p.end()-start))
+	src := io.NewSectionReader(st.p.f, start, st.p.end()-start)
+	in, err := newInflater(ctx, &guard{ctx: ctx, r: src, left: compressedBound(st.h.size)})
 	if err != nil {
 		return nil, err
 	}
@@ -217,8 +273,8 @@ func (s *Store) inflateAt(ctx context.Context, st step, bound uint64, b *budget)
 }
 
 // readPacked reconstructs the object at (p, off).
-func (s *Store) readPacked(ctx context.Context, p *pack, off int64, max int, b *budget) (packfile.Type, []byte, error) {
-	c, err := s.walk(ctx, p, off)
+func (s *Store) readPacked(ctx context.Context, l *lease, p *pack, off int64, max int, b *budget) (packfile.Type, []byte, error) {
+	c, err := s.walk(ctx, l, p, off)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -260,7 +316,7 @@ func (s *Store) readPacked(ctx context.Context, p *pack, off int64, max int, b *
 		if err != nil {
 			return 0, nil, err
 		}
-		if err := b.take(uint64(len(cur))); err != nil {
+		if err := b.takeWork(uint64(len(cur))); err != nil {
 			return 0, nil, err
 		}
 	}
@@ -269,8 +325,8 @@ func (s *Store) readPacked(ctx context.Context, p *pack, off int64, max int, b *
 
 // typeOfPacked is the type of the object at (p, off): the type of the base of
 // its chain, found from headers alone.
-func (s *Store) typeOfPacked(ctx context.Context, p *pack, off int64) (packfile.Type, error) {
-	c, err := s.walk(ctx, p, off)
+func (s *Store) typeOfPacked(ctx context.Context, l *lease, p *pack, off int64) (packfile.Type, error) {
+	c, err := s.walk(ctx, l, p, off)
 	if err != nil {
 		return 0, err
 	}

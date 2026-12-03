@@ -86,7 +86,7 @@ func TestCraftedChains(t *testing.T) {
 	dir := newObjects(t)
 	p, contents := chainPack(20)
 	p.install(t, dir)
-	s := mustOpen(t, dir, Limits{VerifyPacked: true})
+	s := mustOpen(t, dir, Limits{})
 	for i, c := range contents {
 		got, err := readBlob(t, s, p.ids[i], 1<<20)
 		if err != nil || !bytes.Equal(got, c) {
@@ -144,7 +144,7 @@ func TestCraftedRefDeltas(t *testing.T) {
 	d := []byte("ghost!")
 	p.ref(packfile.Blob, ghost, 5, d)
 	p.install(t, dir)
-	s := mustOpen(t, dir, Limits{VerifyPacked: true})
+	s := mustOpen(t, dir, Limits{})
 	for _, w := range [][]byte{a, b, c2} {
 		if got, err := readBlob(t, s, oid(packfile.Blob, w), 1000); err != nil || !bytes.Equal(got, w) {
 			t.Fatalf("%q: %v", w, err)
@@ -314,10 +314,10 @@ func TestVerifyPackedDetectsSubstitution(t *testing.T) {
 	id := oid(packfile.Blob, []byte("what the name says"))
 	p.add(id, encHeader(3, 4), zbytes([]byte("evil")))
 	p.install(t, dir)
-	if got, err := readBlob(t, mustOpen(t, dir, Limits{}), id, 100); err != nil || string(got) != "evil" {
+	if got, err := readBlob(t, mustOpen(t, dir, Limits{TrustPackIndex: true}), id, 100); err != nil || string(got) != "evil" {
 		t.Fatalf("unverified: %q %v", got, err)
 	}
-	if _, err := readBlob(t, mustOpen(t, dir, Limits{VerifyPacked: true}), id, 100); !errors.Is(err, packfile.ErrCorrupt) {
+	if _, err := readBlob(t, mustOpen(t, dir, Limits{}), id, 100); !errors.Is(err, packfile.ErrCorrupt) {
 		t.Fatalf("verified: %v", err)
 	}
 	// a collision-flagged packed object is refused too
@@ -328,7 +328,7 @@ func TestVerifyPackedDetectsSubstitution(t *testing.T) {
 	dir2 := newObjects(t)
 	q.install(t, dir2)
 	newSHA1 = func() hash.Hash { return fakeCollision{old()} }
-	if _, err := readBlob(t, mustOpen(t, dir2, Limits{VerifyPacked: true}), q.ids[0], 100); !errors.Is(err, packfile.ErrCollision) {
+	if _, err := readBlob(t, mustOpen(t, dir2, Limits{}), q.ids[0], 100); !errors.Is(err, packfile.ErrCollision) {
 		t.Fatalf("collision: %v", err)
 	}
 }
@@ -372,8 +372,11 @@ func TestOpenRefusals(t *testing.T) {
 	try("idx too large", pk, ix, Limits{MaxIdxBytes: 100}, packfile.ErrLimit)
 	try("idx offset outside", pk, mutPkIdx(ix, func(b []byte) { put32(b, 8+1024+24, 9999) }), Limits{}, packfile.ErrCorrupt)
 
-	if _, err := Open(newObjects(t), Limits{MaxObjectBytes: 1 << 31}); err == nil {
-		t.Error("MaxObjectBytes 2 GiB accepted")
+	// 2 GiB is not an int on a 32-bit target; there the field cannot hold it
+	if big := int64(1) << 31; int64(int(big)) == big {
+		if _, err := Open(newObjects(t), Limits{MaxObjectBytes: int(big)}); err == nil {
+			t.Error("MaxObjectBytes 2 GiB accepted")
+		}
 	}
 	for _, l := range []Limits{{MaxObjectBytes: -1}, {MaxInflateBytes: -1}, {MaxDeltaDepth: -1}, {MaxIdxBytes: -1}, {MaxPacks: -1}} {
 		if _, err := Open(newObjects(t), l); err == nil {
@@ -456,12 +459,6 @@ func TestRescan(t *testing.T) {
 	if _, err := readBlob(t, s, id, 100); err != nil {
 		t.Fatalf("known pack: %v", err)
 	}
-	// a stale gen means another call rescanned: no second scan, same answer
-	gen := s.gen.Load()
-	s.gen.Add(1)
-	if ok, err := s.rescanIf(gen); !ok || err != nil {
-		t.Fatalf("rescanIf with a newer scan: %v %v", ok, err)
-	}
 }
 
 func TestContextCancelled(t *testing.T) {
@@ -484,19 +481,19 @@ func TestContextCancelled(t *testing.T) {
 	}
 	pk := (*s.packs.Load())[0]
 	i, _ := pk.idx.lookup(p.ids[5])
-	if _, err := s.walk(ctx, pk, pk.idx.offset(i)); !errors.Is(err, context.Canceled) {
+	if _, err := s.walk(ctx, &lease{}, pk, pk.idx.offset(i)); !errors.Is(err, context.Canceled) {
 		t.Errorf("walk: %v", err)
 	}
-	if _, _, err := s.readPacked(ctx, pk, pk.idx.offset(i), 1000, &budget{1 << 20}); !errors.Is(err, context.Canceled) {
+	if _, _, err := s.readPacked(ctx, &lease{}, pk, pk.idx.offset(i), 1000, &budget{left: 1 << 20, work: 1 << 20}); !errors.Is(err, context.Canceled) {
 		t.Errorf("readPacked: %v", err)
 	}
 	// mid-chain: a context that ends after the base was inflated
 	cctx := &countCtx{Context: context.Background(), after: 3}
-	if _, _, err := s.readPacked(cctx, pk, pk.idx.offset(i), 1000, &budget{1 << 20}); err == nil {
+	if _, _, err := s.readPacked(cctx, &lease{}, pk, pk.idx.offset(i), 1000, &budget{left: 1 << 20, work: 1 << 20}); err == nil {
 		t.Error("context ending mid-chain not noticed")
 	}
 	// readExact on a stream: cancelled before the first read
-	in, err := newInflater(bytes.NewReader(zbytes(make([]byte, 100000))))
+	in, err := newInflater(context.Background(), bytes.NewReader(zbytes(make([]byte, 100000))))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -604,7 +601,7 @@ func TestLargeOffsetPack(t *testing.T) {
 	if err := os.WriteFile(name+".idx", buildIdx([]packfile.ID{id}, []int64{off}, sum), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	s := mustOpen(t, dir, Limits{VerifyPacked: true})
+	s := mustOpen(t, dir, Limits{})
 	got, err := readBlob(t, s, id, 100)
 	if err != nil || !bytes.Equal(got, content) {
 		t.Fatalf("%q %v", got, err)

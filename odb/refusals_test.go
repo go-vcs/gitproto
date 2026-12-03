@@ -53,13 +53,13 @@ func swapReadAt(t *testing.T, f func(*os.File, []byte, int64) (int, error)) {
 	t.Cleanup(func() { sys.readAt = old })
 }
 
-func swapReadAll(t *testing.T, f func(io.Reader) ([]byte, error)) {
+func swapReadAll(t *testing.T, f func(io.Reader, int64) ([]byte, error)) {
 	old := sys.readAll
 	sys.readAll = f
 	t.Cleanup(func() { sys.readAll = old })
 }
 
-func swapOpen(t *testing.T, f func(string) (*os.File, error)) {
+func swapOpen(t *testing.T, f func(*os.Root, string) (*os.File, error)) {
 	old := sys.open
 	sys.open = f
 	t.Cleanup(func() { sys.open = old })
@@ -143,7 +143,7 @@ func TestInflateRefusals(t *testing.T) {
 
 	z := zbytes(bytes.Repeat([]byte("xyz"), 100))
 	run := func(z []byte, want uint64) error {
-		in, err := newInflater(bytes.NewReader(z))
+		in, err := newInflater(ctx, bytes.NewReader(z))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -275,13 +275,13 @@ func TestLooseVanishes(t *testing.T) {
 	id := oid(packfile.Blob, body)
 	writeLoose(t, dir, id, looseRaw("blob", body))
 	s := mustOpen(t, dir, Limits{})
-	swapOpen(t, func(string) (*os.File, error) { return nil, &fs.PathError{Op: "open", Err: fs.ErrNotExist} })
+	swapOpen(t, func(*os.Root, string) (*os.File, error) { return nil, &fs.PathError{Op: "open", Err: fs.ErrNotExist} })
 	_, _, err := s.Read(context.Background(), id, 100)
 	wantMsg(t, "vanished", err, packfile.ErrNotFound)
 	if _, ok, err := s.Type(context.Background(), id); ok || err != nil {
 		t.Errorf("Type of a vanished object: %v %v", ok, err)
 	}
-	swapOpen(t, func(string) (*os.File, error) { return nil, errors.New("boom") })
+	swapOpen(t, func(*os.Root, string) (*os.File, error) { return nil, errors.New("boom") })
 	_, _, err = s.Read(context.Background(), id, 100)
 	wantMsg(t, "open fails", err, nil, "boom")
 }
@@ -366,20 +366,20 @@ func TestOpenPackFailures(t *testing.T) {
 	}
 	// the idx read
 	dir := fresh()
-	swapReadAll(t, func(io.Reader) ([]byte, error) { return nil, boom })
+	swapReadAll(t, func(io.Reader, int64) ([]byte, error) { return nil, boom })
 	wantMsg(t, "idx read", open(dir, Limits{}), boom)
-	swapReadAll(t, func(r io.Reader) ([]byte, error) { return io.ReadAll(r) })
+	swapReadAll(t, func(r io.Reader, _ int64) ([]byte, error) { return io.ReadAll(r) })
 	// an idx that grows between the stat and the read
-	swapReadAll(t, func(io.Reader) ([]byte, error) { return make([]byte, 2001), nil })
+	swapReadAll(t, func(io.Reader, int64) ([]byte, error) { return make([]byte, 2001), nil })
 	wantMsg(t, "idx grew", open(fresh(), Limits{MaxIdxBytes: 2000}), packfile.ErrLimit, "grew past")
-	swapReadAll(t, func(r io.Reader) ([]byte, error) { return io.ReadAll(r) })
+	swapReadAll(t, func(r io.Reader, _ int64) ([]byte, error) { return io.ReadAll(r) })
 
 	wantMsg(t, "idx bound", open(fresh(), Limits{MaxIdxBytes: 100}), packfile.ErrLimit, "bound is")
 	wantMsg(t, "tiny pack", func() error {
 		dir := newObjects(t)
 		installRaw(t, dir, pk[:20], ix)
 		return open(dir, Limits{})
-	}(), packfile.ErrCorrupt, "at least")
+	}(), packfile.ErrCorrupt, "smaller than")
 
 	// a pack that is a directory, an idx that is a directory
 	dir = newObjects(t)
@@ -414,7 +414,7 @@ func TestNoRescanOnHit(t *testing.T) {
 	writeLoose(t, dir, lid, looseRaw("blob", body))
 	s := mustOpen(t, dir, Limits{})
 	ctx := context.Background()
-	gen := s.gen.Load()
+	gen := s.started.Load()
 	for _, id := range []packfile.ID{p.ids[2], lid} {
 		if _, ok, err := s.Type(ctx, id); !ok || err != nil {
 			t.Fatal(ok, err)
@@ -423,13 +423,13 @@ func TestNoRescanOnHit(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if s.gen.Load() != gen {
+	if s.started.Load() != gen {
 		t.Error("a hit rescanned")
 	}
 	if _, ok, _ := s.Type(ctx, packfile.ID{0x99}); ok {
 		t.Fatal("found")
 	}
-	if s.gen.Load() == gen {
+	if s.started.Load() == gen {
 		t.Error("a miss did not rescan")
 	}
 }
@@ -452,7 +452,7 @@ func TestPackInternals(t *testing.T) {
 	if _, err := pk.readHeader(packHeader); err != nil {
 		t.Fatal(err)
 	}
-	_, err = s.walk(context.Background(), pk, pk.end())
+	_, err = s.walk(context.Background(), &lease{}, pk, pk.end())
 	wantMsg(t, "walk from the end", err, packfile.ErrCorrupt)
 
 	// short reads
@@ -483,11 +483,13 @@ func TestPackInternals(t *testing.T) {
 	q.add(idB, encHeader(7, uint64(len(d))), idA[:], zbytes(d))
 	q.install(t, cd)
 	cs := mustOpen(t, cd, Limits{})
-	cp, off, ok := cs.findPacked(idA)
+	cl := &lease{}
+	defer cl.release()
+	cp, off, ok := cs.findPacked(cl, idA)
 	if !ok {
 		t.Fatal("A not found")
 	}
-	c, err := cs.walk(context.Background(), cp, off)
+	c, err := cs.walk(context.Background(), cl, cp, off)
 	wantMsg(t, "cycle", err, packfile.ErrCorrupt, "loops back")
 	if len(c.steps) != 2 {
 		t.Errorf("cycle seen after %d steps, want 2", len(c.steps))
@@ -511,18 +513,27 @@ func TestInflateBudgetBoundaries(t *testing.T) {
 	}
 	wantMsg(t, "budget = size-1", read(dir, p.ids[0], len(body)-1), packfile.ErrLimit)
 
-	// a delta: base + delta payload + result, exactly
+	// a delta: the inflate budget is the base plus the delta payload, exactly;
+	// the delta's result is charged to the work budget, exactly
 	dir = newObjects(t)
 	next := append(append([]byte(nil), body...), '!')
 	q := newPB()
 	off := q.base(packfile.Blob, body)
 	q.ofs(packfile.Blob, off, len(body), next)
 	q.install(t, dir)
-	total := len(body) + len(insertDelta(len(body), next)) + len(next)
+	total := len(body) + len(insertDelta(len(body), next))
 	if err := read(dir, q.ids[1], total); err != nil {
 		t.Errorf("chain budget exact: %v", err)
 	}
-	wantMsg(t, "chain budget -1", read(dir, q.ids[1], total-1), packfile.ErrLimit)
+	wantMsg(t, "chain budget -1", read(dir, q.ids[1], total-1), packfile.ErrLimit, "inflate")
+	work := func(n int) error {
+		_, _, err := mustOpen(t, dir, Limits{MaxDeltaWork: int64(n)}).Read(ctx, q.ids[1], 1<<20)
+		return err
+	}
+	if err := work(len(next)); err != nil {
+		t.Errorf("work budget exact: %v", err)
+	}
+	wantMsg(t, "work budget -1", work(len(next)-1), packfile.ErrLimit, "apply deltas")
 }
 
 func TestLooseBaseOfRefDelta(t *testing.T) {

@@ -1,0 +1,118 @@
+//go:build unix
+
+package odb
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/go-vcs/gitproto/packfile"
+)
+
+func mkfifo(t *testing.T, path string) {
+	t.Helper()
+	if err := syscall.Mkfifo(path, 0o644); err != nil {
+		t.Skipf("mkfifo: %v", err)
+	}
+}
+
+func TestFifoNeverBlocks(t *testing.T) {
+	good, _ := blobPack("good")
+	for _, c := range []string{"pack", "idx", "config"} {
+		dir := newObjects(t)
+		switch c {
+		case "pack":
+			mkfifo(t, filepath.Join(dir, "pack", "pack-f.pack"))
+			os.WriteFile(filepath.Join(dir, "pack", "pack-f.idx"), make([]byte, 64), 0o644)
+		case "idx":
+			good.install(t, dir)
+			fs, _ := filepath.Glob(filepath.Join(dir, "pack", "*.idx"))
+			os.Remove(fs[0])
+			mkfifo(t, fs[0])
+		case "config":
+			mkfifo(t, filepath.Join(filepath.Dir(dir), "config"))
+		}
+		within(t, "Open with a FIFO as "+c, 10*time.Second, func() {
+			s, err := Open(dir, Limits{})
+			if err == nil {
+				s.Close()
+			}
+			if err == nil {
+				t.Errorf("a FIFO as %s was accepted", c)
+			}
+		})
+	}
+}
+
+func TestSymlinksAreRefused(t *testing.T) {
+	outside := t.TempDir()
+	body := []byte("outside the objects directory")
+	id := oid(packfile.Blob, body)
+
+	// A symlinked pack.
+	{
+		src := newObjects(t)
+		p, _ := blobPack("linked pack")
+		p.install(t, src)
+		dir := newObjects(t)
+		for _, f := range packFiles(t, src) {
+			if err := os.Symlink(f, filepath.Join(dir, "pack", filepath.Base(f))); err != nil {
+				t.Skipf("symlink: %v", err)
+			}
+		}
+		if s, err := Open(dir, Limits{}); err == nil {
+			s.Close()
+			t.Error("symlinked pack accepted")
+		}
+	}
+
+	// A symlinked loose file.
+	{
+		src := newObjects(t)
+		writeLoose(t, src, id, looseRaw("blob", body))
+		dir := newObjects(t)
+		h := id.String()
+		os.MkdirAll(filepath.Join(dir, h[:2]), 0o755)
+		if err := os.Symlink(filepath.Join(src, h[:2], h[2:]), filepath.Join(dir, h[:2], h[2:])); err != nil {
+			t.Skipf("symlink: %v", err)
+		}
+		s := mustOpen(t, dir, Limits{})
+		if _, _, err := s.Read(context.Background(), id, 100); err == nil {
+			t.Error("symlinked loose file read")
+		}
+	}
+
+	// A fan-out directory that leaves the objects directory.
+	{
+		writeLoose(t, outside, id, looseRaw("blob", body))
+		dir := newObjects(t)
+		h := id.String()
+		if err := os.Symlink(filepath.Join(outside, h[:2]), filepath.Join(dir, h[:2])); err != nil {
+			t.Skipf("symlink: %v", err)
+		}
+		s := mustOpen(t, dir, Limits{})
+		if _, _, err := s.Read(context.Background(), id, 100); err == nil {
+			t.Error("fan-out directory outside the objects directory followed")
+		}
+	}
+
+	// objects/pack that leaves the objects directory.
+	{
+		out := newObjects(t)
+		p, _ := blobPack("outside pack")
+		p.install(t, out)
+		dir := filepath.Join(t.TempDir(), "objects")
+		os.MkdirAll(dir, 0o755)
+		if err := os.Symlink(filepath.Join(out, "pack"), filepath.Join(dir, "pack")); err != nil {
+			t.Skipf("symlink: %v", err)
+		}
+		if s, err := Open(dir, Limits{}); err == nil {
+			s.Close()
+			t.Error("objects/pack outside the objects directory followed")
+		}
+	}
+}

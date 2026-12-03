@@ -3,6 +3,7 @@ package odb
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -15,7 +16,14 @@ import (
 
 // budget bounds the bytes one call inflates or reconstructs, over a whole delta
 // chain: a chain of small deltas must not add up to an unbounded amount of work.
-type budget struct{ left int64 }
+//
+// Two counters, because they bound two different costs. left is charged the
+// bytes inflated (the declared size of every entry read: a base and the delta
+// payloads), which is what a decompression bomb inflates. work is charged the
+// bytes materialised by applying deltas (the size of each intermediate result),
+// which grows with depth x size on an ordinary chain and bounds the copying a
+// hostile chain of tiny deltas over one big base can make a call do.
+type budget struct{ left, work int64 }
 
 func (b *budget) take(n uint64) error {
 	if n > uint64(math.MaxInt64) || int64(n) > b.left {
@@ -24,6 +32,80 @@ func (b *budget) take(n uint64) error {
 	b.left -= int64(n)
 	return nil
 }
+
+// takeWork charges n bytes of delta application.
+func (b *budget) takeWork(n uint64) error {
+	if n > uint64(math.MaxInt64) || int64(n) > b.work {
+		return limitf("call would apply deltas over more than the %d bytes it has left", b.work)
+	}
+	b.work -= int64(n)
+	return nil
+}
+
+// guard is the source a zlib stream reads from. It checks the context on every
+// read of the underlying file, so a stream that produces no output (empty
+// stored blocks, which compress/flate consumes inside one Read call) still
+// notices a deadline, and it refuses to hand over more than left bytes, so the
+// compressed input one entry may consume is bounded by what it declares.
+type guard struct {
+	ctx  context.Context
+	r    io.Reader
+	left int64
+}
+
+func (g *guard) Read(p []byte) (int, error) {
+	if err := g.ctx.Err(); err != nil {
+		return 0, &ctxError{err}
+	}
+	if g.left <= 0 {
+		return 0, limitf("compressed stream is longer than its declared size allows")
+	}
+	if int64(len(p)) > g.left {
+		p = p[:g.left]
+	}
+	n, err := g.r.Read(p)
+	g.left -= int64(n)
+	return n, err
+}
+
+// compressedBound is the most compressed bytes a stream of size inflated bytes
+// may occupy: deflate's worst case is a few bytes per 64 KiB stored block, so
+// an eighth plus a constant is generous.
+func compressedBound(size uint64) int64 {
+	if size > uint64(math.MaxInt32) {
+		size = math.MaxInt32
+	}
+	return int64(size) + int64(size)/8 + 1024
+}
+
+// inflateErr maps an error of the zlib reader: the context's and a limit
+// refusal of the guard pass through, anything else is a corrupt stream.
+func inflateErr(ctx context.Context, err error) error {
+	if p := passErr(ctx, err); p != nil {
+		return p
+	}
+	return corrupt("inflate: %v", err)
+}
+
+// passErr is the error a stream failure must keep as it is, or nil when the
+// failure is the stream's own (corrupt data).
+func passErr(_ context.Context, err error) error {
+	var ce *ctxError
+	if errors.As(err, &ce) {
+		return ce.err
+	}
+	if errors.Is(err, packfile.ErrLimit) {
+		return err
+	}
+	return nil
+}
+
+// ctxError carries the context's error through the zlib reader, which would
+// otherwise make it look like a corrupt stream.
+type ctxError struct{ err error }
+
+func (e *ctxError) Error() string { return e.err.Error() }
+func (e *ctxError) Unwrap() error { return e.err }
 
 func limitf(format string, a ...any) error {
 	return fmt.Errorf("%w: %s", packfile.ErrLimit, fmt.Sprintf(format, a...))
@@ -42,19 +124,25 @@ type inflater struct {
 
 var inflaterPool sync.Pool
 
-func newInflater(r io.Reader) (*inflater, error) {
+func newInflater(ctx context.Context, r io.Reader) (*inflater, error) {
 	in, _ := inflaterPool.Get().(*inflater)
 	if in == nil {
 		in = &inflater{br: bufio.NewReaderSize(nil, 16<<10)}
 	}
 	in.br.Reset(r)
+	var err error
 	if in.zr == nil {
-		zr, err := zlib.NewReader(in.br)
-		if err != nil {
-			return nil, corrupt("zlib header: %v", err)
+		var zr io.ReadCloser
+		if zr, err = zlib.NewReader(in.br); err == nil {
+			in.zr = zr
 		}
-		in.zr = zr
-	} else if err := in.zr.(zlib.Resetter).Reset(in.br, nil); err != nil {
+	} else {
+		err = in.zr.(zlib.Resetter).Reset(in.br, nil)
+	}
+	if err != nil {
+		if p := passErr(ctx, err); p != nil {
+			return nil, p
+		}
 		return nil, corrupt("zlib header: %v", err)
 	}
 	return in, nil
@@ -102,7 +190,7 @@ func readExact(ctx context.Context, zr io.Reader, prefix []byte, want uint64) ([
 			break
 		}
 		if err != nil {
-			return nil, corrupt("inflate: %v", err)
+			return nil, inflateErr(ctx, err)
 		}
 		if n == 0 {
 			if zero++; zero > 100 {
@@ -125,7 +213,7 @@ func readExact(ctx context.Context, zr io.Reader, prefix []byte, want uint64) ([
 			return buf, nil
 		}
 		if err != nil {
-			return nil, corrupt("inflate: %v", err)
+			return nil, inflateErr(ctx, err)
 		}
 	}
 	return nil, corrupt("inflate made no progress")

@@ -162,7 +162,7 @@ func chainStats(t testing.TB, s *Store) (depth, refs, ofs int) {
 	t.Helper()
 	for _, p := range *s.packs.Load() {
 		for i := 0; i < p.idx.n; i++ {
-			c, err := s.walk(context.Background(), p, p.idx.offset(i))
+			c, err := s.walk(context.Background(), &lease{}, p, p.idx.offset(i))
 			must(t, err)
 			if d := len(c.steps) - 1; d > depth {
 				depth = d
@@ -184,7 +184,7 @@ func TestOraclePackedDeepChains(t *testing.T) {
 	repo := newRepo(t, 70)
 	git(t, repo, "repack", "-adf", "--depth=50", "--window=100")
 	objs := allObjects(t, repo)
-	s := mustOpen(t, objDir(repo), Limits{VerifyPacked: true})
+	s := mustOpen(t, objDir(repo), Limits{})
 	if len(*s.packs.Load()) == 0 {
 		t.Fatal("no pack")
 	}
@@ -200,7 +200,7 @@ func TestOracleRefDelta(t *testing.T) {
 	repo := newRepo(t, 30)
 	git(t, repo, "-c", "repack.useDeltaBaseOffset=false", "repack", "-adf", "--depth=20", "--window=50")
 	objs := allObjects(t, repo)
-	s := mustOpen(t, objDir(repo), Limits{VerifyPacked: true})
+	s := mustOpen(t, objDir(repo), Limits{})
 	if _, refs, _ := chainStats(t, s); refs == 0 {
 		t.Fatal("no REF_DELTA in the fixture")
 	}

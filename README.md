@@ -327,17 +327,28 @@ ty, data, err := s.Read(ctx, id, max) // an absent object wraps packfile.ErrNotF
 
 It reads loose objects and packs with a version 2 `.idx` (pack version 2 or 3),
 OFS and REF deltas included (a REF base may be loose). Every id is verified for a
-loose object; `Limits.VerifyPacked` recomputes it for packed ones too (SHA-1DC,
-`packfile.ErrCollision`). A pack that appears after `Open` (a `git gc`, a push)
-is found by a rescan on a miss; a malformed pack is an error, never "absent".
+loose object, and by default for a packed one too (SHA-1DC, `packfile.ErrCollision`):
+`Limits.TrustPackIndex` turns that off for a store whose packs the server
+indexed itself. A pack that appears after `Open` (a `git gc`, a push) is found
+by a rescan on a miss, and a pack that was deleted is dropped (its descriptor
+closes once no call reads it); a malformed pack is an error, never "absent",
+and an unchanged malformed pack is not read again by every miss. An unchanged
+`objects/pack` directory that is older than two seconds is not listed again
+(a file system whose clock disagrees with the host, NFS, can defeat that:
+`Close` and `Open` again). `Close` makes every later call fail with `ErrClosed`.
 
 Bounds, each refused with `packfile.ErrLimit` and tested: one object
 (`MaxObjectBytes`, 64 MiB), the bytes inflated by one call (`MaxInflateBytes`),
-delta chain depth (`MaxDeltaDepth`, cycles refused as `ErrCorrupt`), the size of
-an idx (`MaxIdxBytes`), the number of packs (`MaxPacks`). An idx is validated in
+the bytes a call materialises by applying deltas (`MaxDeltaWork`), delta chain
+depth (`MaxDeltaDepth`, 4095 as git's maximum, cycles refused as `ErrCorrupt`),
+the size of an idx (`MaxIdxBytes`) and of all idx files together
+(`MaxIdxTotalBytes`), the number of packs (`MaxPacks`). An idx is validated in
 full on load (fanout, ordering, offsets inside the pack, the 64-bit table); a
-zlib stream longer or shorter than declared, a bad adler32 and a symlink where an
-object file should be are `ErrCorrupt`.
+zlib stream longer or shorter than declared, a bad adler32 and a symlink or a
+FIFO where a pack, an idx or an object file should be are refused. A zlib stream
+may use no more compressed bytes than its declared size allows, and the context
+is checked on every read of the file. Symlinked directories are followed only
+inside the objects directory (`os.Root`).
 
 Refused or ignored, and said so: SHA-256 repositories and a non-sha1
 `extensions.objectformat` (`ErrUnsupported`), `objects/info/alternates` with

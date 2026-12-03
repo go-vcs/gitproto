@@ -7,7 +7,6 @@ import (
 	"io"
 	"io/fs"
 	"os"
-	"path/filepath"
 	"strconv"
 
 	"github.com/go-vcs/gitproto/packfile"
@@ -18,27 +17,18 @@ import (
 // ("commit"), a space, ten digits (MaxInt32) and the NUL.
 const maxLooseHeader = 6 + 1 + 10 + 1
 
-func (s *Store) loosePath(id packfile.ID) string {
+func loosePath(id packfile.ID) string {
 	h := id.String()
-	return filepath.Join(s.dir, h[:2], h[2:])
+	return h[:2] + "/" + h[2:]
 }
 
 // openLoose opens the loose object file. A missing file is (nil, nil). Only a
-// regular file is read: a symlink, a FIFO or a directory in the object tree is
-// refused, not followed (a FIFO would block the caller forever).
+// regular file is read (see openRegular): a symlink, a FIFO or a directory in
+// place of the object file is refused, not followed, and a fan-out directory
+// that is a symlink out of the objects directory is refused too (one that
+// stays inside it is followed).
 func (s *Store) openLoose(id packfile.ID) (*os.File, error) {
-	p := s.loosePath(id)
-	fi, err := os.Lstat(p)
-	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return nil, nil
-		}
-		return nil, err
-	}
-	if !fi.Mode().IsRegular() {
-		return nil, corrupt("loose object %s is not a regular file (%v)", id, fi.Mode().Type())
-	}
-	f, err := sys.open(p)
+	f, _, err := openRegular(s.root, loosePath(id), "loose object "+id.String())
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil, nil
@@ -108,7 +98,10 @@ func parseLooseHeader(b []byte) (packfile.Type, uint64, int, error) {
 // declared length, and an object whose SHA-1 (collision-detecting, as git) is
 // not id.
 func (s *Store) decodeLoose(ctx context.Context, r io.Reader, id packfile.ID, max int, b *budget, headerOnly bool) (packfile.Type, []byte, error) {
-	in, err := newInflater(r)
+	// Until the header says how long the object is, the stream may use 64 KiB
+	// of file; then the declared size sets the bound (compressedBound).
+	g := &guard{ctx: ctx, r: r, left: 64 << 10}
+	in, err := newInflater(ctx, g)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -116,6 +109,9 @@ func (s *Store) decodeLoose(ctx context.Context, r io.Reader, id packfile.ID, ma
 	var hdr [maxLooseHeader]byte
 	n, err := io.ReadFull(in.zr, hdr[:])
 	if err != nil && err != io.ErrUnexpectedEOF && err != io.EOF {
+		if p := passErr(ctx, err); p != nil {
+			return 0, nil, p
+		}
 		return 0, nil, corrupt("loose object %s: %v", id, err)
 	}
 	t, size, hl, err := parseLooseHeader(hdr[:n])
@@ -135,6 +131,7 @@ func (s *Store) decodeLoose(ctx context.Context, r io.Reader, id packfile.ID, ma
 	if err := b.take(size); err != nil {
 		return 0, nil, err
 	}
+	g.left += compressedBound(size)
 	body, err := readExact(ctx, in.zr, prefix, size-uint64(len(prefix)))
 	if err != nil {
 		return 0, nil, err

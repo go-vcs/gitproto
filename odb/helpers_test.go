@@ -154,7 +154,7 @@ func buildIdx(ids []packfile.ID, offs []int64, packSum []byte) []byte {
 	var large []uint64
 	for _, i := range order {
 		if offs[i] >= 1<<31 {
-			binary.Write(&out, binary.BigEndian, uint32(0x80000000|len(large)))
+			binary.Write(&out, binary.BigEndian, uint32(0x80000000)|uint32(len(large)))
 			large = append(large, uint64(offs[i]))
 		} else {
 			binary.Write(&out, binary.BigEndian, uint32(offs[i]))
