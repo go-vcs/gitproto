@@ -333,7 +333,7 @@ func TestReadRacingCloseReturnsErrClosed(t *testing.T) {
 	}
 	// An already-closed error on a store that is NOT closed is left alone.
 	sys.open = prev
-	open :=mustOpen(t, newObjects(t), Limits{})
+	open := mustOpen(t, newObjects(t), Limits{})
 	if got := open.mapClosed(fs.ErrClosed); !errors.Is(got, fs.ErrClosed) || errors.Is(got, ErrClosed) {
 		t.Errorf("mapClosed on an open store: %v", got)
 	}
@@ -406,8 +406,17 @@ func TestBadPackFilesAreEachWatched(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			s, bad, lists := settledWithBadPack(t)
+			// The directory keeps the very mtime it was settled with, so that
+			// only the bad pair's own stat can bring the listing back.
+			pdir := filepath.Dir(bad)
+			di, err := os.Stat(pdir)
+			if err != nil {
+				t.Fatal(err)
+			}
 			c.do(t, bad)
-			settle(t, filepath.Dir(filepath.Dir(bad)))
+			if err := os.Chtimes(pdir, di.ModTime(), di.ModTime()); err != nil {
+				t.Fatal(err)
+			}
 			before := *lists
 			s.Read(context.Background(), packfile.ID{0xc2}, 10)
 			if *lists != before+1 {
