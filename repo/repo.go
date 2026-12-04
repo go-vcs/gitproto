@@ -63,19 +63,19 @@ func open(gitDir string, o Options, plat platform) (r *Repository, err error) {
 	if gitDir == "" {
 		return nil, fail(ErrNotRepository, "", "empty path")
 	}
-	abs, err := filepath.Abs(gitDir)
+	abs, err := sys.abs(gitDir)
 	if err != nil {
 		return nil, failWrap(ErrNotRepository, gitDir, err)
 	}
 	c := &opener{o: &o, lim: o.Limits.withDefaults(), plat: plat}
 	if o.Confine != "" {
-		if c.baseDir, err = filepath.Abs(o.Confine); err != nil {
+		if c.baseDir, err = sys.abs(o.Confine); err != nil {
 			return nil, failWrap(ErrConfined, o.Confine, err)
 		}
 	} else {
 		c.baseDir = filepath.VolumeName(abs) + string(filepath.Separator)
 	}
-	if c.base, err = os.OpenRoot(c.baseDir); err != nil {
+	if c.base, err = sys.openBase(c.baseDir); err != nil {
 		return nil, failWrap(ErrNotRepository, c.baseDir, err)
 	}
 	defer func() {
@@ -145,7 +145,7 @@ func open(gitDir string, o Options, plat platform) (r *Repository, err error) {
 	commonAbs := abs
 	switch {
 	case o.CommonDir != "":
-		if commonAbs, err = filepath.Abs(o.CommonDir); err != nil {
+		if commonAbs, err = sys.abs(o.CommonDir); err != nil {
 			return nil, failWrap(ErrNotRepository, o.CommonDir, err)
 		}
 	default:
@@ -193,7 +193,7 @@ func open(gitDir string, o Options, plat platform) (r *Repository, err error) {
 	}
 	r.ObjectsDir = filepath.Join(r.CommonDir, "objects")
 	if o.ObjectsDir != "" {
-		if r.ObjectsDir, err = filepath.Abs(o.ObjectsDir); err != nil {
+		if r.ObjectsDir, err = sys.abs(o.ObjectsDir); err != nil {
 			return nil, failWrap(ErrNotRepository, o.ObjectsDir, err)
 		}
 	}
@@ -261,7 +261,7 @@ func open(gitDir string, o Options, plat platform) (r *Repository, err error) {
 	// Work tree.
 	switch {
 	case o.WorkTree != "":
-		if r.WorkTree, err = filepath.Abs(o.WorkTree); err != nil {
+		if r.WorkTree, err = sys.abs(o.WorkTree); err != nil {
 			return nil, failWrap(ErrNotRepository, o.WorkTree, err)
 		}
 	case !r.Linked && !r.Bare && o.CommonDir == "":
@@ -302,7 +302,7 @@ func (c *opener) owned(path string, fi fs.FileInfo) error {
 // directory of the common dir) and returns its Stat.
 func (c *opener) dirIn(root *os.Root, base, name string) (struct{}, fs.FileInfo, error) {
 	shown := filepath.Join(base, name)
-	fi, err := root.Stat(name)
+	fi, err := sys.stat(root, name)
 	if err != nil {
 		return struct{}{}, nil, classify(err, shown)
 	}

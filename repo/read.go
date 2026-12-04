@@ -12,16 +12,35 @@ import (
 	"github.com/go-vcs/gitproto/packfile"
 )
 
-// sys is the one file-system call whose failure tests provoke by swapping a
-// file for another between the Stat and the open (as odb's sys does).
-var sys = struct {
-	open func(root *os.Root, name string) (*os.File, error)
-}{
+// sysOps is every file-system call of this package whose failure cannot be
+// provoked from outside (an fstat that fails after a successful open, a
+// directory swapped between the Stat and the open, a failing Getwd). Tests
+// replace the fields to force each error and to assert the kind it surfaces as
+// and that the handles opened so far are closed (as odb's sys does).
+type sysOps struct {
+	open     func(root *os.Root, name string) (*os.File, error)
+	stat     func(root *os.Root, name string) (fs.FileInfo, error)
+	lstat    func(root *os.Root, name string) (fs.FileInfo, error)
+	openRoot func(root *os.Root, name string) (*os.Root, error)
+	openBase func(dir string) (*os.Root, error)
+	fstat    func(f *os.File) (fs.FileInfo, error)
+	readAll  func(r io.Reader) ([]byte, error)
+	abs      func(path string) (string, error)
+}
+
+var sys = sysOps{
 	// O_NONBLOCK: opening a FIFO for reading returns at once instead of
 	// waiting for a writer; the fstat that follows refuses it.
 	open: func(root *os.Root, name string) (*os.File, error) {
 		return root.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	},
+	stat:     func(root *os.Root, name string) (fs.FileInfo, error) { return root.Stat(name) },
+	lstat:    func(root *os.Root, name string) (fs.FileInfo, error) { return root.Lstat(name) },
+	openRoot: func(root *os.Root, name string) (*os.Root, error) { return root.OpenRoot(name) },
+	openBase: os.OpenRoot,
+	fstat:    func(f *os.File) (fs.FileInfo, error) { return f.Stat() },
+	readAll:  io.ReadAll,
+	abs:      filepath.Abs,
 }
 
 // isEscape reports an os.Root refusal to leave the root (a ".." or a symlink
@@ -51,7 +70,7 @@ func classify(err error, path string) error {
 // error satisfying fs.ErrNotExist; a non-regular file is ErrNotRepository; a
 // file over max is packfile.ErrLimit, refused from its size before any read.
 func readSmall(root *os.Root, name, shown string, max int64) ([]byte, error) {
-	li, err := root.Stat(name)
+	li, err := sys.stat(root, name)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil, err
@@ -72,7 +91,7 @@ func readSmall(root *os.Root, name, shown string, max int64) ([]byte, error) {
 		return nil, classify(err, shown)
 	}
 	defer f.Close()
-	fi, err := f.Stat()
+	fi, err := sys.fstat(f)
 	if err != nil {
 		return nil, classify(err, shown)
 	}
@@ -82,7 +101,7 @@ func readSmall(root *os.Root, name, shown string, max int64) ([]byte, error) {
 	if !os.SameFile(li, fi) {
 		return nil, fail(ErrNotRepository, shown, "changed while it was opened")
 	}
-	b, err := io.ReadAll(io.LimitReader(f, max+1))
+	b, err := sys.readAll(io.LimitReader(f, max+1))
 	if err != nil {
 		return nil, classify(err, shown)
 	}
@@ -95,7 +114,7 @@ func readSmall(root *os.Root, name, shown string, max int64) ([]byte, error) {
 // exists reports whether name exists beneath root without following a final
 // symlink; anything but absence (a FIFO included) counts as existing.
 func exists(root *os.Root, name, shown string) (bool, error) {
-	_, err := root.Lstat(name)
+	_, err := sys.lstat(root, name)
 	switch {
 	case err == nil:
 		return true, nil
@@ -180,19 +199,19 @@ func (c *opener) dir(abs string) (*os.Root, fs.FileInfo, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	fi, err := c.base.Stat(rel)
+	fi, err := sys.stat(c.base, rel)
 	if err != nil {
 		return nil, nil, classify(err, abs)
 	}
 	if !fi.IsDir() {
 		return nil, nil, fail(ErrNotRepository, abs, "not a directory (%v)", fi.Mode().Type())
 	}
-	r, err := c.base.OpenRoot(rel)
+	r, err := sys.openRoot(c.base, rel)
 	if err != nil {
 		return nil, nil, classify(err, abs)
 	}
 	c.roots = append(c.roots, r)
-	if fi2, err := r.Stat("."); err != nil || !os.SameFile(fi, fi2) {
+	if fi2, err := sys.stat(r, "."); err != nil || !os.SameFile(fi, fi2) {
 		return nil, nil, fail(ErrNotRepository, abs, "changed while it was opened")
 	}
 	return r, fi, nil
@@ -204,7 +223,7 @@ func (c *opener) stat(abs string) (fs.FileInfo, error) {
 	if err != nil {
 		return nil, err
 	}
-	fi, err := c.base.Stat(rel)
+	fi, err := sys.stat(c.base, rel)
 	if err != nil {
 		return nil, classify(err, abs)
 	}
