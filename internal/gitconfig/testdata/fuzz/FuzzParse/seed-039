@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("[a \t \"x\"]\nk=1\n")
