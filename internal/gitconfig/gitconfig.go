@@ -12,8 +12,8 @@
 // more than Limits.MaxEntries variables is refused. Every other input is
 // compared with git by the oracle tests (accept or refuse, and the entries).
 //
-// Memory: a parse allocates at most about ninety times the input at the default
-// bounds (TestAllocationBound); lower Limits.MaxEntries to tighten it.
+// Memory: about 21 MiB allocated and 11 MiB retained at most at the default
+// bounds, plus one copy of each header name (TestAllocationBound, TestRetainedBytesBound).
 package gitconfig
 
 import (
