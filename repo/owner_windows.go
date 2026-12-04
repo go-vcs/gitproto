@@ -4,6 +4,7 @@ package repo
 
 import (
 	"io/fs"
+	"os"
 
 	"golang.org/x/sys/windows"
 )
@@ -14,8 +15,11 @@ import (
 // elevated member of it; self reports that SID in that case only.
 func hostPlatform() platform {
 	return platform{
-		owner: func(path string, _ fs.FileInfo) (string, error) {
-			sd, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION)
+		// GetSecurityInfo on the opened handle, so the verdict is about the
+		// object the repository is read through and not about a name that
+		// could be swapped after the check.
+		owner: func(f *os.File, _ fs.FileInfo) (string, error) {
+			sd, err := windows.GetSecurityInfo(windows.Handle(f.Fd()), windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION)
 			if err != nil {
 				return "", err
 			}
@@ -26,7 +30,11 @@ func hostPlatform() platform {
 			if sid == nil {
 				return "", windows.ERROR_NONE_MAPPED
 			}
-			return sid.String(), nil
+			s := sid.String()
+			if s == "" {
+				return "", windows.ERROR_NONE_MAPPED
+			}
+			return s, nil
 		},
 		self: func() ([]string, error) {
 			tok := windows.GetCurrentProcessToken()

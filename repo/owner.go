@@ -1,7 +1,9 @@
 package repo
 
 import (
+	"errors"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -12,9 +14,11 @@ import (
 // file and who the current user is. Tests inject their own, so both outcomes
 // of the decision are covered on every OS.
 type platform struct {
-	// owner returns the identity that owns path (fi is its fstat/stat): a
-	// decimal uid on Unix, a SID string on Windows.
-	owner func(path string, fi fs.FileInfo) (string, error)
+	// owner returns the identity that owns the OPENED file f (fi is its
+	// fstat): a decimal uid on Unix, a SID string on Windows. It is asked about
+	// the handle, never about a path that could be swapped after the open. An
+	// empty identity is refused by the caller.
+	owner func(f *os.File, fi fs.FileInfo) (string, error)
 	// self returns the identities that count as the current user: the
 	// effective uid on Unix; on Windows the token's user SID, plus the
 	// Administrators group SID when the process is elevated and a member of it
@@ -26,7 +30,7 @@ type platform struct {
 // path must be owned by the current user, by a trusted uid, or be listed in
 // SafeDirectories. extra are further paths whose listing also vouches for
 // path (the work tree that owns a ".git" directory).
-func ownershipCheck(p platform, o *Options, path string, fi fs.FileInfo, extra ...string) error {
+func ownershipCheck(p platform, o *Options, path string, f *os.File, fi fs.FileInfo, extra ...string) error {
 	if o.SkipOwnership {
 		return nil
 	}
@@ -49,7 +53,10 @@ func ownershipCheck(p platform, o *Options, path string, fi fs.FileInfo, extra .
 		}
 	}
 	want := strings.Join(accepted, ",")
-	owner, err := p.owner(path, fi)
+	owner, err := p.owner(f, fi)
+	if err == nil && owner == "" {
+		err = errors.New("the owner is empty")
+	}
 	if err != nil {
 		return &UnsafeError{Path: path, Owner: "unknown", Want: want, Err: err}
 	}

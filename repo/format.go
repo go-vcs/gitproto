@@ -55,8 +55,13 @@ func checkFormat(cfg *gitconfig.Config, shown string) (format, error) {
 		name := e.Name()
 		key := strings.TrimPrefix(name, prefix)
 		f.extensions[key] = e.Value
+		// git refuses these three under version 0 ("repo version is 0, but
+		// v1-only extension found"), whatever their value.
+		if f.version == 0 && (key == "objectformat" || key == "refstorage" || key == "compatobjectformat") {
+			return f, fail(ErrUnsupported, shown, "repository format version 0 with the version-1 extension %s", name)
+		}
 		if key == "objectformat" {
-			if !e.HasValue || !strings.EqualFold(e.Value, "sha1") {
+			if !e.HasValue || e.Value != "sha1" {
 				return f, fail(ErrUnsupported, shown, "object format %q", e.Value)
 			}
 			continue
@@ -71,7 +76,7 @@ func checkFormat(cfg *gitconfig.Config, shown string) (format, error) {
 				return f, failWrap(ErrUnsupported, shown, err)
 			}
 		case "refstorage":
-			if !e.HasValue || !strings.EqualFold(e.Value, "files") {
+			if !e.HasValue || e.Value != "files" {
 				return f, fail(ErrUnsupported, shown, "ref storage %q", e.Value)
 			}
 		default: // compatobjectformat, an unknown name, an extension with a subsection

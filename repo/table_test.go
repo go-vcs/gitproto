@@ -3,6 +3,7 @@ package repo
 import (
 	"errors"
 	"io/fs"
+	"os"
 	"strings"
 	"testing"
 
@@ -39,8 +40,12 @@ func TestCheckFormatTable(t *testing.T) {
 		{"v1 refstorage reftable", v1 + "\trefstorage = reftable\n", false},
 		{"v1 refstorage valueless", v1 + "\trefstorage\n", false},
 		{"v1 refstorage files", v1 + "\trefstorage = files\n", true},
-		{"v1 refstorage Files", v1 + "\trefstorage = Files\n", true},
-		{"v0 refstorage reftable", "[extensions]\n\trefstorage = reftable\n", true},
+		{"v1 refstorage Files", v1 + "\trefstorage = Files\n", false},
+		{"v0 refstorage reftable", "[extensions]\n\trefstorage = reftable\n", false},
+		{"v0 refstorage files", "[extensions]\n\trefstorage = files\n", false},
+		{"v0 objectformat sha1", "[extensions]\n\tobjectformat = sha1\n", false},
+		{"v0 compatobjectformat", "[extensions]\n\tcompatobjectformat = sha256\n", false},
+		{"v1 objectformat sha1", v1 + "\tobjectformat = sha1\n", true},
 		{"v1 unknown extension", v1 + "\tzzz = 1\n", false},
 		{"v0 unknown extension", "[extensions]\n\tzzz = 1\n", true},
 		{"objectformat sha256", "[extensions]\n\tobjectformat = sha256\n", false},
@@ -70,9 +75,9 @@ func TestValidHEADNul(t *testing.T) {
 
 func TestOwnerLookupFailure(t *testing.T) {
 	err := ownershipCheck(platform{
-		owner: func(string, fs.FileInfo) (string, error) { return "", errBoom },
+		owner: func(*os.File, fs.FileInfo) (string, error) { return "", errBoom },
 		self:  func() ([]string, error) { return []string{"1"}, nil },
-	}, &Options{}, "/x", nil)
+	}, &Options{}, "/x", nil, nil)
 	var ue *UnsafeError
 	if !errors.As(err, &ue) || ue.Owner != "unknown" || !errors.Is(err, errBoom) || !errors.Is(err, ErrUnsafe) {
 		t.Errorf("got %#v", err)

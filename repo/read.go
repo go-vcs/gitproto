@@ -26,6 +26,20 @@ type sysOps struct {
 	fstat    func(f *os.File) (fs.FileInfo, error)
 	readAll  func(r io.Reader) ([]byte, error)
 	abs      func(path string) (string, error)
+	eval     func(path string) (string, error)
+	readlink func(root *os.Root, name string) (string, error)
+}
+
+// dotted names a directory entry so that the kernel resolves its last
+// component as a directory ("name/."): os.Root opens the last component with no
+// O_DIRECTORY and no O_NONBLOCK, so a directory swapped for a FIFO between a
+// Stat and the open would block until a writer appears. With the suffix a FIFO
+// is refused at once.
+func dotted(name string) string {
+	if name == "." || name == "" {
+		return "."
+	}
+	return name + string(filepath.Separator) + "."
 }
 
 var sys = sysOps{
@@ -37,10 +51,12 @@ var sys = sysOps{
 	stat:     func(root *os.Root, name string) (fs.FileInfo, error) { return root.Stat(name) },
 	lstat:    func(root *os.Root, name string) (fs.FileInfo, error) { return root.Lstat(name) },
 	openRoot: func(root *os.Root, name string) (*os.Root, error) { return root.OpenRoot(name) },
-	openBase: os.OpenRoot,
+	openBase: func(dir string) (*os.Root, error) { return os.OpenRoot(dotted(dir)) },
 	fstat:    func(f *os.File) (fs.FileInfo, error) { return f.Stat() },
 	readAll:  io.ReadAll,
 	abs:      filepath.Abs,
+	eval:     filepath.EvalSymlinks,
+	readlink: func(root *os.Root, name string) (string, error) { return root.Readlink(name) },
 }
 
 // isEscape reports an os.Root refusal to leave the root (a ".." or a symlink
@@ -70,45 +86,85 @@ func classify(err error, path string) error {
 // error satisfying fs.ErrNotExist; a non-regular file is ErrNotRepository; a
 // file over max is packfile.ErrLimit, refused from its size before any read.
 func readSmall(root *os.Root, name, shown string, max int64) ([]byte, error) {
+	b, _, err := readSmallOwn(root, name, shown, max, nil)
+	return b, err
+}
+
+// readSmallOwn is readSmall that also returns the fstat of the file it read,
+// and runs own, when not nil, on the OPENED file and that fstat before a byte is
+// read: an ownership verdict is then about the very file whose content is used,
+// not about a path that could have been swapped between a check and the read.
+func readSmallOwn(root *os.Root, name, shown string, max int64, own func(*os.File, fs.FileInfo) error) ([]byte, fs.FileInfo, error) {
 	li, err := sys.stat(root, name)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
-			return nil, err
+			return nil, nil, err
 		}
-		return nil, classify(err, shown)
+		return nil, nil, classify(err, shown)
 	}
 	if !li.Mode().IsRegular() {
-		return nil, fail(ErrNotRepository, shown, "not a regular file (%v)", li.Mode().Type())
+		return nil, nil, fail(ErrNotRepository, shown, "not a regular file (%v)", li.Mode().Type())
 	}
 	if li.Size() > max {
-		return nil, &Error{Kind: packfile.ErrLimit, Path: shown, Msg: "file is larger than the bound"}
+		return nil, nil, &Error{Kind: packfile.ErrLimit, Path: shown, Msg: "file is larger than the bound"}
 	}
 	f, err := sys.open(root, name)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
-			return nil, err
+			return nil, nil, err
 		}
-		return nil, classify(err, shown)
+		return nil, nil, classify(err, shown)
 	}
 	defer f.Close()
 	fi, err := sys.fstat(f)
 	if err != nil {
-		return nil, classify(err, shown)
+		return nil, nil, classify(err, shown)
 	}
 	if !fi.Mode().IsRegular() {
-		return nil, fail(ErrNotRepository, shown, "not a regular file (%v)", fi.Mode().Type())
+		return nil, nil, fail(ErrNotRepository, shown, "not a regular file (%v)", fi.Mode().Type())
 	}
 	if !os.SameFile(li, fi) {
-		return nil, fail(ErrNotRepository, shown, "changed while it was opened")
+		return nil, nil, fail(ErrNotRepository, shown, "changed while it was opened")
+	}
+	if own != nil {
+		if err := own(f, fi); err != nil {
+			return nil, nil, err
+		}
 	}
 	b, err := sys.readAll(io.LimitReader(f, max+1))
 	if err != nil {
-		return nil, classify(err, shown)
+		return nil, nil, classify(err, shown)
 	}
 	if int64(len(b)) > max {
-		return nil, &Error{Kind: packfile.ErrLimit, Path: shown, Msg: "file is larger than the bound"}
+		return nil, nil, &Error{Kind: packfile.ErrLimit, Path: shown, Msg: "file is larger than the bound"}
 	}
-	return b, nil
+	return b, fi, nil
+}
+
+// headBytes returns the content of HEAD as parseable text. A HEAD that is a
+// symlink (core.preferSymlinkRefs) is judged by its link text, as git's
+// validate_headref does with lstat and readlink: it may point at a branch that
+// does not exist yet, so reading through it would call an unborn branch "no
+// HEAD". The link text is returned as the symbolic ref it stands for.
+func headBytes(root *os.Root, shown string, max int64) ([]byte, error) {
+	li, err := sys.lstat(root, "HEAD")
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, err
+		}
+		return nil, classify(err, shown)
+	}
+	if li.Mode()&fs.ModeSymlink == 0 {
+		return readSmall(root, "HEAD", shown, max)
+	}
+	target, err := sys.readlink(root, "HEAD")
+	if err != nil {
+		return nil, classify(err, shown)
+	}
+	if int64(len(target)) > max {
+		return nil, &Error{Kind: packfile.ErrLimit, Path: shown, Msg: "link is larger than the bound"}
+	}
+	return []byte("ref: " + target), nil
 }
 
 // exists reports whether name exists beneath root without following a final
@@ -127,9 +183,12 @@ func exists(root *os.Root, name, shown string) (bool, error) {
 
 // opener carries one Open call's state.
 type opener struct {
-	o       *Options
-	lim     Limits
-	plat    platform
+	o    *Options
+	lim  Limits
+	plat platform
+	// base is the os.Root on Confine, baseDir Confine resolved on disk; both
+	// are empty when nothing confines the paths, and each directory is then
+	// opened by its resolved path (never through "/").
 	base    *os.Root
 	baseDir string
 	roots   []*os.Root
@@ -191,41 +250,96 @@ func windowsHostile(p string) bool {
 	return false
 }
 
-// dir opens the directory abs beneath the base root and returns its handle
-// (tracked for closing) and its Stat. The handle is the validated object: the
-// path is not resolved again.
-func (c *opener) dir(abs string) (*os.Root, fs.FileInfo, error) {
-	rel, err := c.rel(abs)
+// trusted resolves a path the CALLER passed (Open's argument, WorkTree,
+// CommonDir, ObjectsDir) to its physical form on disk, as git does, so that a
+// symlinked /srv/git works. With Confine the result must lie inside it.
+func (c *opener) trusted(p string) (string, error) {
+	abs, err := sys.abs(p)
 	if err != nil {
-		return nil, nil, err
+		return "", failWrap(ErrNotRepository, p, err)
 	}
-	fi, err := sys.stat(c.base, rel)
-	if err != nil {
-		return nil, nil, classify(err, abs)
-	}
-	if !fi.IsDir() {
-		return nil, nil, fail(ErrNotRepository, abs, "not a directory (%v)", fi.Mode().Type())
-	}
-	r, err := sys.openRoot(c.base, rel)
-	if err != nil {
-		return nil, nil, classify(err, abs)
-	}
-	c.roots = append(c.roots, r)
-	if fi2, err := sys.stat(r, "."); err != nil || !os.SameFile(fi, fi2) {
-		return nil, nil, fail(ErrNotRepository, abs, "changed while it was opened")
-	}
-	return r, fi, nil
+	return c.physical(abs)
 }
 
-// stat is Stat beneath the base root.
-func (c *opener) stat(abs string) (fs.FileInfo, error) {
-	rel, err := c.rel(abs)
+// follow resolves a path the REPOSITORY contains (a gitfile or commondir
+// target, core.worktree) relative to from, on disk too, and with Confine it
+// must then lie inside it: an untrusted target is judged by where it lands.
+func (c *opener) follow(from, s string) (string, error) {
+	abs, err := c.resolve(from, s)
 	if err != nil {
-		return nil, err
+		return "", err
 	}
-	fi, err := sys.stat(c.base, rel)
+	return c.physical(abs)
+}
+
+func (c *opener) physical(abs string) (string, error) {
+	if len(abs) > maxPathBytes {
+		return "", &Error{Kind: packfile.ErrLimit, Msg: "path is longer than 64 KiB"}
+	}
+	real, err := sys.eval(abs)
+	if err != nil {
+		return "", classify(err, abs)
+	}
+	if c.baseDir != "" {
+		if _, err := c.rel(real); err != nil {
+			return "", err
+		}
+	}
+	return real, nil
+}
+
+// dir opens the directory abs (already physical) and returns its handle,
+// tracked for closing. The open is the first act, as a directory ("name/."), so
+// nothing is looked at before the object that is then used: a FIFO or a file
+// swapped in is refused at once, and the handle is what ownership and every
+// later read go through.
+func (c *opener) dir(abs string) (*os.Root, error) {
+	var r *os.Root
+	var err error
+	if c.base != nil {
+		var rel string
+		if rel, err = c.rel(abs); err != nil {
+			return nil, err
+		}
+		r, err = sys.openRoot(c.base, dotted(rel))
+	} else {
+		r, err = sys.openBase(abs)
+	}
 	if err != nil {
 		return nil, classify(err, abs)
 	}
-	return fi, nil
+	c.roots = append(c.roots, r)
+	return r, nil
+}
+
+// entry returns the directory holding abs, the name in it and the Lstat of that
+// name: how Open tells a git dir from a gitfile.
+func (c *opener) entry(abs string) (*os.Root, string, fs.FileInfo, error) {
+	parent, name := filepath.Dir(abs), filepath.Base(abs)
+	if parent == abs || abs == c.baseDir {
+		parent, name = abs, "."
+	}
+	r, err := c.dir(parent)
+	if err != nil {
+		return nil, "", nil, err
+	}
+	fi, err := sys.lstat(r, name)
+	if err != nil {
+		return nil, "", nil, classify(err, abs)
+	}
+	return r, name, fi, nil
+}
+
+// owned runs the ownership check on the opened directory r.
+func (c *opener) owned(path string, r *os.Root) error {
+	f, err := sys.open(r, ".")
+	if err != nil {
+		return classify(err, path)
+	}
+	defer f.Close()
+	fi, err := sys.fstat(f)
+	if err != nil {
+		return classify(err, path)
+	}
+	return ownershipCheck(c.plat, c.o, path, f, fi, c.o.WorkTree)
 }

@@ -100,7 +100,7 @@ func fixtures() []fixture {
 // n, on every fixture: each must surface as an error of the right kind, return
 // no Repository and leave no handle open.
 func TestFaultSweep(t *testing.T) {
-	ops := []string{"open", "stat", "lstat", "openRoot", "openBase", "fstat", "readAll", "abs"}
+	ops := []string{"open", "stat", "lstat", "openRoot", "openBase", "fstat", "readAll", "abs", "eval"}
 	for _, fx := range fixtures() {
 		for _, op := range ops {
 			t.Run(fx.name+"/"+op, func(t *testing.T) {
@@ -164,6 +164,13 @@ func TestFaultSweep(t *testing.T) {
 							}
 							return o.readAll(r)
 						}
+					case "eval":
+						sys.eval = func(p string) (string, error) {
+							if hit() {
+								return "", errBoom
+							}
+							return o.eval(p)
+						}
 					case "abs":
 						sys.abs = func(p string) (string, error) {
 							if hit() {
@@ -185,7 +192,8 @@ func TestFaultSweep(t *testing.T) {
 						return
 					}
 					want := ErrNotRepository
-					if op == "abs" && fx.confine && n == 2 {
+					// Confine is resolved first: its abs and eval are call 1.
+					if (op == "abs" || op == "eval" || op == "openBase") && fx.confine && n == 1 {
 						want = ErrConfined
 					}
 					if err == nil || r != nil || !errors.Is(err, want) {
@@ -289,27 +297,6 @@ func TestConfineKind(t *testing.T) {
 	}
 }
 
-func TestChangedWhileOpened(t *testing.T) {
-	d := minimal(t)
-	other, err := os.Stat(tree(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	check := track(t)
-	o := sys
-	sys.stat = func(r *os.Root, p string) (fs.FileInfo, error) {
-		if p == "." {
-			return other, nil
-		}
-		return o.stat(r, p)
-	}
-	r, err := Open(d, Options{SkipOwnership: true})
-	if r != nil || !errors.Is(err, ErrNotRepository) || !strings.Contains(err.Error(), "changed while it was opened") {
-		t.Fatalf("got %v, %v", r, err)
-	}
-	check()
-}
-
 func TestEmptyPathIsNotCwd(t *testing.T) {
 	d := minimal(t)
 	t.Chdir(d)
@@ -318,11 +305,17 @@ func TestEmptyPathIsNotCwd(t *testing.T) {
 	}
 }
 
-// ownerAt makes exactly one path look foreign.
-func ownerAt(bad string) platform {
+// ownerAt makes exactly one file or directory look foreign. The verdict is
+// about the OPENED handle's fstat, so the bad entry is identified by its inode.
+func ownerAt(t *testing.T, bad string) platform {
+	t.Helper()
+	badFi, err := os.Stat(bad)
+	if err != nil {
+		t.Fatal(err)
+	}
 	return platform{
-		owner: func(p string, _ fs.FileInfo) (string, error) {
-			if p == bad {
+		owner: func(_ *os.File, fi fs.FileInfo) (string, error) {
+			if os.SameFile(fi, badFi) {
 				return "999", nil
 			}
 			return "1", nil
@@ -346,7 +339,7 @@ func TestOwnershipPerStep(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			check := track(t)
-			r, err := open(tc.open, Options{}, ownerAt(tc.bad))
+			r, err := open(tc.open, Options{}, ownerAt(t, tc.bad))
 			if r != nil || !errors.Is(err, ErrUnsafe) {
 				t.Fatalf("got %v, %v", r, err)
 			}
@@ -355,7 +348,7 @@ func TestOwnershipPerStep(t *testing.T) {
 	}
 	t.Run("work tree", func(t *testing.T) {
 		check := track(t)
-		r, err := open(w, Options{WorkTree: wt}, ownerAt(wt))
+		r, err := open(w, Options{WorkTree: wt}, ownerAt(t, wt))
 		if r != nil || !errors.Is(err, ErrUnsafe) {
 			t.Fatalf("got %v, %v", r, err)
 		}

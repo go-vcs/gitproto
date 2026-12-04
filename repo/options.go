@@ -64,11 +64,28 @@ type Options struct {
 	// Confine, when set, is a directory beneath which every path resolved
 	// (git dir, common dir, work tree, objects, gitfile and commondir targets)
 	// must lie, enforced by an os.Root opened on it: a symlink or ".." that
-	// leaves it fails with ErrConfined. A server sets it to its repositories
-	// root. Unset, the root of the git dir's volume confines nothing but still
-	// stops every resolution from following an absolute symlink, and a UNC or
-	// device path found in a file is refused on Windows.
+	// leaves it fails with ErrConfined. The paths the CALLER passes (Open's
+	// argument, WorkTree, CommonDir, ObjectsDir, Confine itself) are trusted
+	// and resolved on disk first, as git does, so /srv/git -> /data/git works;
+	// what the repository CONTAINS (gitfile, commondir, core.worktree) is
+	// untrusted: its target is resolved on disk too and must then lie inside
+	// Confine.
+	//
+	// Confine must be the TENANT's directory, not a root shared by tenants:
+	// a gitfile or commondir inside one tenant's repository can name a
+	// sibling tenant's repository under a shared root, and ownership cannot
+	// tell them apart when every tenant shares the service's uid. A server
+	// that needs neither hop sets NoHops as well.
+	//
+	// Unset, nothing confines the paths and each directory is opened by its
+	// resolved path, never through "/": ownership is still judged on the
+	// opened handle.
 	Confine string
+
+	// NoHops refuses a gitfile and a commondir file (ErrUnsupported): the
+	// repository must be the directory named, with its own objects. A bare
+	// hosting server needs no hop.
+	NoHops bool
 
 	Limits Limits
 }

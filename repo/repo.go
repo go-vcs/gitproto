@@ -63,42 +63,46 @@ func open(gitDir string, o Options, plat platform) (r *Repository, err error) {
 	if gitDir == "" {
 		return nil, fail(ErrNotRepository, "", "empty path")
 	}
-	abs, err := sys.abs(gitDir)
-	if err != nil {
-		return nil, failWrap(ErrNotRepository, gitDir, err)
-	}
 	c := &opener{o: &o, lim: o.Limits.withDefaults(), plat: plat}
 	if o.Confine != "" {
-		if c.baseDir, err = sys.abs(o.Confine); err != nil {
+		// Confine is the caller's: resolved on disk, then the root of every
+		// open.
+		cabs, err2 := sys.abs(o.Confine)
+		if err2 != nil {
+			return nil, failWrap(ErrConfined, o.Confine, err2)
+		}
+		if c.baseDir, err = sys.eval(cabs); err != nil {
 			return nil, failWrap(ErrConfined, o.Confine, err)
 		}
-	} else {
-		c.baseDir = filepath.VolumeName(abs) + string(filepath.Separator)
-	}
-	if c.base, err = sys.openBase(c.baseDir); err != nil {
-		return nil, failWrap(ErrNotRepository, c.baseDir, err)
+		if c.base, err = sys.openBase(c.baseDir); err != nil {
+			return nil, failWrap(ErrConfined, c.baseDir, err)
+		}
 	}
 	defer func() {
 		if err != nil {
 			c.closeAll()
 		}
 	}()
+	abs, err := c.trusted(gitDir)
+	if err != nil {
+		return nil, err
+	}
 
 	// gitDir may be a gitfile (one hop).
-	fi, err := c.stat(abs)
+	parent, name, fi, err := c.entry(abs)
 	if err != nil {
 		return nil, err
 	}
 	var gitfile string
 	if fi.Mode().IsRegular() {
-		if err = c.owned(abs, fi); err != nil {
-			return nil, err
+		if o.NoHops {
+			return nil, fail(ErrUnsupported, abs, "a gitfile is not followed (NoHops)")
 		}
-		rel, err2 := c.rel(abs)
-		if err2 != nil {
-			return nil, err2
-		}
-		b, err2 := readSmall(c.base, rel, abs, c.lim.MaxSmallFile)
+		self := abs
+		// Ownership is judged on the file that is read, once it is open.
+		b, _, err2 := readSmallOwn(parent, name, self, c.lim.MaxSmallFile, func(f *os.File, fi fs.FileInfo) error {
+			return ownershipCheck(c.plat, c.o, self, f, fi, c.o.WorkTree)
+		})
 		if err2 != nil {
 			return nil, err2
 		}
@@ -107,28 +111,27 @@ func open(gitDir string, o Options, plat platform) (r *Repository, err error) {
 			return nil, failWrap(ErrNotRepository, abs, err2)
 		}
 		gitfile = abs
-		if abs, err = c.resolve(filepath.Dir(abs), target); err != nil {
+		if abs, err = c.follow(filepath.Dir(abs), target); err != nil {
 			return nil, err
 		}
-		if fi, err = c.stat(abs); err != nil {
+		if _, _, fi, err = c.entry(abs); err != nil {
 			return nil, err
 		}
 		if fi.Mode().IsRegular() {
 			return nil, fail(ErrUnsupported, abs, "a gitfile names a gitfile")
 		}
 	}
-	_ = gitfile
 
-	gitRoot, fi, err := c.dir(abs)
+	gitRoot, err := c.dir(abs)
 	if err != nil {
 		return nil, err
 	}
 	// Ownership comes before anything is read: git refuses even to parse the
 	// config of a repository owned by someone else.
-	if err = c.owned(abs, fi); err != nil {
+	if err = c.owned(abs, gitRoot); err != nil {
 		return nil, err
 	}
-	head, err := readSmall(gitRoot, "HEAD", filepath.Join(abs, "HEAD"), c.lim.MaxSmallFile)
+	head, err := headBytes(gitRoot, filepath.Join(abs, "HEAD"), c.lim.MaxSmallFile)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil, fail(ErrNotRepository, abs, "no HEAD")
@@ -145,18 +148,21 @@ func open(gitDir string, o Options, plat platform) (r *Repository, err error) {
 	commonAbs := abs
 	switch {
 	case o.CommonDir != "":
-		if commonAbs, err = sys.abs(o.CommonDir); err != nil {
-			return nil, failWrap(ErrNotRepository, o.CommonDir, err)
+		if commonAbs, err = c.trusted(o.CommonDir); err != nil {
+			return nil, err
 		}
 	default:
 		b, err2 := readSmall(gitRoot, "commondir", filepath.Join(abs, "commondir"), c.lim.MaxSmallFile)
 		switch {
 		case err2 == nil:
+			if o.NoHops {
+				return nil, fail(ErrUnsupported, filepath.Join(abs, "commondir"), "a commondir is not followed (NoHops)")
+			}
 			s, err3 := parseCommondir(b)
 			if err3 != nil {
 				return nil, failWrap(ErrNotRepository, filepath.Join(abs, "commondir"), err3)
 			}
-			if commonAbs, err = c.resolve(abs, s); err != nil {
+			if commonAbs, err = c.follow(abs, s); err != nil {
 				return nil, err
 			}
 		case errors.Is(err2, fs.ErrNotExist):
@@ -167,11 +173,11 @@ func open(gitDir string, o Options, plat platform) (r *Repository, err error) {
 	if commonAbs != abs {
 		r.Linked = true
 		r.CommonDir = commonAbs
-		commonRoot, cfi, err2 := c.dir(commonAbs)
+		commonRoot, err2 := c.dir(commonAbs)
 		if err2 != nil {
 			return nil, err2
 		}
-		if err = c.owned(commonAbs, cfi); err != nil {
+		if err = c.owned(commonAbs, commonRoot); err != nil {
 			return nil, err
 		}
 		chain, err2 := exists(commonRoot, "commondir", filepath.Join(commonAbs, "commondir"))
@@ -183,21 +189,21 @@ func open(gitDir string, o Options, plat platform) (r *Repository, err error) {
 		}
 		r.commonRoot = commonRoot
 	}
-	for _, d := range []string{"refs", "objects"} {
-		if d == "objects" && o.ObjectsDir != "" {
-			continue
-		}
-		if _, _, err = c.dirIn(r.commonRoot, r.CommonDir, d); err != nil {
-			return nil, err
-		}
+	if err = c.dirIn(r.commonRoot, r.CommonDir, "refs"); err != nil {
+		return nil, err
 	}
 	r.ObjectsDir = filepath.Join(r.CommonDir, "objects")
 	if o.ObjectsDir != "" {
-		if r.ObjectsDir, err = sys.abs(o.ObjectsDir); err != nil {
-			return nil, failWrap(ErrNotRepository, o.ObjectsDir, err)
+		if r.ObjectsDir, err = c.trusted(o.ObjectsDir); err != nil {
+			return nil, err
 		}
+		r.objRoot, err = c.dir(r.ObjectsDir)
+	} else {
+		// Opened once, from the common root that was validated, as a
+		// directory: no second resolution of the path.
+		r.objRoot, err = c.sub(r.commonRoot, "objects", r.ObjectsDir)
 	}
-	if r.objRoot, _, err = c.dir(r.ObjectsDir); err != nil {
+	if err != nil {
 		return nil, err
 	}
 
@@ -261,26 +267,28 @@ func open(gitDir string, o Options, plat platform) (r *Repository, err error) {
 	// Work tree.
 	switch {
 	case o.WorkTree != "":
-		if r.WorkTree, err = sys.abs(o.WorkTree); err != nil {
-			return nil, failWrap(ErrNotRepository, o.WorkTree, err)
+		if r.WorkTree, err = c.trusted(o.WorkTree); err != nil {
+			return nil, err
 		}
+	case r.Linked && gitfile != "":
+		// opened through the work tree's own .git file: that directory.
+		r.WorkTree = filepath.Dir(gitfile)
 	case !r.Linked && !r.Bare && o.CommonDir == "":
 		if wt, ok := lookupString("core.worktree", wtCfg, cfg); ok {
-			if r.WorkTree, err = c.resolve(abs, wt); err != nil {
+			if r.WorkTree, err = c.follow(abs, wt); err != nil {
 				return nil, err
 			}
 			r.WorkTreeFromConfig = true
 		}
 	}
 	if r.WorkTree != "" {
-		wfi, err2 := c.stat(r.WorkTree)
+		// A repository that has a work tree is not bare.
+		r.Bare = false
+		wroot, err2 := c.dir(r.WorkTree)
 		if err2 != nil {
 			return nil, err2
 		}
-		if !wfi.IsDir() {
-			return nil, fail(ErrNotRepository, r.WorkTree, "the work tree is not a directory")
-		}
-		if err = c.owned(r.WorkTree, wfi); err != nil {
+		if err = c.owned(r.WorkTree, wroot); err != nil {
 			return nil, err
 		}
 		if r.GitFile != "" {
@@ -292,24 +300,29 @@ func open(gitDir string, o Options, plat platform) (r *Repository, err error) {
 	return r, nil
 }
 
-// owned runs the ownership check; the work tree named by Options vouches for
-// the git dirs the way a safe.directory entry for a work tree does.
-func (c *opener) owned(path string, fi fs.FileInfo) error {
-	return ownershipCheck(c.plat, c.o, path, fi, c.o.WorkTree)
-}
-
-// dirIn checks that name is a directory inside root (a refs or objects
-// directory of the common dir) and returns its Stat.
-func (c *opener) dirIn(root *os.Root, base, name string) (struct{}, fs.FileInfo, error) {
+// dirIn checks that name is a directory inside root (the refs directory of
+// the common dir). It is only looked at, never opened, so a Stat is enough.
+func (c *opener) dirIn(root *os.Root, base, name string) error {
 	shown := filepath.Join(base, name)
 	fi, err := sys.stat(root, name)
 	if err != nil {
-		return struct{}{}, nil, classify(err, shown)
+		return classify(err, shown)
 	}
 	if !fi.IsDir() {
-		return struct{}{}, nil, fail(ErrNotRepository, shown, "not a directory (%v)", fi.Mode().Type())
+		return fail(ErrNotRepository, shown, "not a directory (%v)", fi.Mode().Type())
 	}
-	return struct{}{}, fi, nil
+	return nil
+}
+
+// sub opens the directory name inside the opened root, as a directory
+// ("name/."), tracked for closing.
+func (c *opener) sub(root *os.Root, name, shown string) (*os.Root, error) {
+	r, err := sys.openRoot(root, dotted(name))
+	if err != nil {
+		return nil, classify(err, shown)
+	}
+	c.roots = append(c.roots, r)
+	return r, nil
 }
 
 // backLink reads GitDir/gitdir (git-worktree(1)): the `.git` file of the work
@@ -389,8 +402,19 @@ func (r *Repository) Close() error {
 // pseudo-refs, logs/HEAD, refs/bisect, refs/worktree and refs/rewritten lie
 // under GitDir; everything else (refs, packed-refs, config, logs, worktrees,
 // hooks, objects, ...) under CommonDir, with objects following ObjectsDir.
+//
+// A name with a ".." element would leave the repository: Path returns "" for
+// it, and for a name with a NUL.
 func (r *Repository) Path(name string) string {
 	name = strings.Trim(filepath.ToSlash(name), "/")
+	if strings.ContainsRune(name, 0) {
+		return ""
+	}
+	for _, e := range strings.Split(name, "/") {
+		if e == ".." {
+			return ""
+		}
+	}
 	if name == "objects" || strings.HasPrefix(name, "objects/") {
 		return filepath.Join(r.ObjectsDir, filepath.FromSlash(strings.TrimPrefix(strings.TrimPrefix(name, "objects"), "/")))
 	}

@@ -12,7 +12,7 @@ import (
 
 func hostPlatform() platform {
 	return platform{
-		owner: func(_ string, fi fs.FileInfo) (string, error) {
+		owner: func(_ *os.File, fi fs.FileInfo) (string, error) {
 			st, ok := fi.Sys().(*syscall.Stat_t)
 			if !ok {
 				return "", errors.New("no owner in the file information")

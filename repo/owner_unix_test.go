@@ -12,7 +12,7 @@ type noSys struct{ fs.FileInfo }
 func (noSys) Sys() any { return nil }
 
 func TestHostOwnerWithoutStat(t *testing.T) {
-	if o, err := hostPlatform().owner("/x", noSys{}); err == nil {
+	if o, err := hostPlatform().owner(nil, noSys{}); err == nil {
 		t.Errorf("owner %q without file information", o)
 	}
 }

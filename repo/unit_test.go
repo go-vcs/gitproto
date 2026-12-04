@@ -75,7 +75,7 @@ func TestOwnershipCheck(t *testing.T) {
 	p := filepath.Join(root, "x", "r")
 	plat := func(owner string, oerr error, self ...string) platform {
 		return platform{
-			owner: func(string, fs.FileInfo) (string, error) { return owner, oerr },
+			owner: func(*os.File, fs.FileInfo) (string, error) { return owner, oerr },
 			self:  func() ([]string, error) { return self, nil },
 		}
 	}
@@ -97,9 +97,13 @@ func TestOwnershipCheck(t *testing.T) {
 		{"not .git, parent listed", plat("1", nil, "1000"), Options{SafeDirectories: []string{filepath.Join(root, "x")}}, p, false},
 		{"skip", plat("1", nil, "1000"), Options{SkipOwnership: true}, p, true},
 		{"owner error", plat("", boom, "1000"), Options{}, p, false},
+		// An empty identity (an unresolvable SID) must not match an empty
+		// "self" either.
+		{"empty owner", plat("", nil, "1000"), Options{}, p, false},
+		{"empty owner, empty self", plat("", nil, ""), Options{}, p, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			err := ownershipCheck(tc.plat, &tc.o, tc.path, nil)
+			err := ownershipCheck(tc.plat, &tc.o, tc.path, nil, nil)
 			if (err == nil) != tc.ok {
 				t.Fatalf("err = %v", err)
 			}
@@ -116,7 +120,7 @@ func TestOwnershipCheck(t *testing.T) {
 	}
 	// extra: the explicit work tree vouches.
 	o := Options{SafeDirectories: []string{filepath.Join(root, "w")}}
-	if err := ownershipCheck(plat("1", nil, "1000"), &o, p, nil, filepath.Join(root, "w")); err != nil {
+	if err := ownershipCheck(plat("1", nil, "1000"), &o, p, nil, nil, filepath.Join(root, "w")); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -128,7 +132,7 @@ func runtimeUnix() bool { return !isWindows }
 func TestOpenRefusesForeignOwner(t *testing.T) {
 	d := minimal(t)
 	foreign := platform{
-		owner: func(string, fs.FileInfo) (string, error) { return "4242", nil },
+		owner: func(*os.File, fs.FileInfo) (string, error) { return "4242", nil },
 		self:  func() ([]string, error) { return []string{strconv.Itoa(os.Geteuid())}, nil },
 	}
 	if r, err := open(d, Options{}, foreign); !errors.Is(err, ErrUnsafe) {
