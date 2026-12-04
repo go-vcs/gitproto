@@ -54,9 +54,8 @@ func validHEAD(b []byte) bool {
 	for len(b) > 0 && isSpace(b[len(b)-1]) {
 		b = b[:len(b)-1]
 	}
-	if bytes.IndexByte(b, 0) >= 0 {
-		return false
-	}
+	// A NUL needs no test of its own: it is a control character in a ref name
+	// and not a hexadecimal digit in an object name.
 	if rest, ok := bytes.CutPrefix(b, []byte("ref:")); ok {
 		rest = bytes.TrimLeft(rest, " \t")
 		if !bytes.HasPrefix(rest, []byte("refs/")) || len(rest) == len("refs/") {

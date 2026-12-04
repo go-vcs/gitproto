@@ -196,6 +196,9 @@ func TestFaultSweep(t *testing.T) {
 					if (op == "abs" || op == "eval" || op == "openBase") && fx.confine && n == 1 {
 						want = ErrConfined
 					}
+					if want == ErrConfined && err != nil && !errors.Is(err, errBoom) {
+						t.Fatalf("%s #%d: the cause was lost: %v", op, n, err)
+					}
 					if err == nil || r != nil || !errors.Is(err, want) {
 						if r != nil {
 							r.Close()
