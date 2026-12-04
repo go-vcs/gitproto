@@ -63,17 +63,14 @@ func walkDirs(_ *os.Root, startPath string, comps []string, hook func(string)) (
 	}
 	infos := []fs.FileInfo{fi}
 	p := startPath
-	for i, name := range comps {
+	for _, name := range comps {
 		p = filepath.Join(p, name)
 		if hook != nil {
 			hook(p)
 		}
-		if fi, err = open(p); err == errNotDir && i == len(comps)-1 {
-			// A regular file last (a gitfile, refused later): not a link.
-			break
-		} else if err == errNotDir {
+		if fi, err = open(p); err == errNotDir {
 			held.Close()
-			return nil, nil, fail(ErrNotRepository, p, "not a directory")
+			return nil, nil, fail(ErrUnsupported, p, "NoHops: not a directory (a gitfile is not followed)")
 		} else if err != nil {
 			held.Close()
 			return nil, nil, err

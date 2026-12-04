@@ -71,6 +71,9 @@ func TestNoHopsSwapBetweenWalkSteps(t *testing.T) {
 			if !errors.Is(err, ErrUnsupported) {
 				t.Fatalf("got %v, want ErrUnsupported", err)
 			}
+			if !strings.Contains(err.Error(), "symlink") {
+				t.Fatalf("refused for another reason than the symlink: %v", err)
+			}
 		})
 	}
 }

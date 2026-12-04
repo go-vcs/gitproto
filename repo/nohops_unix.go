@@ -40,7 +40,7 @@ func walkDirs(start *os.Root, startPath string, comps []string, hook func(string
 	}
 	infos := []fs.FileInfo{fi}
 	p := startPath
-	for i, name := range comps {
+	for _, name := range comps {
 		p = filepath.Join(p, name)
 		if name == ".." || name == "." {
 			cur.Close()
@@ -59,10 +59,11 @@ func walkDirs(start *os.Root, startPath string, comps []string, hook func(string
 				cur.Close()
 				return nil, nil, fail(ErrUnsupported, p, "NoHops: the path is, or lies under, a symlink")
 			}
-			// The last component may be a regular file (a gitfile, refused
-			// later); it is not a symlink, and nothing below it is walked.
-			if errors.Is(err, unix.ENOTDIR) && i == len(comps)-1 {
-				break
+			// A regular file or a FIFO (a gitfile is not followed under
+			// NoHops): nothing is left to open by name, so refuse here.
+			if errors.Is(err, unix.ENOTDIR) {
+				cur.Close()
+				return nil, nil, fail(ErrUnsupported, p, "NoHops: not a directory (a gitfile is not followed)")
 			}
 			cur.Close()
 			return nil, nil, classify(&fs.PathError{Op: "openat", Path: p, Err: err}, p)

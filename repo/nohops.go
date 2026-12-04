@@ -67,21 +67,32 @@ func (c *opener) walkNoHops(callerAbs string) error {
 	p := startPath
 	c.walked[p] = infos[0]
 	for i, name := range comps {
-		if i+1 >= len(infos) { // a final regular file was not opened
-			break
-		}
 		p = filepath.Join(p, name)
 		c.walked[p] = infos[i+1]
 	}
 	return nil
 }
 
-// sameWalked verifies, under NoHops, that the directory just opened by name is
-// the one the symlink-refusing walk reached for abs.
+// callerDir opens a directory of the caller's own path (the git dir and the
+// directory holding it) and, under NoHops, fails closed unless it is the very
+// directory the symlink-refusing walk reached.
+func (c *opener) callerDir(abs string) (*os.Root, error) {
+	r, err := c.dir(abs)
+	if err != nil || !c.o.NoHops {
+		return r, err
+	}
+	if err = c.sameWalked(r, abs); err != nil {
+		return nil, err // r is tracked in c.roots and closed with the rest
+	}
+	return r, nil
+}
+
+// sameWalked verifies that the directory opened by name is the one the walk
+// reached for abs; a path the walk did not record is refused, never trusted.
 func (c *opener) sameWalked(r *os.Root, abs string) error {
 	w, ok := c.walked[abs]
 	if !ok {
-		return nil
+		return fail(ErrUnsupported, abs, "NoHops: the directory was not reached by the walk")
 	}
 	fi, err := r.Stat(".")
 	if err != nil {

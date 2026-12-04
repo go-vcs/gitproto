@@ -58,14 +58,14 @@ func TestNoHopsWalkRefusals(t *testing.T) {
 	if err := c.walkNoHops(filepath.Join(root, "a", "r.git")); err != nil {
 		t.Fatal(err)
 	}
-	// sameWalked: an unknown path passes, the right directory passes, another
-	// directory is refused, a closed root is an error.
+	// sameWalked: an unknown path is refused (fail closed), the right
+	// directory passes, another directory is refused, a closed root is an error.
 	ra, _ := os.OpenRoot(filepath.Join(root, "a"))
 	rb, _ := os.OpenRoot(filepath.Join(root, "b"))
 	defer ra.Close()
 	defer rb.Close()
 	p := filepath.Join(root, "a")
-	if err := c.sameWalked(ra, filepath.Join(root, "zzz")); err != nil {
+	if err := c.sameWalked(ra, filepath.Join(root, "zzz")); !errors.Is(err, ErrUnsupported) {
 		t.Errorf("unknown: %v", err)
 	}
 	if err := c.sameWalked(ra, p); err != nil {

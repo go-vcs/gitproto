@@ -337,12 +337,6 @@ func (c *opener) dir(abs string) (*os.Root, error) {
 	if err != nil {
 		return nil, classify(err, abs)
 	}
-	if c.o.NoHops {
-		if err = c.sameWalked(r, abs); err != nil {
-			r.Close()
-			return nil, err
-		}
-	}
 	c.roots = append(c.roots, r)
 	return r, nil
 }
@@ -354,7 +348,7 @@ func (c *opener) entry(abs string) (*os.Root, string, fs.FileInfo, error) {
 	if parent == abs || abs == c.baseDir {
 		parent, name = abs, "."
 	}
-	r, err := c.dir(parent)
+	r, err := c.callerDir(parent)
 	if err != nil {
 		return nil, "", nil, err
 	}

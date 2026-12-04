@@ -111,9 +111,7 @@ func open(gitDir string, o Options, plat platform) (r *Repository, err error) {
 	}
 	var gitfile string
 	if fi.Mode().IsRegular() {
-		if o.NoHops {
-			return nil, fail(ErrUnsupported, abs, "a gitfile is not followed (NoHops)")
-		}
+		// Under NoHops the walk above already refused a non-directory.
 		self := abs
 		// Ownership is judged on the file that is read, once it is open.
 		b, _, err2 := readSmallOwn(parent, name, self, c.lim.MaxSmallFile, func(f *os.File, fi fs.FileInfo) error {
@@ -138,7 +136,7 @@ func open(gitDir string, o Options, plat platform) (r *Repository, err error) {
 		}
 	}
 
-	gitRoot, err := c.dir(abs)
+	gitRoot, err := c.callerDir(abs)
 	if err != nil {
 		return nil, err
 	}
