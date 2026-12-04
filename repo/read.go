@@ -28,6 +28,9 @@ type sysOps struct {
 	abs      func(path string) (string, error)
 	eval     func(path string) (string, error)
 	readlink func(root *os.Root, name string) (string, error)
+	// hop runs before each component of a NoHops walk is opened (tests swap a
+	// directory there).
+	hop func(path string)
 }
 
 // dotted names a directory entry so that the kernel resolves its last
@@ -192,6 +195,11 @@ type opener struct {
 	base    *os.Root
 	baseDir string
 	roots   []*os.Root
+	// walked is, under NoHops, the FileInfo of every directory of the caller's
+	// path as the symlink-refusing walk opened it; pins holds handles that
+	// must stay open until Open returns (Windows).
+	walked map[string]fs.FileInfo
+	pins   []io.Closer
 }
 
 func (c *opener) closeAll() error {
@@ -271,8 +279,8 @@ func (c *opener) noSymlinkHop(want, physical string) error {
 	given := want
 	if c.o.Confine != "" && c.baseDir != "" {
 		if conf, err := sys.abs(c.o.Confine); err == nil {
-			if rest, ok := strings.CutPrefix(want, conf); ok && (rest == "" || strings.HasPrefix(rest, string(filepath.Separator)) || conf == string(filepath.Separator)) {
-				want = c.baseDir + rest
+			if rest, ok := under(conf, want); ok {
+				want = filepath.Join(c.baseDir, rest)
 			}
 		}
 	}
@@ -328,6 +336,12 @@ func (c *opener) dir(abs string) (*os.Root, error) {
 	}
 	if err != nil {
 		return nil, classify(err, abs)
+	}
+	if c.o.NoHops {
+		if err = c.sameWalked(r, abs); err != nil {
+			r.Close()
+			return nil, err
+		}
 	}
 	c.roots = append(c.roots, r)
 	return r, nil

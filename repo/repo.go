@@ -79,6 +79,7 @@ func open(gitDir string, o Options, plat platform) (r *Repository, err error) {
 		}
 	}
 	defer func() {
+		closeAllPins(c.pins)
 		if err != nil {
 			c.closeAll()
 		}
@@ -94,6 +95,11 @@ func open(gitDir string, o Options, plat platform) (r *Repository, err error) {
 
 	if o.NoHops {
 		if err = c.noSymlinkHop(callerAbs, abs); err != nil {
+			return nil, err
+		}
+		// The text check above is advisory; this walk opens every component
+		// on a handle and refuses a symlink as it is opened.
+		if err = c.walkNoHops(callerAbs); err != nil {
 			return nil, err
 		}
 	}

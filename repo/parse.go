@@ -62,7 +62,7 @@ func validHEAD(b []byte) bool {
 			return false
 		}
 		for _, c := range rest {
-			if c < ' ' || c == 0x7f {
+			if c < ' ' || c == 0x7f || c == '\\' {
 				return false
 			}
 		}
