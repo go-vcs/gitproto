@@ -232,14 +232,14 @@ func Open(objectsDir string, lim Limits) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	fi, err := os.Stat(objectsDir)
+	fi, err := sys.statPath(objectsDir)
 	if err != nil {
 		return nil, err
 	}
 	if !fi.IsDir() {
 		return nil, fmt.Errorf("odb: %s is not a directory", objectsDir)
 	}
-	root, err := os.OpenRoot(objectsDir)
+	root, err := sys.openBase(objectsDir)
 	if err != nil {
 		return nil, err
 	}
