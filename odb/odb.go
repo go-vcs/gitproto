@@ -223,6 +223,10 @@ var _ packfile.Store = (*Store)(nil)
 
 // Open opens the objects directory (".git/objects"). It loads every pack index
 // present, validating each completely.
+//
+// The directory is resolved once, here; the config beside it (".git/config",
+// outside the objects directory) is read by path. A caller that has already
+// validated the repository holds a directory handle instead: see OpenRoot.
 func Open(objectsDir string, lim Limits) (*Store, error) {
 	lim, err := lim.withDefaults()
 	if err != nil {
@@ -239,11 +243,53 @@ func Open(objectsDir string, lim Limits) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := checkFormat(root, objectsDir); err != nil {
+	defer root.Close() // the store holds its own handle on the same directory
+	return openRoot(root, objectsDir, lim, func() error { return checkConfig(objectsDir) })
+}
+
+// OpenRoot opens the objects directory that root is a handle on, so that
+// nothing is resolved by path again: a caller that has checked the directory
+// (repository discovery) closes the window between that check and this use, and
+// a rename or symlink swap of the path afterwards cannot redirect the store.
+//
+// The caller keeps ownership of root and may close it at any time after
+// OpenRoot returns: the store opens its own handle on the same directory
+// (root.OpenRoot(".")) and closes that one in Close. root must be a handle on
+// the objects directory itself, not on the repository.
+//
+// OpenRoot refuses objects/info/alternates entries and reads no configuration:
+// the repository's config and object format lie outside the objects directory,
+// so they are the caller's to validate (Open does it for its path). A caller
+// that has not checked that objectFormat is sha1 must not use OpenRoot.
+func OpenRoot(root *os.Root, lim Limits) (*Store, error) {
+	if root == nil {
+		return nil, errors.New("odb: OpenRoot: nil root")
+	}
+	lim, err := lim.withDefaults()
+	if err != nil {
+		return nil, err
+	}
+	return openRoot(root, root.Name(), lim, nil)
+}
+
+// openRoot is the one implementation behind Open and OpenRoot. extra, when not
+// nil, runs after the alternates check (Open's by-path config check).
+func openRoot(held *os.Root, name string, lim Limits, extra func() error) (*Store, error) {
+	root, err := held.OpenRoot(".")
+	if err != nil {
+		return nil, err
+	}
+	if err := checkAlternates(root); err != nil {
 		root.Close()
 		return nil, err
 	}
-	s := &Store{dir: objectsDir, root: root, lim: lim, known: map[string]*pack{}, bad: map[string]badPack{}}
+	if extra != nil {
+		if err := extra(); err != nil {
+			root.Close()
+			return nil, err
+		}
+	}
+	s := &Store{dir: name, root: root, lim: lim, known: map[string]*pack{}, bad: map[string]badPack{}}
 	empty := []*pack{}
 	s.packs.Store(&empty)
 	if err := s.rescan(forceScan); err != nil {
@@ -313,8 +359,8 @@ func configPath(objectsDir string) string {
 	return filepath.Join(filepath.Dir(filepath.Clean(objectsDir)), "config")
 }
 
-// checkFormat refuses alternates and a non-SHA-1 object format.
-func checkFormat(root *os.Root, objectsDir string) error {
+// checkAlternates refuses an objects/info/alternates that lists a directory.
+func checkAlternates(root *os.Root) error {
 	f, _, err := openRegular(root, "info/alternates", "objects/info/alternates")
 	switch {
 	case err == nil:
@@ -331,6 +377,12 @@ func checkFormat(root *os.Root, objectsDir string) error {
 	case !errors.Is(err, fs.ErrNotExist):
 		return err
 	}
+	return nil
+}
+
+// checkConfig refuses a non-SHA-1 object format in the config beside the
+// objects directory.
+func checkConfig(objectsDir string) error {
 	cfg, err := readConfig(configPath(objectsDir))
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
