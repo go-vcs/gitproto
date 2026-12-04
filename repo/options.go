@@ -87,6 +87,10 @@ type Options struct {
 	// hosting server needs no hop. The path given to Open may not be, or lie
 	// under, a symlink either (its resolved form must equal its cleaned
 	// absolute form, apart from Confine itself): ErrUnsupported.
+	//
+	// NoHops covers the repository path only: ObjectsDir, CommonDir and
+	// WorkTree are caller-supplied option paths, trusted as given, and may be
+	// reached through a symlink.
 	NoHops bool
 
 	Limits Limits
