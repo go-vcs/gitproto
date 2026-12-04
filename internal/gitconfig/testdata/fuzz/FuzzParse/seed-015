@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("[a-b.c-d]\nk-e=1\n")
