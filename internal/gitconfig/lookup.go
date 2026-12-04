@@ -49,24 +49,21 @@ func (c *Config) All(name string) []Entry {
 	return out
 }
 
-// Section returns every entry of one section, keyed by lower-cased key, or by
-// subsection + "." + key when it has a subsection ([extensions "x"] bogus and
-// [extensions.x] bogus are both "x.bogus", as git names them); last one wins.
-// No entry is left out, so an unknown extension is never invisible.
-func (c *Config) Section(section string) map[string]Entry {
+// Section returns every entry of one section, subsections included, in file
+// order ([extensions "x"] bogus and [extensions.x] bogus are both the entry
+// x.bogus, as git names them: see Entry.Name). No entry is left out, so an
+// unknown extension is never invisible. The entries share their strings with
+// the Config; nothing is concatenated, so the result is at most
+// len(Entries) * sizeof(Entry) however long the subsections are.
+func (c *Config) Section(section string) []Entry {
 	section = strings.ToLower(section)
-	m := map[string]Entry{}
+	var out []Entry
 	for _, e := range c.Entries {
-		if e.Section != section {
-			continue
+		if e.Section == section {
+			out = append(out, e)
 		}
-		k := e.Key
-		if e.HasSubsection {
-			k = e.Subsection + "." + e.Key
-		}
-		m[k] = e
 	}
-	return m
+	return out
 }
 
 // Get returns the value of the last entry named name. A bare `name` is set

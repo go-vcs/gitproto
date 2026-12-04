@@ -93,6 +93,76 @@ func TestChr(t *testing.T) {
 	}
 }
 
+func TestClipRunOfContinuationBytes(t *testing.T) {
+	got := clip(strings.Repeat("\x80", 200))
+	if len(got) < maxQuoted-3 {
+		t.Errorf("clip of 200 continuation bytes kept %d bytes", len(got))
+	}
+}
+
+func heapLive() uint64 {
+	var m runtime.MemStats
+	runtime.GC()
+	runtime.GC()
+	runtime.ReadMemStats(&m)
+	return m.HeapAlloc
+}
+
+// A long header name is written once and must be held once: what a Config (and
+// what Section) retain is bounded by the input plus a ceiling that does not
+// depend on it, not by condition length times entry count.
+func TestRetainedBytesBound(t *testing.T) {
+	const n, big = 2000, 50000
+	long := strings.Repeat("c", big)
+	var keys strings.Builder
+	for i := 0; i < n; i++ {
+		keys.WriteString("\tk" + strings.Repeat("k", i%7) + string(rune('a'+i%26)) + string(rune('a'+i/26%26)) + string(rune('a'+i/676)) + "\n")
+	}
+	for name, run := range map[string]func(in []byte) any{
+		"includeif": func(in []byte) any {
+			cfg, err := ParseBytes(in, Limits{})
+			if err != nil || len(cfg.Includes) != n {
+				t.Fatalf("includeif: %v, %d includes", err, len(cfg.Includes))
+			}
+			return cfg
+		},
+		"section": func(in []byte) any {
+			cfg, err := ParseBytes(in, Limits{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			s := cfg.Section("extensions")
+			if len(s) == 0 {
+				t.Fatal("empty section")
+			}
+			return []any{cfg, s}
+		},
+	} {
+		var in string
+		if name == "includeif" {
+			in = "[includeIf \"" + long + "\"]\n" + strings.Repeat("\tpath\n", n)
+		} else {
+			in = "[extensions \"" + long + "\"]\n" + keys.String()
+		}
+		b := []byte(in)
+		before := heapLive()
+		keep := run(b)
+		after := heapLive()
+		runtime.KeepAlive(keep)
+		var live uint64
+		if after > before {
+			live = after - before
+		}
+		// One copy of the long name per header is allowed; a copy per entry
+		// would be n times that (about 100 MB here).
+		bound := uint64(4*len(in) + 4<<20)
+		t.Logf("%s: %d bytes in, %d bytes retained", name, len(in), live)
+		if live > bound {
+			t.Errorf("%s: retained %d bytes for %d bytes of input, bound %d", name, live, len(in), bound)
+		}
+	}
+}
+
 // Allocation stays within a fixed multiple of the input at the default bounds.
 func TestAllocationBound(t *testing.T) {
 	for name, in := range map[string]string{

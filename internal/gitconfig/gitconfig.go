@@ -119,10 +119,18 @@ func (e Entry) Name() string {
 // `include.path` or `includeIf.<condition>.path`.
 type Include struct {
 	Line        int
-	Name        string // canonical name of the variable
 	Value       string
-	Condition   string // the includeIf condition, "" for include.path
+	Condition   string // the includeIf condition, "" for include.path; shares the header's storage
 	Conditional bool
+}
+
+// Name is the canonical name of the variable, built on demand: storing it per
+// entry would copy the condition once per `path` line.
+func (i Include) Name() string {
+	if i.Conditional {
+		return "includeif." + i.Condition + ".path"
+	}
+	return "include.path"
 }
 
 // Config is a parsed file. It is immutable after Parse.
@@ -169,7 +177,11 @@ func ParseBytes(b []byte, lim Limits) (*Config, error) {
 	if err := p.parse(); err != nil {
 		return nil, err
 	}
-	return &p.cfg, nil
+	// A copy of the struct, not &p.cfg: the pointer would keep the whole parser
+	// (the caller's input and the scratch buffers) reachable as long as the
+	// Config lives. Every string kept is its own copy.
+	cfg := p.cfg
+	return &cfg, nil
 }
 
 type parser struct {
@@ -237,7 +249,7 @@ func clip(s string) string {
 		return s
 	}
 	n := maxQuoted
-	for n > 0 && !utf8.RuneStart(s[n]) {
+	for back := 0; back < utf8.UTFMax-1 && n > 0 && !utf8.RuneStart(s[n]); back++ {
 		n--
 	}
 	return s[:n] + "..."
@@ -502,8 +514,8 @@ func push[T any](s []T, x T, limit int) []T {
 func (p *parser) noteInclude(e Entry) {
 	switch {
 	case e.Section == "include" && !e.HasSubsection && e.Key == "path":
-		p.cfg.Includes = push(p.cfg.Includes, Include{Line: e.Line, Name: e.Name(), Value: e.Value}, p.max)
+		p.cfg.Includes = push(p.cfg.Includes, Include{Line: e.Line, Value: e.Value}, p.max)
 	case e.Section == "includeif" && e.HasSubsection && e.Key == "path":
-		p.cfg.Includes = push(p.cfg.Includes, Include{Line: e.Line, Name: e.Name(), Value: e.Value, Condition: e.Subsection, Conditional: true}, p.max)
+		p.cfg.Includes = push(p.cfg.Includes, Include{Line: e.Line, Value: e.Value, Condition: e.Subsection, Conditional: true}, p.max)
 	}
 }

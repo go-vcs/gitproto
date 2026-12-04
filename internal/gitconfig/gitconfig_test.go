@@ -157,13 +157,13 @@ func TestIncludesDetected(t *testing.T) {
 		t.Fatalf("includes = %+v", cfg.Includes)
 	}
 	a, b, c := cfg.Includes[0], cfg.Includes[1], cfg.Includes[2]
-	if a.Name != "include.path" || a.Value != "a.inc" || a.Conditional || a.Line != 2 {
+	if a.Name() != "include.path" || a.Value != "a.inc" || a.Conditional || a.Line != 2 {
 		t.Fatalf("a = %+v", a)
 	}
-	if b.Name != "includeif.gitdir:/x/.path" || b.Condition != "gitdir:/x/" || !b.Conditional || b.Line != 4 {
+	if b.Name() != "includeif.gitdir:/x/.path" || b.Condition != "gitdir:/x/" || !b.Conditional || b.Line != 4 {
 		t.Fatalf("b = %+v", b)
 	}
-	if c.Name != "include.path" || c.Value != "" || c.Line != 6 {
+	if c.Name() != "include.path" || c.Value != "" || c.Line != 6 {
 		t.Fatalf("c = %+v", c)
 	}
 }
@@ -199,10 +199,10 @@ func TestLookupCaseRules(t *testing.T) {
 		}
 	}
 	ext := cfg.Section("EXTENSIONS")
-	if len(ext) != 2 || ext["objectformat"].Value != "sha1" || ext["noop"].HasValue {
+	if len(ext) != 2 || ext[0].Key != "objectformat" || ext[0].Value != "sha1" || ext[1].Key != "noop" || ext[1].HasValue {
 		t.Errorf("Section = %+v", ext)
 	}
-	if r := cfg.Section("remote"); len(r) != 1 || r["Origin.url"].Value != "u" {
+	if r := cfg.Section("remote"); len(r) != 1 || r[0].Name() != "remote.Origin.url" || r[0].Value != "u" {
 		t.Errorf("Section must keep entries with a subsection: %+v", r)
 	}
 	cfg2, _ := ParseBytes([]byte("[a]\nk=1\nk=2\n"), Limits{})
@@ -220,8 +220,8 @@ func TestSectionSeesSubsections(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if e, ok := cfg.Section("extensions")["x.bogus"]; !ok || e.Value != "1" {
-			t.Errorf("%q: Section = %+v", in, cfg.Section("extensions"))
+		if s := cfg.Section("extensions"); len(s) != 1 || s[0].Subsection != "x" || s[0].Key != "bogus" || s[0].Value != "1" {
+			t.Errorf("%q: Section = %+v", in, s)
 		}
 	}
 }

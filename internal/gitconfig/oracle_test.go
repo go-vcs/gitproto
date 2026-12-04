@@ -376,8 +376,8 @@ func TestOracleDiscovery(t *testing.T) {
 		_, _, e3 := cfg.String("core.worktree")
 		refuse := e1 != nil || e2 != nil || e3 != nil
 		if !refuse && ver >= 1 {
-			for k := range cfg.Section("extensions") {
-				refuse = refuse || !known[strings.ToLower(k)]
+			for _, e := range cfg.Section("extensions") {
+				refuse = refuse || !known[strings.ToLower(e.Key)] || e.HasSubsection
 			}
 		}
 		if gitOK == refuse {
