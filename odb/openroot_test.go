@@ -50,10 +50,33 @@ func TestOpenRootEquivalentToOpen(t *testing.T) {
 }
 
 func TestOpenRootArgumentsAndOwnership(t *testing.T) {
-	if _, err := OpenRoot(nil, Limits{}); err == nil {
-		t.Error("a nil root was accepted")
-	}
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				t.Errorf("a nil root panicked: %v", r)
+			}
+		}()
+		if _, err := OpenRoot(nil, Limits{}); err == nil {
+			t.Error("a nil root was accepted")
+		}
+	}()
 	dir := newObjects(t)
+	closed, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	closed.Close()
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				t.Errorf("a closed root panicked: %v", r)
+			}
+		}()
+		if s, err := OpenRoot(closed, Limits{}); err == nil {
+			s.Close()
+			t.Error("a closed root was accepted")
+		}
+	}()
 	root, err := os.OpenRoot(dir)
 	if err != nil {
 		t.Fatal(err)
