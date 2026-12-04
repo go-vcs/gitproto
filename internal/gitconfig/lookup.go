@@ -49,24 +49,70 @@ func (c *Config) All(name string) []Entry {
 	return out
 }
 
-// Section returns the entries of one section with no subsection, keyed by
-// lower-cased key, last one winning (used for extensions.*).
+// Section returns every entry of one section, keyed by lower-cased key, or by
+// subsection + "." + key when it has a subsection ([extensions "x"] bogus and
+// [extensions.x] bogus are both "x.bogus", as git names them); last one wins.
+// No entry is left out, so an unknown extension is never invisible.
 func (c *Config) Section(section string) map[string]Entry {
 	section = strings.ToLower(section)
 	m := map[string]Entry{}
 	for _, e := range c.Entries {
-		if e.Section == section && !e.HasSubsection {
-			m[e.Key] = e
+		if e.Section != section {
+			continue
 		}
+		k := e.Key
+		if e.HasSubsection {
+			k = e.Subsection + "." + e.Key
+		}
+		m[k] = e
 	}
 	return m
 }
 
 // Get returns the value of the last entry named name. A bare `name` is set
-// with the value "".
+// with the value "": use Lookup (HasValue) or String to tell it from `name =`.
 func (c *Config) Get(name string) (value string, set bool) {
 	e, ok := c.Lookup(name)
 	return e.Value, ok
+}
+
+// String reads name as a string the way git's repository setup does: every
+// occurrence must have a value, so a bare `name` (even an earlier one, which a
+// later value does not hide) is a *ValueError matching ErrMissingValue. set is
+// false when name is absent.
+func (c *Config) String(name string) (v string, set bool, err error) {
+	for _, e := range c.All(name) {
+		if !e.HasValue {
+			return "", true, &ValueError{Name: name, Want: "string", Line: e.Line, Missing: true}
+		}
+		v, set = e.Value, true
+	}
+	return v, set, nil
+}
+
+// StrictBool is Bool for repository discovery: git fails on ANY occurrence
+// that is not a boolean, not just the last, so every one is checked.
+func (c *Config) StrictBool(name string) (v, set bool, err error) {
+	for _, e := range c.All(name) {
+		if v, err = ParseBool(e.Value, e.HasValue); err != nil {
+			return false, true, &ValueError{Name: name, Value: e.Value, Want: "bool", Line: e.Line}
+		}
+		set = true
+	}
+	return v, set, nil
+}
+
+// StrictInt32 is Int32 for repository discovery: every occurrence must be a
+// valid C int, as in git's repository setup.
+func (c *Config) StrictInt32(name string) (v int32, set bool, err error) {
+	for _, e := range c.All(name) {
+		n, rng, bad := parseSigned(e.Value, e.HasValue, math.MaxInt32)
+		if bad {
+			return 0, true, &ValueError{Name: name, Value: e.Value, Want: "int32", Line: e.Line, Range: rng}
+		}
+		v, set = int32(n), true
+	}
+	return v, set, nil
 }
 
 // Bool reads name as git does: a bare name is true; yes, on, true are true

@@ -206,6 +206,29 @@ var oracleInputs = []string{
 	"[a]\nk = \xc3\xa9\n",
 	"[\xc3\xa9]\nk = v\n",
 	"[a \"\xc3\xa9\"]\nk = v\n",
+	"[a.b \"c\"]\nk=1\n",
+	"[a.B \"c\"]\nk=1\n",
+	"[a.b.c \"d\"]\nk=1\n",
+	"[a.b \"c.d\"]\nk=1\n",
+	"[a\r\"c\"]\nk=1\n",
+	"[a\v\"c\"]\nk=1\n",
+	"[a\f\"c\"]\nk=1\n",
+	"[a \r \"c\"]\nk=1\n",
+	"[a\r\n\"c\"]\nk=1\n",
+	"[a. \"c\"]\nk=1\n",
+	"[.a \"c\"]\nk=1\n",
+	"[a\r]\nk=1\n",
+	"[extensions \"x\"]\nbogus = 1\n",
+	"[extensions.x]\nbogus = 1\n",
+	"[core]\nworktree = /srv/x \\\n",
+	"[core]\nworktree = /srv/x \\",
+	"[core]\nworktree = /srv/x \\\n#c\n",
+	"[core]\nworktree = /srv/x \\\n \n",
+	"[core]\nworktree =]\r\\\n",
+	"[core]\nworktree = a \\\n b \\\n",
+	"[extensions]\nobjectformat = sha1 \\\n",
+	"[core]\nbare = true \\\n",
+	"[extensions \"\"]\nobjectformat = sha256\n",
 }
 
 func TestOracleInputs(t *testing.T) {
@@ -306,6 +329,60 @@ func TestOracleTypedValues(t *testing.T) {
 	}
 	if _, iok := runGit(t, "config", "--file", p, "--type=int", "--get", "a.k"); iok {
 		t.Error("git accepts a bare name as an int")
+	}
+}
+
+// TestOracleDiscovery: the strict readers and Section refuse exactly the
+// repository configs that git's own repository setup refuses.
+func TestOracleDiscovery(t *testing.T) {
+	needGit(t)
+	known := map[string]bool{"noop": true, "objectformat": true}
+	cases := []string{
+		"[core]\nrepositoryformatversion = 0\n",
+		"[core]\nrepositoryformatversion = x\nrepositoryformatversion = 0\n",
+		"[core]\nrepositoryformatversion = 2147483648\nrepositoryformatversion = 0\n",
+		"[core]\nrepositoryformatversion = 0\nrepositoryformatversion = x\n",
+		"[core]\nrepositoryformatversion = 0\nbare = maybe\nbare = true\n",
+		"[core]\nrepositoryformatversion = 0\nbare = true\nbare = maybe\n",
+		"[core]\nrepositoryformatversion = 0\nbare\n",
+		"[core]\nrepositoryformatversion = 0\nworktree\n",
+		"[core]\nrepositoryformatversion = 0\nworktree\nworktree = /x\n",
+		"[core]\nrepositoryformatversion = 0\nworktree = /x\nworktree\n",
+		"[core]\nrepositoryformatversion = 1\n[extensions]\nnoop = 1\n",
+		"[core]\nrepositoryformatversion = 1\n[extensions]\nbogus = 1\n",
+		"[core]\nrepositoryformatversion = 1\n[extensions \"x\"]\nbogus = 1\n",
+		"[core]\nrepositoryformatversion = 1\n[extensions.x]\nbogus = 1\n",
+		"[core]\nrepositoryformatversion = 1\n[Extensions \"x\"]\nnoop = 1\n",
+		"[core]\nrepositoryformatversion = 1\n[extensions \"\"]\nobjectformat = sha256\n",
+		"[core]\nrepositoryformatversion = 0\nbare = true \\\n",
+		"[core]\nrepositoryformatversion = 0\nbare = true \\",
+		"[core]\nrepositoryformatversion = 0 \\\n",
+	}
+	for _, in := range cases {
+		dir := filepath.Join(t.TempDir(), "r.git")
+		if _, ok := runGit(t, "init", "--bare", dir); !ok {
+			t.Fatal("git init failed")
+		}
+		if err := os.WriteFile(filepath.Join(dir, "config"), []byte(in), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, gitOK := runGit(t, "--git-dir="+dir, "rev-parse", "--is-bare-repository")
+		cfg, err := ParseBytes([]byte(in), Limits{})
+		if err != nil {
+			t.Fatalf("%q: %v", in, err)
+		}
+		_, _, e1 := cfg.StrictBool("core.bare")
+		ver, _, e2 := cfg.StrictInt32("core.repositoryformatversion")
+		_, _, e3 := cfg.String("core.worktree")
+		refuse := e1 != nil || e2 != nil || e3 != nil
+		if !refuse && ver >= 1 {
+			for k := range cfg.Section("extensions") {
+				refuse = refuse || !known[strings.ToLower(k)]
+			}
+		}
+		if gitOK == refuse {
+			t.Errorf("%q: git accepts=%v, we refuse=%v (%v %v %v)", in, gitOK, refuse, e1, e2, e3)
+		}
 	}
 }
 

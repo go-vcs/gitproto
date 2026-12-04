@@ -9,14 +9,21 @@
 //
 // Differences from git, all in the refusing direction: a NUL byte anywhere is
 // a syntax error (git silently truncates the value at it), and a file with
-// more than Limits.MaxEntries variables is refused.
+// more than Limits.MaxEntries variables is refused. Every other input is
+// compared with git by the oracle tests (accept or refuse, and the entries).
+//
+// Memory: a parse allocates at most about ninety times the input at the default
+// bounds (TestAllocationBound); lower Limits.MaxEntries to tighten it.
 package gitconfig
 
 import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
+	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/go-vcs/gitproto/packfile"
 )
@@ -37,6 +44,8 @@ var (
 	// ErrValue matches every *ValueError: a value that is not a boolean or an
 	// integer, or an integer out of range.
 	ErrValue = errors.New("gitconfig: bad value")
+	// ErrMissingValue matches a *ValueError for a bare `name` read as a string.
+	ErrMissingValue = errors.New("gitconfig: missing value")
 )
 
 // Limits bounds a parse; a zero field means the default.
@@ -60,21 +69,27 @@ func (e *SyntaxError) Is(target error) bool { return target == ErrSyntax }
 
 // ValueError reports a variable whose value cannot be read as asked.
 type ValueError struct {
-	Name, Value, Want string // Want is "bool", "int" or "int32"
+	Name, Value, Want string // Want is "bool", "int", "int32" or "string"
 	Line              int
 	Range             bool // the number is well formed but out of range
+	Missing           bool // a bare `name` where a value is required
 }
 
 func (e *ValueError) Error() string {
+	if e.Missing {
+		return fmt.Sprintf("gitconfig: missing value for %s (line %d)", e.Name, e.Line)
+	}
 	what := "bad"
 	if e.Range {
 		what = "out of range"
 	}
-	return fmt.Sprintf("gitconfig: %s %s value %q for %s (line %d)", what, e.Want, e.Value, e.Name, e.Line)
+	return fmt.Sprintf("gitconfig: %s %s value %q for %s (line %d)", what, e.Want, clip(e.Value), e.Name, e.Line)
 }
 
-// Is reports ErrValue.
-func (e *ValueError) Is(target error) bool { return target == ErrValue }
+// Is reports ErrValue, and ErrMissingValue for a bare name.
+func (e *ValueError) Is(target error) bool {
+	return target == ErrValue || target == ErrMissingValue && e.Missing
+}
 
 // Entry is one variable. Section and Key are lower-cased (they are
 // case-insensitive); Subsection is exactly as written, except that the
@@ -124,7 +139,11 @@ func Parse(r io.Reader, lim Limits) (*Config, error) {
 	if lim.MaxEntries <= 0 {
 		lim.MaxEntries = DefaultMaxEntries
 	}
-	b, err := io.ReadAll(io.LimitReader(r, lim.MaxBytes+1))
+	n := lim.MaxBytes
+	if n < math.MaxInt64 { // one byte over the bound proves it is exceeded; no wrap
+		n++
+	}
+	b, err := io.ReadAll(io.LimitReader(r, n))
 	if err != nil {
 		return nil, err
 	}
@@ -161,6 +180,8 @@ type parser struct {
 	// position of the last byte returned by next, for errors
 	cl, cc int
 
+	kbuf, vbuf, sbuf []byte // scratch, see variable and value
+
 	max int
 	cfg Config
 
@@ -193,6 +214,33 @@ func (p *parser) next() int {
 
 func (p *parser) errf(format string, a ...any) error {
 	return &SyntaxError{Line: p.cl, Col: p.cc, Msg: fmt.Sprintf(format, a...)}
+}
+
+// chr names one input byte for an error: a printable ASCII byte quoted, any
+// other as hex (so a byte >= 0x80 is not shown as a Latin-1 letter).
+func chr(c int) string {
+	switch {
+	case c == eof:
+		return "end of input"
+	case c >= 0x20 && c < 0x7f:
+		return strconv.QuoteRune(rune(c))
+	}
+	return fmt.Sprintf("0x%02x", c)
+}
+
+// maxQuoted bounds the part of a config value that an error message echoes.
+const maxQuoted = 64
+
+// clip shortens s to maxQuoted bytes (on a rune boundary) for an error text.
+func clip(s string) string {
+	if len(s) <= maxQuoted {
+		return s
+	}
+	n := maxQuoted
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n] + "..."
 }
 
 func isSpace(c int) bool { return c == ' ' || c == '\t' || c == '\n' || c == '\r' }
@@ -231,7 +279,7 @@ func (p *parser) parse() error {
 				return err
 			}
 		default:
-			return p.errf("unexpected character %q", rune(c))
+			return p.errf("unexpected character %s", chr(c))
 		}
 	}
 }
@@ -260,24 +308,30 @@ func (p *parser) section_() error {
 				return p.errf("empty section name")
 			}
 			return p.setSection(string(name), "", false)
-		case c == ' ' || c == '\t':
+		case isHdrSpace(c):
 			return p.extendedSection(string(name))
 		case isAlnum(c) || c == '-' || c == '.':
 			name = append(name, lower(c))
 		case c == eof || c == '\n':
 			return p.errf("unterminated section header")
 		default:
-			return p.errf("invalid character %q in section name", rune(c))
+			return p.errf("invalid character %s in section name", chr(c))
 		}
 	}
 }
 
+// isHdrSpace is the white space git allows between a section name and its
+// quoted subsection: space, tab and CR (checked against git; \v and \f are
+// refused by it).
+func isHdrSpace(c int) bool {
+	return c == ' ' || c == '\t' || c == '\r'
+}
+
+// extendedSection parses `"sub"]` after `[name `. A dotted name keeps its dot:
+// git reads [a.b "c"] as the variable names a.b.c.k, the same as [a "b.c"].
 func (p *parser) extendedSection(name string) error {
-	if strings.IndexByte(name, '.') >= 0 {
-		return p.errf("section %q cannot have both a dot and a quoted subsection", name)
-	}
 	c := p.next()
-	for c == ' ' || c == '\t' {
+	for isHdrSpace(c) {
 		c = p.next()
 	}
 	if c != '"' {
@@ -314,10 +368,13 @@ func (p *parser) extendedSection(name string) error {
 // setSection records a header. A dotted name is the deprecated
 // [section.subsection] form: split at the first dot, already lower-cased.
 func (p *parser) setSection(name, sub string, hasSub bool) error {
-	if !hasSub {
-		if i := strings.IndexByte(name, '.'); i >= 0 {
-			name, sub, hasSub = name[:i], name[i+1:], true
+	if i := strings.IndexByte(name, '.'); i >= 0 {
+		if hasSub {
+			sub = name[i+1:] + "." + sub
+		} else {
+			sub = name[i+1:]
 		}
+		name, hasSub = name[:i], true
 	}
 	p.haveSection, p.section, p.sub, p.hasSub = true, name, sub, hasSub
 	return nil
@@ -326,12 +383,13 @@ func (p *parser) setSection(name, sub string, hasSub bool) error {
 // variable parses `name`, `name = value` after the first letter of name.
 func (p *parser) variable(first byte) error {
 	line := p.cl
-	key := []byte{lower(int(first))}
+	key := append(p.kbuf[:0], lower(int(first)))
 	c := p.next()
 	for isAlnum(c) || c == '-' {
 		key = append(key, lower(c))
 		c = p.next()
 	}
+	p.kbuf = key
 	for c == ' ' || c == '\t' {
 		c = p.next()
 	}
@@ -347,21 +405,24 @@ func (p *parser) variable(first byte) error {
 	case c == 0:
 		return p.errf("NUL byte")
 	default:
-		return p.errf("unexpected character %q after the variable name", rune(c))
+		return p.errf("unexpected character %s after the variable name", chr(c))
 	}
 	if len(p.cfg.Entries) >= p.max {
 		return fmt.Errorf("%w: more than %d variables", ErrTooLarge, p.max)
 	}
-	p.cfg.Entries = append(p.cfg.Entries, e)
+	p.cfg.Entries = push(p.cfg.Entries, e, p.max)
 	p.noteInclude(e)
 	return nil
 }
 
 // value parses a value after '=' up to the end of the line.
 func (p *parser) value() (string, error) {
-	var v []byte
+	// Scratch buffers are shared by every value of the parse: one string
+	// allocation per value instead of a growing buffer each.
+	v := p.vbuf[:0]
+	space := p.sbuf[:0] // unquoted whitespace seen since the last kept byte
 	quoted, comment := false, false
-	var space []byte // unquoted whitespace seen since the last kept byte
+	defer func() { p.vbuf, p.sbuf = v[:0], space[:0] }()
 	for {
 		c := p.next()
 		switch {
@@ -386,7 +447,9 @@ func (p *parser) value() (string, error) {
 			switch c {
 			case '\n':
 				// Continuation: the backslash and the line end vanish.
-				// The whitespace seen before them is kept as it is.
+				// The whitespace seen before them is kept (git does not drop
+				// it as trailing, even when nothing follows).
+				p.flush(&v, &space)
 				continue
 			case 'n':
 				r = '\n'
@@ -401,9 +464,10 @@ func (p *parser) value() (string, error) {
 				if quoted {
 					return "", p.errf("unterminated quoted value")
 				}
+				p.flush(&v, &space)
 				return string(v), nil
 			default:
-				return "", p.errf("invalid escape sequence \\%c", rune(c))
+				return "", p.errf("invalid escape sequence after a backslash: %s", chr(c))
 			}
 			p.flush(&v, &space)
 			v = append(v, r)
@@ -423,11 +487,23 @@ func (p *parser) flush(v *[]byte, space *[]byte) {
 	*space = (*space)[:0]
 }
 
+// push appends x to s, doubling the capacity (never above limit) when full:
+// append grows large slices by only 1.25, which makes the total allocated about
+// five times the final size.
+func push[T any](s []T, x T, limit int) []T {
+	if n := len(s); n == cap(s) {
+		grown := make([]T, n, max(min(max(2*n, 16), limit), n+1))
+		copy(grown, s)
+		s = grown
+	}
+	return append(s, x)
+}
+
 func (p *parser) noteInclude(e Entry) {
 	switch {
 	case e.Section == "include" && !e.HasSubsection && e.Key == "path":
-		p.cfg.Includes = append(p.cfg.Includes, Include{Line: e.Line, Name: e.Name(), Value: e.Value})
+		p.cfg.Includes = push(p.cfg.Includes, Include{Line: e.Line, Name: e.Name(), Value: e.Value}, p.max)
 	case e.Section == "includeif" && e.HasSubsection && e.Key == "path":
-		p.cfg.Includes = append(p.cfg.Includes, Include{Line: e.Line, Name: e.Name(), Value: e.Value, Condition: e.Subsection, Conditional: true})
+		p.cfg.Includes = push(p.cfg.Includes, Include{Line: e.Line, Name: e.Name(), Value: e.Value, Condition: e.Subsection, Conditional: true}, p.max)
 	}
 }

@@ -74,7 +74,6 @@ func TestSyntaxErrors(t *testing.T) {
 		{"digit first", "[a]\n1k = v\n", 2, 1},
 		{"unterminated header", "[a\nk=v\n", 1, 3},
 		{"bad section char", "[a_b]\n", 1, 3},
-		{"dot and subsection", "[a.b \"c\"]\n", 1, 5},
 		{"missing quote", "[a b]\n", 1, 4},
 		{"unterminated subsection", "[a \"b\n", 1, 6},
 		{"junk after subsection", "[a \"b\"x]\n", 1, 7},
@@ -203,8 +202,8 @@ func TestLookupCaseRules(t *testing.T) {
 	if len(ext) != 2 || ext["objectformat"].Value != "sha1" || ext["noop"].HasValue {
 		t.Errorf("Section = %+v", ext)
 	}
-	if len(cfg.Section("remote")) != 0 {
-		t.Error("Section must skip entries with a subsection")
+	if r := cfg.Section("remote"); len(r) != 1 || r["Origin.url"].Value != "u" {
+		t.Errorf("Section must keep entries with a subsection: %+v", r)
 	}
 	cfg2, _ := ParseBytes([]byte("[a]\nk=1\nk=2\n"), Limits{})
 	if v, _ := cfg2.Get("a.k"); v != "2" {
@@ -212,6 +211,93 @@ func TestLookupCaseRules(t *testing.T) {
 	}
 	if got := cfg2.All("a.k"); len(got) != 2 || got[0].Value != "1" {
 		t.Errorf("All = %+v", got)
+	}
+}
+
+func TestSectionSeesSubsections(t *testing.T) {
+	for _, in := range []string{"[extensions \"x\"]\nbogus = 1\n", "[extensions.x]\nbogus = 1\n"} {
+		cfg, err := ParseBytes([]byte(in), Limits{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if e, ok := cfg.Section("extensions")["x.bogus"]; !ok || e.Value != "1" {
+			t.Errorf("%q: Section = %+v", in, cfg.Section("extensions"))
+		}
+	}
+}
+
+func TestDottedHeaderWithSubsection(t *testing.T) {
+	for _, in := range []string{"[a.b \"c\"]\nk=1\n", "[a \"b.c\"]\nk=1\n", "[a\r\"b.c\"]\nk=1\n", "[a \r\t\"b.c\"]\nk=1\n"} {
+		cfg, err := ParseBytes([]byte(in), Limits{})
+		if err != nil {
+			t.Fatalf("%q: %v", in, err)
+		}
+		if v, ok := cfg.Get("a.b.c.k"); !ok || v != "1" {
+			t.Errorf("%q: Get = %q %v", in, v, ok)
+		}
+	}
+}
+
+func TestStrictReaders(t *testing.T) {
+	cfg, err := ParseBytes([]byte("[a]\nv = x\nv = 0\nb = maybe\nb = true\nw\nw = /x\nok = 1\nok = 2\nbare\n[c]\nn = 3\nn = 4\nflag = no\nflag = yes\ns = p\ns = q\n"), Limits{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The lenient readers see only the last occurrence.
+	if v, _, err := cfg.Int32("a.v"); err != nil || v != 0 {
+		t.Errorf("Int32 = %d, %v", v, err)
+	}
+	var ve *ValueError
+	if _, set, err := cfg.StrictInt32("a.v"); !set || !errors.Is(err, ErrValue) || !errors.As(err, &ve) || ve.Line != 2 || ve.Want != "int32" {
+		t.Errorf("StrictInt32 = %v %v", set, err)
+	}
+	if _, set, err := cfg.StrictBool("a.b"); !set || !errors.Is(err, ErrValue) || !errors.As(err, &ve) || ve.Line != 4 || ve.Want != "bool" {
+		t.Errorf("StrictBool = %v %v", set, err)
+	}
+	if v, set, err := cfg.StrictInt32("a.ok"); err != nil || !set || v != 2 {
+		t.Errorf("StrictInt32 ok = %d %v %v", v, set, err)
+	}
+	if v, set, err := cfg.StrictInt32("c.n"); err != nil || !set || v != 4 {
+		t.Errorf("StrictInt32 c.n = %d %v %v", v, set, err)
+	}
+	if v, set, err := cfg.StrictBool("c.flag"); err != nil || !set || !v {
+		t.Errorf("StrictBool c.flag = %v %v %v", v, set, err)
+	}
+	if v, set, err := cfg.StrictBool("c.none"); err != nil || set || v {
+		t.Errorf("StrictBool absent = %v %v %v", v, set, err)
+	}
+	if v, set, err := cfg.StrictInt32("c.none"); err != nil || set || v != 0 {
+		t.Errorf("StrictInt32 absent = %v %v %v", v, set, err)
+	}
+	if _, set, err := cfg.StrictInt32("a.bare"); !set || !errors.Is(err, ErrValue) {
+		t.Errorf("StrictInt32 bare = %v %v", set, err)
+	}
+	if _, set, err := cfg.StrictInt32("a.b"); !set || !errors.Is(err, ErrValue) || !errors.As(err, &ve) || ve.Range {
+		t.Errorf("StrictInt32 non-number = %v %v", set, err)
+	}
+	if _, set, err := cfg.StrictInt32("a.big"); set || err != nil {
+		t.Errorf("StrictInt32 absent = %v %v", set, err)
+	}
+	big, _ := ParseBytes([]byte("[a]\nbig = 2147483648\n"), Limits{})
+	if _, _, err := big.StrictInt32("a.big"); !errors.As(err, &ve) || !ve.Range {
+		t.Errorf("StrictInt32 range = %v", err)
+	}
+	// String: a bare name is a missing value, even before a later value.
+	_, set, err := cfg.String("a.w")
+	if !set || !errors.Is(err, ErrMissingValue) || !errors.Is(err, ErrValue) || !errors.As(err, &ve) || ve.Line != 6 || !strings.Contains(err.Error(), "missing value for a.w") {
+		t.Errorf("String bare = %v %v", set, err)
+	}
+	if v, set, err := cfg.String("c.s"); err != nil || !set || v != "q" {
+		t.Errorf("String = %q %v %v", v, set, err)
+	}
+	if v, set, err := cfg.String("c.none"); err != nil || set || v != "" {
+		t.Errorf("String absent = %q %v %v", v, set, err)
+	}
+	if errors.Is(&ValueError{}, ErrMissingValue) || !errors.Is(&ValueError{}, ErrValue) {
+		t.Error("only a Missing ValueError matches ErrMissingValue")
+	}
+	if all := cfg.All("a.w"); len(all) != 2 || all[0].HasValue || !all[1].HasValue {
+		t.Error("Lookup must tell a bare name from an empty value")
 	}
 }
 
