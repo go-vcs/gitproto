@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -37,6 +38,9 @@ func notRoot(t *testing.T) {
 	t.Helper()
 	if os.Geteuid() == 0 {
 		t.Skip("root reads files whatever their mode")
+	}
+	if runtime.GOOS == "windows" {
+		t.Skip("chmod 000 does not deny reads on Windows")
 	}
 }
 
@@ -392,7 +396,7 @@ func TestOpenPackFailures(t *testing.T) {
 	wantMsg(t, "idx dir", open(dir, Limits{}), packfile.ErrCorrupt, "not a regular file")
 
 	// unreadable files
-	if os.Geteuid() != 0 {
+	if os.Geteuid() != 0 && runtime.GOOS != "windows" {
 		for _, ext := range []string{".pack", ".idx"} {
 			dir := fresh()
 			fs, _ := filepath.Glob(filepath.Join(dir, "pack", "*"+ext))

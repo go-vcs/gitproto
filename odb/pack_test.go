@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime/debug"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -578,6 +579,9 @@ func TestFormatChecks(t *testing.T) {
 // An object at an offset above 2 GiB, in a sparse pack, through a real idx with
 // a 64-bit offset table.
 func TestLargeOffsetPack(t *testing.T) {
+	if strconv.IntSize == 32 {
+		t.Skip("a 32-bit process cannot open a file above 2 GiB without O_LARGEFILE (EOVERFLOW)")
+	}
 	dir := newObjects(t)
 	content := []byte("an object far into the pack")
 	id := oid(packfile.Blob, content)
