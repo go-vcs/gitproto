@@ -201,3 +201,15 @@ git pays at this point of a push too.
 2026-12-01: not measured. The 1-min load of the host was 12.4 when the harness
 was written (limit 8), so the run is deferred, not skipped silently; the
 numbers go here when it is run.
+
+## `odb` read of every object against `git cat-file --batch-all-objects --batch`
+
+Harness: `GITPROTO_BENCH_REPO=<clone of go-fleettools/fleettools> go test -run
+'^$' -bench ReadAll -benchtime 20x -count 3 ./odb/` (`odb/bench_test.go`), one
+core, every object of the 8.4 MB-pack reference repository read once per
+iteration; the git side is one `cat-file --batch` process fed the same ids.
+
+2026-12-03: not measured. The 1-min load of the host was 34 to 43 when the
+harness was written (limit 8), so the run is deferred, not skipped silently;
+the numbers go here when it is run. If odb is slower than git, that is an open
+defect.

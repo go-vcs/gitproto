@@ -1,0 +1,767 @@
+// Package odb is a read-only, on-disk git object store that implements
+// packfile.Store. It reads loose objects (objects/xx/yyyy...) and packs
+// (objects/pack/pack-*.pack with their idx v2), in Go: no git binary at run
+// time.
+//
+// Formats: git's gitformat-pack (pack entry header, OFS_DELTA/REF_DELTA, idx
+// v2) and gitrepository-layout (objects/ tree).
+//
+// Out of scope, and refused or ignored explicitly:
+//
+//   - alternates (objects/info/alternates with an entry): Open refuses, because
+//     ignoring them would report present objects as absent. http-alternates are
+//     ignored (they are for the HTTP fetcher). Alternates and the object format
+//     are checked at Open only;
+//   - idx version 1: refused (ErrUnsupported);
+//   - SHA-256 repositories (extensions.objectFormat other than sha1 in the
+//     repository config): Open refuses;
+//   - multi-pack-index, commit-graph, bitmaps, reverse indexes, promisor
+//     packs: ignored, they are accelerations and every pack keeps its own idx;
+//   - the idx checksum and the pack checksum are not verified at Open (git does
+//     not either); a packed object's SHA-1 is recomputed on every Read instead,
+//     unless Limits.TrustPackIndex is set.
+//
+// # Hostile repository contents
+//
+// The store assumes the owner of the repository writes its files. Only regular
+// files are read: a symlink, a FIFO, a device or a directory in place of a
+// pack, an idx, an alternates file or a loose object is refused (a FIFO would
+// block forever), without waiting on it. A symlinked directory below the
+// objects directory (objects/xx, objects/pack) is followed only while it
+// stays inside the objects directory (os.Root), and refused when it leaves it.
+// The repository config, which is outside the objects directory, is read after
+// following a symlink, but only if it is a regular file.
+//
+// Errors carry file-system paths, the content of objects/info/alternates and a
+// few bytes of a corrupt object header: they are for the operator's log, and
+// must not be relayed to a remote client as they are.
+//
+// # Memory
+//
+// Every live pack's idx is held in memory (Limits.MaxIdxBytes each,
+// Limits.MaxIdxTotalBytes together). One call peaks at about three
+// MaxObjectBytes (a base, a delta and a result), per concurrent call.
+package odb
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"math"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"github.com/go-vcs/gitproto/packfile"
+)
+
+// ErrUnsupported: the repository uses a feature this store does not read.
+var ErrUnsupported = errors.New("odb: unsupported repository feature")
+
+// ErrClosed: the store was closed.
+var ErrClosed = errors.New("odb: store is closed")
+
+func wrapf(err error, format string, a ...any) error {
+	return fmt.Errorf("%w: %s", err, fmt.Sprintf(format, a...))
+}
+
+// Limits bounds what one store and one call may spend. A zero field takes its
+// default; a negative one is an error.
+type Limits struct {
+	// MaxObjectBytes is the largest object, delta result or delta payload the
+	// store reconstructs (default 64 MiB, at most 2 GiB - 1). Read's own max is
+	// clamped to it.
+	MaxObjectBytes int
+	// MaxInflateBytes bounds the bytes one call inflates: the declared size of
+	// every pack entry and loose object it reads, a delta chain's base and
+	// payloads together (default 4 x MaxObjectBytes).
+	MaxInflateBytes int64
+	// MaxDeltaWork bounds the bytes one call materialises by applying deltas,
+	// the sum of the size of every intermediate result (default 256 x
+	// MaxObjectBytes, about 16 GiB with the default MaxObjectBytes: a chain of
+	// 250 objects of the largest size still fits). It is what stops a chain of
+	// tiny deltas over one big base from making a call copy depth x size bytes,
+	// but one Read may still copy that much: a server should lower it or give
+	// each call a context deadline.
+	MaxDeltaWork int64
+	// MaxDeltaDepth bounds a delta chain (default 4095, git's own maximum
+	// pack depth; its default is 50).
+	MaxDeltaDepth int
+	// MaxIdxBytes bounds one pack index, which is held in memory (default 1 GiB).
+	MaxIdxBytes int64
+	// MaxIdxTotalBytes bounds the pack indexes held in memory together (default
+	// 2 x MaxIdxBytes).
+	MaxIdxTotalBytes int64
+	// MaxPacks bounds the packs held open at once (default 1024). Only packs
+	// that are on disk count: one that gc or repack deleted is dropped at the
+	// next scan.
+	MaxPacks int
+	// TrustPackIndex turns off the check that a packed object hashes to the id
+	// the idx gave it. By default every packed object Read returns is hashed
+	// (SHA-1DC, as git does) and a mismatch is refused, because an idx written
+	// by the repository owner could otherwise make the store return arbitrary
+	// content under any id. Set it for a store whose packs the server indexed
+	// itself. Loose objects are always verified.
+	TrustPackIndex bool
+}
+
+// intBits is the width of int, a variable so a test can take the 32-bit path.
+var intBits = strconv.IntSize
+
+// maxIdxCeiling is the largest MaxIdxBytes accepted: one byte under what a
+// slice can hold on 32 bits, 1 EiB on 64 (so that 2x it and +1 cannot overflow).
+func maxIdxCeiling() int64 {
+	if intBits == 32 {
+		return math.MaxInt32 - 1
+	}
+	return 1 << 60
+}
+
+func (l Limits) withDefaults() (Limits, error) {
+	if l.MaxObjectBytes < 0 || l.MaxInflateBytes < 0 || l.MaxDeltaWork < 0 || l.MaxDeltaDepth < 0 ||
+		l.MaxIdxBytes < 0 || l.MaxIdxTotalBytes < 0 || l.MaxPacks < 0 {
+		return l, errors.New("odb: negative limit")
+	}
+	if l.MaxObjectBytes == 0 {
+		l.MaxObjectBytes = 64 << 20
+	}
+	if int64(l.MaxObjectBytes) > 1<<31-1 {
+		return l, errors.New("odb: MaxObjectBytes above 2 GiB - 1")
+	}
+	if l.MaxInflateBytes == 0 {
+		l.MaxInflateBytes = 4 * int64(l.MaxObjectBytes)
+	}
+	if l.MaxDeltaWork == 0 {
+		// 256 = git's own ceiling on a chain it writes (pack-objects --depth
+		// is at most 4095, in practice 50, and 250 for the old gc
+		// --aggressive): a chain of that depth over an object of the largest
+		// size allowed is read with the defaults.
+		l.MaxDeltaWork = 256 * int64(l.MaxObjectBytes)
+	}
+	if l.MaxDeltaDepth == 0 {
+		l.MaxDeltaDepth = 4095
+	}
+	// An idx is read into one slice, so its bound must fit the address space,
+	// with the byte that detects a file that grew, and the sums below must not
+	// overflow.
+	if l.MaxIdxBytes == 0 {
+		l.MaxIdxBytes = 1 << 30
+		if intBits == 32 {
+			l.MaxIdxBytes = 1 << 27
+		}
+	}
+	if l.MaxIdxBytes > maxIdxCeiling() {
+		return l, errors.New("odb: MaxIdxBytes does not fit the address space")
+	}
+	if l.MaxIdxTotalBytes == 0 {
+		l.MaxIdxTotalBytes = 2 * l.MaxIdxBytes // cannot overflow: the ceiling is 2^60
+	}
+	if l.MaxPacks == 0 {
+		l.MaxPacks = 1024
+	}
+	return l, nil
+}
+
+const (
+	// settleWindow: a directory whose mtime is older than this at the time it
+	// was listed is "settled" (git's racily-clean rule for its index): any
+	// change after the listing gets a later mtime, whatever the file system's
+	// timestamp granularity, so an unchanged settled directory need not be
+	// listed again.
+	settleWindow = 2 * time.Second
+)
+
+// maxPackDirEntries bounds the entries read from objects/pack. A variable so a
+// test can lower it.
+var maxPackDirEntries = 1 << 16
+
+// listed is a test seam, called at each listing of objects/pack.
+var listed = func() {}
+
+// Store is an object store over one objects directory. It is safe for
+// concurrent use.
+type Store struct {
+	dir  string
+	root *os.Root
+	lim  Limits
+
+	closed  atomic.Bool
+	started atomic.Uint64 // scans begun, counted under mu
+	packs   atomic.Pointer[[]*pack]
+
+	mu       sync.Mutex // serializes scans and guards what follows
+	known    map[string]*pack
+	bad      map[string]badPack // packs that failed, by name
+	idxTotal int64
+	sig      dirSig
+	lastErr  error
+}
+
+// badPack remembers a pack that failed to load, with the stat of both files, so
+// an unchanged one is not read and validated again by every miss.
+type badPack struct {
+	pack, idx fs.FileInfo
+	err       error
+}
+
+// dirSig is what a clean scan saw of objects/pack.
+type dirSig struct {
+	fi      fs.FileInfo
+	settled bool
+	err     error // the remembered bad pack's error, when that is all the scan found
+}
+
+var _ packfile.Store = (*Store)(nil)
+
+// Open opens the objects directory (".git/objects"). It loads every pack index
+// present, validating each completely.
+func Open(objectsDir string, lim Limits) (*Store, error) {
+	lim, err := lim.withDefaults()
+	if err != nil {
+		return nil, err
+	}
+	fi, err := os.Stat(objectsDir)
+	if err != nil {
+		return nil, err
+	}
+	if !fi.IsDir() {
+		return nil, fmt.Errorf("odb: %s is not a directory", objectsDir)
+	}
+	root, err := os.OpenRoot(objectsDir)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkFormat(root, objectsDir); err != nil {
+		root.Close()
+		return nil, err
+	}
+	s := &Store{dir: objectsDir, root: root, lim: lim, known: map[string]*pack{}, bad: map[string]badPack{}}
+	empty := []*pack{}
+	s.packs.Store(&empty)
+	if err := s.rescan(forceScan); err != nil {
+		s.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+// Close closes the pack files; a pack a call in flight still reads is closed
+// when that call returns. Every later call fails with ErrClosed.
+func (s *Store) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed.Swap(true) {
+		return nil
+	}
+	var first error
+	for _, p := range s.known {
+		if err := p.unref(); err != nil && first == nil {
+			first = err
+		}
+	}
+	s.known, s.bad, s.idxTotal, s.sig = map[string]*pack{}, map[string]badPack{}, 0, dirSig{}
+	empty := []*pack{}
+	s.packs.Store(&empty)
+	if err := s.root.Close(); err != nil && first == nil {
+		first = err
+	}
+	return first
+}
+
+const maxSmallFile = 1 << 20
+
+// readSmall reads at most maxSmallFile bytes from a regular file f.
+func readSmall(f *os.File, name string) ([]byte, error) {
+	b, err := sys.readAll(io.LimitReader(f, maxSmallFile+1), 512)
+	if err != nil {
+		return nil, err
+	}
+	if len(b) > maxSmallFile {
+		return nil, wrapf(packfile.ErrLimit, "%s is larger than %d bytes", name, maxSmallFile)
+	}
+	return b, nil
+}
+
+// readConfig reads the repository config, which lies outside the objects
+// directory. A symlink is followed, as git does, but the file must be regular
+// and is opened without waiting on a FIFO.
+func readConfig(path string) ([]byte, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	fi, err := sys.stat(f)
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, corrupt("repository config is not a regular file (%v)", fi.Mode().Type())
+	}
+	return readSmall(f, path)
+}
+
+func configPath(objectsDir string) string {
+	return filepath.Join(filepath.Dir(filepath.Clean(objectsDir)), "config")
+}
+
+// checkFormat refuses alternates and a non-SHA-1 object format.
+func checkFormat(root *os.Root, objectsDir string) error {
+	f, _, err := openRegular(root, "info/alternates", "objects/info/alternates")
+	switch {
+	case err == nil:
+		alt, rerr := readSmall(f, "objects/info/alternates")
+		f.Close()
+		if rerr != nil {
+			return rerr
+		}
+		for _, l := range strings.Split(string(alt), "\n") {
+			if l = strings.TrimSpace(l); l != "" && l[0] != '#' {
+				return wrapf(ErrUnsupported, "objects/info/alternates lists %q: alternates are not read", l)
+			}
+		}
+	case !errors.Is(err, fs.ErrNotExist):
+		return err
+	}
+	cfg, err := readConfig(configPath(objectsDir))
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if f := objectFormat(string(cfg)); f != "" && !strings.EqualFold(f, "sha1") {
+		return wrapf(ErrUnsupported, "extensions.objectFormat = %s", f)
+	}
+	return nil
+}
+
+// objectFormat returns the value of [extensions] objectFormat in a git config,
+// or "" when it is not set. Section and key names are case-insensitive; a
+// quoted value is unquoted; a trailing comment is dropped.
+func objectFormat(cfg string) string {
+	in := false
+	for _, l := range strings.Split(cfg, "\n") {
+		l = strings.TrimSpace(l)
+		if l == "" || l[0] == '#' || l[0] == ';' {
+			continue
+		}
+		if l[0] == '[' {
+			end := strings.IndexByte(l, ']')
+			if end < 0 {
+				in = false
+				continue
+			}
+			in = strings.EqualFold(strings.TrimSpace(l[1:end]), "extensions")
+			l = strings.TrimSpace(l[end+1:])
+			if l == "" {
+				continue
+			}
+		}
+		if !in {
+			continue
+		}
+		k, v, _ := strings.Cut(l, "=")
+		if !strings.EqualFold(strings.TrimSpace(k), "objectformat") {
+			continue
+		}
+		if i := strings.IndexAny(v, "#;"); i >= 0 {
+			v = v[:i]
+		}
+		return strings.Trim(strings.TrimSpace(v), `"`)
+	}
+	return ""
+}
+
+// forceScan is the rescan argument that always scans (Open).
+const forceScan = ^uint64(0)
+
+// rescan makes the packs held match objects/pack (git's reprepare_packed_git).
+// seq is s.started as the caller read it AFTER its lookup missed: when a scan
+// began after that, its listing is no older than the miss and has completed,
+// so the caller shares its result; a scan that merely finished after the caller
+// started, but began before the miss, could have listed the directory before
+// the pack was installed, and is not enough. With forceScan it always scans.
+//
+// A pack that is malformed fails the scan, and the scan loads the rest: a store
+// never answers "absent" because it skipped a pack it could not read. The
+// failure is remembered with the stat of the two files, so an unchanged bad
+// pack is not read again by every miss, and an unchanged settled directory is
+// not listed again (settleWindow).
+func (s *Store) rescan(seq uint64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed.Load() {
+		return ErrClosed
+	}
+	if seq != forceScan && s.started.Load() != seq {
+		return s.lastErr
+	}
+	s.started.Add(1)
+	s.lastErr = s.scan()
+	return s.lastErr
+}
+
+func sameStat(a, b fs.FileInfo) bool {
+	return a != nil && b != nil && os.SameFile(a, b) && a.Size() == b.Size() && a.ModTime().Equal(b.ModTime())
+}
+
+// listPacks returns the base names (pack-xxx) of the idx files in objects/pack.
+func (s *Store) listPacks(d *os.File) ([]string, error) {
+	listed()
+	var names []string
+	total := 0
+	for {
+		ents, err := d.ReadDir(1024)
+		for _, e := range ents {
+			if total++; total > maxPackDirEntries {
+				return nil, limitf("objects/pack holds more than %d entries", maxPackDirEntries)
+			}
+			if n := e.Name(); strings.HasPrefix(n, "pack-") && strings.HasSuffix(n, ".idx") {
+				names = append(names, strings.TrimSuffix(n, ".idx"))
+			}
+		}
+		if err == io.EOF {
+			return names, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+}
+
+func (s *Store) scan() error {
+	d, dfi, err := openDir(s.root, "pack", "objects/pack")
+	var names []string
+	var sig dirSig
+	if err == nil {
+		defer d.Close()
+		if sameStat(s.sig.fi, dfi) && s.sig.settled && s.badUnchanged() {
+			return s.sig.err
+		}
+		// dfi was read before the listing: a change in between shows as a
+		// later mtime at the next scan, never as a missed one.
+		listedAt := time.Now()
+		if names, err = s.listPacks(d); err == nil {
+			sig = dirSig{fi: dfi, settled: listedAt.Sub(dfi.ModTime()) > settleWindow}
+		}
+	}
+	s.sig = dirSig{}
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	live := make(map[string]bool, len(names))
+	for _, n := range names {
+		live[n] = true
+	}
+	changed := false
+	// A pack whose idx is gone from the directory was deleted (gc, repack):
+	// let it go, its descriptor and idx with it, once no call reads it.
+	for name, p := range s.known {
+		if !live[name] {
+			delete(s.known, name)
+			s.idxTotal -= p.idxBytes
+			p.unref()
+			changed = true
+		}
+	}
+	for name := range s.bad {
+		if !live[name] {
+			delete(s.bad, name)
+		}
+	}
+	sort.Strings(names)
+	var first error
+	onlyBad := true // every error so far is a remembered bad pack, unchanged
+	note := func(err error) {
+		if first == nil {
+			first = err
+		}
+		onlyBad = false
+	}
+	for _, name := range names {
+		if s.known[name] != nil {
+			continue
+		}
+		pi, err := s.root.Lstat("pack/" + name + ".pack")
+		if err != nil {
+			if !errors.Is(err, fs.ErrNotExist) { // git installs the pack before its idx; a lone idx is not a pack yet
+				note(err)
+			}
+			continue
+		}
+		ii, err := s.root.Lstat("pack/" + name + ".idx")
+		if err != nil {
+			if !errors.Is(err, fs.ErrNotExist) {
+				note(err)
+			}
+			continue
+		}
+		if b, ok := s.bad[name]; ok && sameStat(b.pack, pi) && sameStat(b.idx, ii) {
+			if first == nil {
+				first = b.err
+			}
+			continue
+		}
+		if len(s.known) >= s.lim.MaxPacks {
+			note(limitf("more than %d packs", s.lim.MaxPacks))
+			break
+		}
+		if ii.Mode().IsRegular() && ii.Size() <= s.lim.MaxIdxBytes && ii.Size() > s.lim.MaxIdxTotalBytes-s.idxTotal {
+			note(limitf("pack indexes would hold more than %d bytes in memory", s.lim.MaxIdxTotalBytes))
+			continue
+		}
+		p, err := s.openPack(name)
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+			if errors.Is(err, packfile.ErrCorrupt) || errors.Is(err, packfile.ErrLimit) || errors.Is(err, ErrUnsupported) {
+				// Remembered from now on: the next scan skips it while its
+				// two files keep their stat, so it does not unsettle the directory.
+				s.bad[name] = badPack{pack: pi, idx: ii, err: err}
+				if first == nil {
+					first = err
+				}
+				continue
+			}
+			note(err)
+			continue
+		}
+		delete(s.bad, name)
+		s.known[name] = p
+		s.idxTotal += p.idxBytes
+		changed = true
+	}
+	if changed {
+		next := make([]*pack, 0, len(s.known))
+		for _, p := range s.known {
+			next = append(next, p)
+		}
+		sort.Slice(next, func(i, j int) bool { return next[i].name < next[j].name })
+		s.packs.Store(&next)
+	}
+	// A remembered bad pack does not keep the directory from settling: the
+	// signature is kept with its error, and badUnchanged re-stats those packs.
+	if first == nil || onlyBad {
+		sig.err = first
+		s.sig = sig
+	}
+	return first
+}
+
+// badUnchanged reports whether every remembered bad pack still has the stat it
+// was remembered with, two Lstat calls per bad pack, so that a settled
+// directory is not listed again for the sake of one corrupt pair.
+func (s *Store) badUnchanged() bool {
+	for name, b := range s.bad {
+		pi, err := s.root.Lstat("pack/" + name + ".pack")
+		if err != nil || !sameStat(b.pack, pi) {
+			return false
+		}
+		ii, err := s.root.Lstat("pack/" + name + ".idx")
+		if err != nil || !sameStat(b.idx, ii) {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Store) openPack(name string) (*pack, error) {
+	pf, fi, err := openRegular(s.root, "pack/"+name+".pack", "pack "+name)
+	if err != nil {
+		return nil, err
+	}
+	ok := false
+	defer func() {
+		if !ok {
+			pf.Close()
+		}
+	}()
+	if fi.Size() < packHeader+packTrailer {
+		return nil, corrupt("pack %s is smaller than its %d bytes of header and checksum", name, packHeader+packTrailer)
+	}
+	var hdr [packHeader]byte
+	if _, err := sys.readAt(pf, hdr[:], 0); err != nil {
+		return nil, err
+	}
+	if string(hdr[:4]) != "PACK" || hdr[4] != 0 || hdr[5] != 0 || hdr[6] != 0 || hdr[7] != 2 && hdr[7] != 3 {
+		return nil, corrupt("pack %s has a bad header", name)
+	}
+	var sum [packTrailer]byte
+	if _, err := sys.readAt(pf, sum[:], fi.Size()-packTrailer); err != nil {
+		return nil, err
+	}
+
+	xf, xi, err := openRegular(s.root, "pack/"+name+".idx", "idx of pack "+name)
+	if err != nil {
+		return nil, err
+	}
+	defer xf.Close()
+	if xi.Size() > s.lim.MaxIdxBytes {
+		return nil, limitf("idx of pack %s is %d bytes, bound is %d", name, xi.Size(), s.lim.MaxIdxBytes)
+	}
+	data, err := sys.readAll(io.LimitReader(xf, s.lim.MaxIdxBytes+1), xi.Size())
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > s.lim.MaxIdxBytes {
+		return nil, limitf("idx of pack %s grew past %d bytes", name, s.lim.MaxIdxBytes)
+	}
+	x, err := parseIdx(data, fi.Size())
+	if err != nil {
+		return nil, wrapf(err, "idx of pack %s", name)
+	}
+	count := uint32(hdr[8])<<24 | uint32(hdr[9])<<16 | uint32(hdr[10])<<8 | uint32(hdr[11])
+	if int64(count) != int64(x.n) {
+		return nil, corrupt("pack %s holds %d objects, its idx lists %d", name, count, x.n)
+	}
+	if sum != x.packSum {
+		return nil, corrupt("idx of pack %s carries another pack's checksum", name)
+	}
+	ok = true
+	p := &pack{name: name, f: pf, size: fi.Size(), idx: x, idxBytes: int64(len(data))}
+	p.refs.Store(1)
+	return p, nil
+}
+
+// findPacked finds id in the packs and takes a reference on the pack that
+// holds it, for the lease's lifetime.
+func (s *Store) findPacked(l *lease, id packfile.ID) (*pack, int64, bool) {
+	for _, p := range *s.packs.Load() {
+		if i, ok := p.idx.lookup(id); ok && l.take(p) {
+			return p, p.idx.offset(i), true
+		}
+	}
+	return nil, 0, false
+}
+
+// afterMiss is a test seam, called between a lookup that missed and the scan.
+var afterMiss = func() {}
+
+// missRescan rescans after a lookup missed (or found a REF_DELTA base in
+// neither a pack nor a loose file): a pack installed since the last scan, by a
+// gc or a push, may hold the object.
+func (s *Store) missRescan(ctx context.Context) error {
+	afterMiss()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return s.rescan(s.started.Load())
+}
+
+// retry reports whether a first lookup, ending in err, is worth a rescan and a
+// second lookup.
+func retry(err error) bool {
+	return err == nil || errors.Is(err, packfile.ErrMissingBase)
+}
+
+// mapClosed turns the file-system "already closed" error that a call racing
+// Close gets from the os.Root or a pack file into ErrClosed.
+func (s *Store) mapClosed(err error) error {
+	if err != nil && (errors.Is(err, fs.ErrClosed) || errors.Is(err, os.ErrClosed)) && s.closed.Load() {
+		return ErrClosed
+	}
+	return err
+}
+
+// Type implements packfile.Store.
+func (s *Store) Type(ctx context.Context, id packfile.ID) (packfile.Type, bool, error) {
+	t, ok, err := s.typeOf(ctx, id)
+	return t, ok, s.mapClosed(err)
+}
+
+func (s *Store) typeOf(ctx context.Context, id packfile.ID) (packfile.Type, bool, error) {
+	if s.closed.Load() {
+		return 0, false, ErrClosed
+	}
+	l := &lease{}
+	defer l.release()
+	t, ok, err := s.lookupType(ctx, l, id)
+	if ok || !retry(err) {
+		return t, ok, err
+	}
+	if err := s.missRescan(ctx); err != nil {
+		return 0, false, err
+	}
+	return s.lookupType(ctx, l, id)
+}
+
+func (s *Store) lookupType(ctx context.Context, l *lease, id packfile.ID) (packfile.Type, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, false, err
+	}
+	if p, off, ok := s.findPacked(l, id); ok {
+		t, err := s.typeOfPacked(ctx, l, p, off)
+		return t, err == nil, err
+	}
+	t, _, ok, err := s.readLoose(ctx, id, 0, nil, true)
+	return t, ok && err == nil, err
+}
+
+// Read implements packfile.Store. max is clamped to Limits.MaxObjectBytes. A
+// missing object wraps packfile.ErrNotFound. A miss always rescans
+// objects/pack before it answers, so packs installed after Open (by a gc, a
+// push) are found.
+func (s *Store) Read(ctx context.Context, id packfile.ID, max int) (packfile.Type, []byte, error) {
+	t, d, err := s.read(ctx, id, max)
+	return t, d, s.mapClosed(err)
+}
+
+func (s *Store) read(ctx context.Context, id packfile.ID, max int) (packfile.Type, []byte, error) {
+	if max < 0 {
+		return 0, nil, errors.New("odb: negative max")
+	}
+	if s.closed.Load() {
+		return 0, nil, ErrClosed
+	}
+	if max > s.lim.MaxObjectBytes {
+		max = s.lim.MaxObjectBytes
+	}
+	l := &lease{}
+	defer l.release()
+	t, d, ok, err := s.lookupRead(ctx, l, id, max)
+	if ok || !retry(err) {
+		return t, d, err
+	}
+	if err := s.missRescan(ctx); err != nil {
+		return 0, nil, err
+	}
+	t, d, ok, err = s.lookupRead(ctx, l, id, max)
+	if err != nil || ok {
+		return t, d, err
+	}
+	return 0, nil, wrapf(packfile.ErrNotFound, "%s", id)
+}
+
+func (s *Store) lookupRead(ctx context.Context, l *lease, id packfile.ID, max int) (packfile.Type, []byte, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, nil, false, err
+	}
+	b := &budget{left: s.lim.MaxInflateBytes, work: s.lim.MaxDeltaWork}
+	if p, off, ok := s.findPacked(l, id); ok {
+		t, d, err := s.readPacked(ctx, l, p, off, max, b)
+		if err != nil {
+			return 0, nil, false, err
+		}
+		if !s.lim.TrustPackIndex {
+			got, err := hashObject(t, d)
+			if err != nil {
+				return 0, nil, false, err
+			}
+			if got != id {
+				return 0, nil, false, corrupt("packed object %s hashes to %s", id, got)
+			}
+		}
+		return t, d, true, nil
+	}
+	return s.readLoose(ctx, id, max, b, false)
+}

@@ -1,0 +1,183 @@
+//go:build unix
+
+package odb
+
+import (
+	"context"
+	"errors"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/go-vcs/gitproto/packfile"
+)
+
+func mkfifo(t *testing.T, path string) {
+	t.Helper()
+	if err := syscall.Mkfifo(path, 0o644); err != nil {
+		t.Skipf("mkfifo: %v", err)
+	}
+}
+
+func TestFifoNeverBlocks(t *testing.T) {
+	good, _ := blobPack("good")
+	for _, c := range []string{"pack", "idx", "config", "packdir", "packdirlink"} {
+		dir := newObjects(t)
+		switch c {
+		case "packdir":
+			os.Remove(filepath.Join(dir, "pack"))
+			mkfifo(t, filepath.Join(dir, "pack"))
+		case "packdirlink":
+			os.Remove(filepath.Join(dir, "pack"))
+			mkfifo(t, filepath.Join(dir, "fifo"))
+			if err := os.Symlink("fifo", filepath.Join(dir, "pack")); err != nil {
+				t.Skipf("symlink: %v", err)
+			}
+		case "pack":
+			mkfifo(t, filepath.Join(dir, "pack", "pack-f.pack"))
+			os.WriteFile(filepath.Join(dir, "pack", "pack-f.idx"), make([]byte, 64), 0o644)
+		case "idx":
+			good.install(t, dir)
+			fs, _ := filepath.Glob(filepath.Join(dir, "pack", "*.idx"))
+			os.Remove(fs[0])
+			mkfifo(t, fs[0])
+		case "config":
+			mkfifo(t, filepath.Join(filepath.Dir(dir), "config"))
+		}
+		within(t, "Open with a FIFO as "+c, 10*time.Second, func() {
+			s, err := Open(dir, Limits{})
+			if err == nil {
+				s.Close()
+			}
+			if err == nil {
+				t.Errorf("a FIFO as %s was accepted", c)
+			}
+		})
+	}
+}
+
+// A FIFO put in place of objects/pack after Open must not hang the misses that
+// rescan it, nor the ones queued behind them on the store's mutex.
+func TestFifoAsPackDirectoryAfterOpenNeverBlocks(t *testing.T) {
+	dir := newObjects(t)
+	s := mustOpen(t, dir, Limits{})
+	if err := os.Remove(filepath.Join(dir, "pack")); err != nil {
+		t.Fatal(err)
+	}
+	mkfifo(t, filepath.Join(dir, "pack"))
+	within(t, "misses", 10*time.Second, func() {
+		done := make(chan error, 4)
+		for i := 0; i < 4; i++ {
+			go func(i int) {
+				_, _, err := s.Read(context.Background(), packfile.ID{0xf1, byte(i)}, 10)
+				done <- err
+			}(i)
+		}
+		for i := 0; i < 4; i++ {
+			err := <-done
+			if err == nil || errors.Is(err, packfile.ErrNotFound) {
+				t.Errorf("miss next to a FIFO objects/pack: %v, want a refusal", err)
+			}
+		}
+	})
+}
+
+func TestUnreadableDirectories(t *testing.T) {
+	notRoot(t)
+	// An objects directory that cannot be opened.
+	dir := newObjects(t)
+	if err := os.Chmod(dir, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(dir, 0o755) })
+	if s, err := Open(dir, Limits{}); err == nil {
+		s.Close()
+		t.Error("an unreadable objects directory was opened")
+	}
+	os.Chmod(dir, 0o755)
+	// An objects/pack that cannot be listed.
+	pd := filepath.Join(dir, "pack")
+	if err := os.Chmod(pd, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(pd, 0o755) })
+	s, err := Open(dir, Limits{})
+	if err == nil {
+		s.Close()
+		t.Error("an unreadable objects/pack was opened")
+	} else if !errors.Is(err, fs.ErrPermission) {
+		t.Errorf("an unreadable objects/pack gave %v, want the permission error itself", err)
+	}
+}
+
+func TestSymlinksAreRefused(t *testing.T) {
+	outside := t.TempDir()
+	body := []byte("outside the objects directory")
+	id := oid(packfile.Blob, body)
+
+	// A symlinked pack.
+	{
+		src := newObjects(t)
+		p, _ := blobPack("linked pack")
+		p.install(t, src)
+		dir := newObjects(t)
+		for _, f := range packFiles(t, src) {
+			if err := os.Symlink(f, filepath.Join(dir, "pack", filepath.Base(f))); err != nil {
+				t.Skipf("symlink: %v", err)
+			}
+		}
+		if s, err := Open(dir, Limits{}); err == nil {
+			s.Close()
+			t.Error("symlinked pack accepted")
+		}
+	}
+
+	// A symlinked loose file.
+	{
+		src := newObjects(t)
+		writeLoose(t, src, id, looseRaw("blob", body))
+		dir := newObjects(t)
+		h := id.String()
+		os.MkdirAll(filepath.Join(dir, h[:2]), 0o755)
+		if err := os.Symlink(filepath.Join(src, h[:2], h[2:]), filepath.Join(dir, h[:2], h[2:])); err != nil {
+			t.Skipf("symlink: %v", err)
+		}
+		s := mustOpen(t, dir, Limits{})
+		if _, _, err := s.Read(context.Background(), id, 100); err == nil {
+			t.Error("symlinked loose file read")
+		}
+	}
+
+	// A fan-out directory that leaves the objects directory.
+	{
+		writeLoose(t, outside, id, looseRaw("blob", body))
+		dir := newObjects(t)
+		h := id.String()
+		if err := os.Symlink(filepath.Join(outside, h[:2]), filepath.Join(dir, h[:2])); err != nil {
+			t.Skipf("symlink: %v", err)
+		}
+		s := mustOpen(t, dir, Limits{})
+		if _, _, err := s.Read(context.Background(), id, 100); err == nil {
+			t.Error("fan-out directory outside the objects directory followed")
+		}
+	}
+
+	// objects/pack that leaves the objects directory.
+	{
+		out := newObjects(t)
+		p, _ := blobPack("outside pack")
+		p.install(t, out)
+		dir := filepath.Join(t.TempDir(), "objects")
+		os.MkdirAll(dir, 0o755)
+		if err := os.Symlink(filepath.Join(out, "pack"), filepath.Join(dir, "pack")); err != nil {
+			t.Skipf("symlink: %v", err)
+		}
+		if s, err := Open(dir, Limits{}); err == nil {
+			s.Close()
+			t.Error("objects/pack outside the objects directory followed")
+		}
+	}
+}

@@ -1,6 +1,6 @@
 module github.com/go-vcs/gitproto
 
-go 1.26.0
+go 1.26.9
 
 require (
 	github.com/pjbgf/sha1cd v0.7.0
