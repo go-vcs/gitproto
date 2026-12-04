@@ -84,7 +84,9 @@ type Options struct {
 
 	// NoHops refuses a gitfile and a commondir file (ErrUnsupported): the
 	// repository must be the directory named, with its own objects. A bare
-	// hosting server needs no hop.
+	// hosting server needs no hop. The path given to Open may not be, or lie
+	// under, a symlink either (its resolved form must equal its cleaned
+	// absolute form, apart from Confine itself): ErrUnsupported.
 	NoHops bool
 
 	Limits Limits

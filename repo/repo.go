@@ -83,9 +83,19 @@ func open(gitDir string, o Options, plat platform) (r *Repository, err error) {
 			c.closeAll()
 		}
 	}()
-	abs, err := c.trusted(gitDir)
+	callerAbs, err := sys.abs(gitDir)
+	if err != nil {
+		return nil, failWrap(ErrNotRepository, gitDir, err)
+	}
+	abs, err := c.physical(callerAbs)
 	if err != nil {
 		return nil, err
+	}
+
+	if o.NoHops {
+		if err = c.noSymlinkHop(callerAbs, abs); err != nil {
+			return nil, err
+		}
 	}
 
 	// gitDir may be a gitfile (one hop).
@@ -272,7 +282,11 @@ func open(gitDir string, o Options, plat platform) (r *Repository, err error) {
 		}
 	case r.Linked && gitfile != "":
 		// opened through the work tree's own .git file: that directory.
-		r.WorkTree = filepath.Dir(gitfile)
+		// (the directory of the path the caller gave, not of the physical
+		// file: .git may be a symlink to a gitfile elsewhere)
+		if r.WorkTree, err = c.physical(filepath.Dir(callerAbs)); err != nil {
+			return nil, err
+		}
 	case !r.Linked && !r.Bare && o.CommonDir == "":
 		if wt, ok := lookupString("core.worktree", wtCfg, cfg); ok {
 			if r.WorkTree, err = c.follow(abs, wt); err != nil {

@@ -32,6 +32,12 @@ type format struct {
 	extensions map[string]string
 }
 
+// v1Only names the extensions git 2.54 refuses under repository format 0.
+var v1Only = map[string]bool{
+	"noop-v1": true, "objectformat": true, "compatobjectformat": true,
+	"refstorage": true, "relativeworktrees": true, "submodulepathconfig": true,
+}
+
 // checkFormat validates core.repositoryFormatVersion and extensions.* per
 // gitrepository-layout(5) « Git Repository Format Versions » and git-config(1):
 // version 0 and 1 are accepted, anything else is not; under version 1 an
@@ -55,9 +61,12 @@ func checkFormat(cfg *gitconfig.Config, shown string) (format, error) {
 		name := e.Name()
 		key := strings.TrimPrefix(name, prefix)
 		f.extensions[key] = e.Value
-		// git refuses these three under version 0 ("repo version is 0, but
-		// v1-only extension found"), whatever their value.
-		if f.version == 0 && (key == "objectformat" || key == "refstorage" || key == "compatobjectformat") {
+		// git refuses these under version 0 ("repo version is 0, but v1-only
+		// extension found"), whatever their value: the v1_only_extensions
+		// list that handle_extension() fills in setup.c, read by
+		// check_repository_format_gently(). Verified against git 2.54.0:
+		// preciousobjects, partialclone and worktreeconfig are accepted at 0.
+		if f.version == 0 && v1Only[key] {
 			return f, fail(ErrUnsupported, shown, "repository format version 0 with the version-1 extension %s", name)
 		}
 		if key == "objectformat" {

@@ -301,6 +301,9 @@ func TestSmallParsers(t *testing.T) {
 		"ref: refs/heads/a\x01": false, "0123456789abcdef0123456789abcdef01234567\n": true,
 		"0123456789abcdef0123456789abcdef0123456": false, "g123456789abcdef0123456789abcdef01234567": false,
 		"ref: refs/a\x00": false, "": false,
+		"ref: refs/../../../../etc/passwd": false, "ref: refs/heads/..": false, "ref: refs/./x": false,
+		"ref: refs/heads//x": false, "ref: refs/heads/": false, "ref: refs/.hidden": false,
+		"ref: refs/heads/a.b": true,
 	} {
 		if validHEAD([]byte(in)) != ok {
 			t.Errorf("validHEAD(%q) != %v", in, ok)

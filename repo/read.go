@@ -231,10 +231,13 @@ func (c *opener) resolve(from, s string) (string, error) {
 		return "", fail(ErrConfined, s, "UNC, device or drive-relative path")
 	}
 	s = filepath.FromSlash(s)
+	// Neither Join nor Clean: they remove `x/..` lexically, before the
+	// symlink x is followed, and git applies `..` to what x resolves to.
+	// EvalSymlinks (walkSymlinks) pops `..` from the resolved prefix.
 	if filepath.IsAbs(s) {
-		return filepath.Clean(s), nil
+		return s, nil
 	}
-	return filepath.Join(from, s), nil
+	return from + string(filepath.Separator) + s, nil
 }
 
 // windowsHostile reports a path form that names another machine or device, or
@@ -259,6 +262,24 @@ func (c *opener) trusted(p string) (string, error) {
 		return "", failWrap(ErrNotRepository, p, err)
 	}
 	return c.physical(abs)
+}
+
+// noSymlinkHop refuses, under NoHops, a caller path that is or lies under a
+// symlink: its physical form must equal its absolute, lexically cleaned form,
+// except for the part that is Confine itself, which is trusted and resolved.
+func (c *opener) noSymlinkHop(want, physical string) error {
+	given := want
+	if c.o.Confine != "" && c.baseDir != "" {
+		if conf, err := sys.abs(c.o.Confine); err == nil {
+			if rest, ok := strings.CutPrefix(want, conf); ok && (rest == "" || strings.HasPrefix(rest, string(filepath.Separator)) || conf == string(filepath.Separator)) {
+				want = c.baseDir + rest
+			}
+		}
+	}
+	if physical != want {
+		return fail(ErrUnsupported, given, "NoHops: the path is, or lies under, a symlink (%s)", physical)
+	}
+	return nil
 }
 
 // follow resolves a path the REPOSITORY contains (a gitfile or commondir

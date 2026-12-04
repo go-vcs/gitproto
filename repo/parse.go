@@ -66,6 +66,13 @@ func validHEAD(b []byte) bool {
 				return false
 			}
 		}
+		// check_refname_format: no empty component, none starting with
+		// "." (so no "." or ".."): the target never leaves refs/.
+		for _, comp := range bytes.Split(rest, []byte("/")) {
+			if len(comp) == 0 || comp[0] == '.' {
+				return false
+			}
+		}
 		return true
 	}
 	if len(b) != 40 {
