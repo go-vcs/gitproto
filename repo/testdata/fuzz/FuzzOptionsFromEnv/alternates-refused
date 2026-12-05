@@ -1,0 +1,8 @@
+go test fuzz v1
+string("/g")
+string("/w")
+string("/c")
+string("/o")
+string("/a:/b")
+string("true")
+string("/alt")

@@ -2,6 +2,7 @@ package repo
 
 import (
 	"errors"
+	"os"
 	"path/filepath"
 	"testing"
 )
@@ -45,6 +46,33 @@ func TestDiscoverBareExplicitAgainstGit(t *testing.T) {
 		{"non-bare git dir not named .git, started inside (refused)", func(t *testing.T, w string) string {
 			mkRepo(t, w)
 			return filepath.Join(w, ".git", "refs")
+		}},
+		{"F1 control: bare repo b.git, no config line", func(t *testing.T, w string) string {
+			mkRepo(t, filepath.Join(w, "b.git"), "--bare")
+			return filepath.Join(w, "b.git")
+		}},
+		{"F1 core.bare=false in b.git", func(t *testing.T, w string) string {
+			mkRepo(t, filepath.Join(w, "b.git"), "--bare")
+			mustGit(t, filepath.Join(w, "b.git"), "config", "--file", "config", "core.bare", "false")
+			return filepath.Join(w, "b.git")
+		}},
+		{"F1 commondir file in b.git", func(t *testing.T, w string) string {
+			mkRepo(t, filepath.Join(w, "b.git"), "--bare")
+			mkRepo(t, filepath.Join(w, "c.git"), "--bare")
+			write(t, filepath.Join(w, "b.git", "commondir"), "../c.git\n")
+			return filepath.Join(w, "b.git")
+		}},
+		{"F1 core.worktree=../.. in b.git", func(t *testing.T, w string) string {
+			mkRepo(t, filepath.Join(w, "b.git"), "--bare")
+			mustGit(t, filepath.Join(w, "b.git"), "config", "--file", "config", "core.worktree", "../..")
+			return filepath.Join(w, "b.git")
+		}},
+		{"F1 started through a symlink to b.git", func(t *testing.T, w string) string {
+			mkRepo(t, filepath.Join(w, "b.git"), "--bare")
+			if err := os.Symlink(filepath.Join(w, "b.git"), filepath.Join(w, "ln")); err != nil {
+				t.Skip(err)
+			}
+			return filepath.Join(w, "ln")
 		}},
 	}
 	for _, rw := range rows {

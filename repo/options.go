@@ -21,6 +21,12 @@ type Limits struct {
 	MaxSmallFile int64
 	// MaxConfigBytes bounds config and config.worktree. Default 1 MiB.
 	MaxConfigBytes int64
+	// MaxDiscoverConfigBytes bounds the config and config.worktree bytes read
+	// across ONE Discover, all candidates together: a hostile tree of shaped
+	// `.git` directories with large configs costs a bounded amount, however
+	// deep the walk. Exceeding it is packfile.ErrLimit (fatal, fail closed).
+	// Default 8 MiB.
+	MaxDiscoverConfigBytes int64
 	// MaxWalkDepth bounds the number of directories Discover climbs.
 	// Default 4096.
 	MaxWalkDepth int
@@ -30,7 +36,9 @@ const (
 	defaultMaxSmallFile   = 8 << 10
 	defaultMaxConfigBytes = 1 << 20
 	defaultMaxWalkDepth   = 4096
-	maxPathBytes          = 64 << 10
+
+	defaultMaxDiscoverConfigBytes = 8 << 20
+	maxPathBytes                  = 64 << 10
 )
 
 func (l Limits) withDefaults() Limits {
@@ -39,6 +47,9 @@ func (l Limits) withDefaults() Limits {
 	}
 	if l.MaxConfigBytes <= 0 {
 		l.MaxConfigBytes = defaultMaxConfigBytes
+	}
+	if l.MaxDiscoverConfigBytes <= 0 {
+		l.MaxDiscoverConfigBytes = defaultMaxDiscoverConfigBytes
 	}
 	if l.MaxWalkDepth <= 0 {
 		l.MaxWalkDepth = defaultMaxWalkDepth
@@ -64,7 +75,8 @@ type Options struct {
 	// not climb into; the start itself is never excluded. They are resolved
 	// with EvalSymlinks unless CeilingsResolved (git's empty-entry shortcut,
 	// see ParseCeilings). AcrossFilesystems (GIT_DISCOVERY_ACROSS_FILESYSTEM)
-	// lets the walk climb into a directory on another device.
+	// lets the walk climb into a directory on another device. Like git's, both
+	// fail open (see Discover) and are not a security boundary: use Confine.
 	Ceilings          []string
 	CeilingsResolved  bool
 	AcrossFilesystems bool
@@ -118,4 +130,8 @@ type Options struct {
 	NoHops bool
 
 	Limits Limits
+
+	// cfgBudget is the config bytes one Discover may still read, shared by
+	// every candidate it opens; nil outside Discover.
+	cfgBudget *int64
 }

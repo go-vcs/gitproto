@@ -237,6 +237,9 @@ func openWith(gitDir string, o Options, plat platform, defWT string) (r *Reposit
 	cfgPath := filepath.Join(r.CommonDir, "config")
 	var cfg *gitconfig.Config
 	b, err := readSmall(r.commonRoot, "config", cfgPath, c.lim.MaxConfigBytes)
+	if err == nil {
+		err = c.charge(cfgPath, len(b))
+	}
 	switch {
 	case err == nil:
 		if cfg, err = parseConfig(b, cfgPath, c.lim); err != nil {
@@ -259,6 +262,9 @@ func openWith(gitDir string, o Options, plat platform, defWT string) (r *Reposit
 	} else if wc {
 		p := filepath.Join(abs, "config.worktree")
 		wb, err2 := readSmall(gitRoot, "config.worktree", p, c.lim.MaxConfigBytes)
+		if err2 == nil {
+			err2 = c.charge(p, len(wb))
+		}
 		switch {
 		case err2 == nil:
 			if wtCfg, err = parseConfig(wb, p, c.lim); err != nil {

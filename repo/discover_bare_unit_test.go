@@ -141,3 +141,51 @@ func TestDiscoverGitfileTrailingSpace(t *testing.T) {
 		t.Fatalf("%q", r.GitDir)
 	}
 }
+
+// F1: ErrBare is decided by POSITION; the candidate's own config, commondir
+// and core.worktree cannot make a walk-found directory acceptable.
+func TestDiscoverBareExplicitIgnoresOwnConfig(t *testing.T) {
+	rows := []struct {
+		name  string
+		build func(t *testing.T, b string)
+	}{
+		{"control, no extra line", func(t *testing.T, b string) {}},
+		{"core.bare=false", func(t *testing.T, b string) {
+			write(t, filepath.Join(b, "config"), "[core]\n\tbare = false\n")
+		}},
+		{"commondir file", func(t *testing.T, b string) {
+			handGitDir(t, filepath.Join(filepath.Dir(b), "c.git"), true)
+			write(t, filepath.Join(b, "commondir"), "../c.git\n")
+		}},
+		{"core.worktree=../..", func(t *testing.T, b string) {
+			write(t, filepath.Join(b, "config"), "[core]\n\tbare = false\n\tworktree = ../..\n")
+		}},
+	}
+	for _, rw := range rows {
+		for _, viaLink := range []bool{false, true} {
+			t.Run(rw.name+map[bool]string{false: "", true: " via symlink"}[viaLink], func(t *testing.T) {
+				w := real(t, t.TempDir())
+				b := filepath.Join(w, "b.git")
+				handGitDir(t, b, true)
+				rw.build(t, b)
+				start := b
+				if viaLink {
+					start = filepath.Join(w, "ln")
+					if err := os.Symlink(b, start); err != nil {
+						t.Skip(err)
+					}
+				}
+				o := Options{Ceilings: []string{w}}
+				if _, err := Discover(start, o); !errors.Is(err, ErrBare) {
+					t.Fatalf("default: %v", err)
+				}
+				o.Bare = BareAll
+				r, err := Discover(start, o)
+				if err != nil {
+					t.Fatalf("BareAll: %v", err)
+				}
+				r.Close()
+			})
+		}
+	}
+}

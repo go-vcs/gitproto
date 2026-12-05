@@ -411,11 +411,11 @@ func TestErrors(t *testing.T) {
 
 func TestLimitsDefaults(t *testing.T) {
 	l := Limits{}.withDefaults()
-	if l.MaxSmallFile != 8<<10 || l.MaxConfigBytes != 1<<20 {
+	if l.MaxSmallFile != 8<<10 || l.MaxConfigBytes != 1<<20 || l.MaxDiscoverConfigBytes != 8<<20 {
 		t.Fatalf("%+v", l)
 	}
-	l = Limits{MaxSmallFile: 5, MaxConfigBytes: 7}.withDefaults()
-	if l.MaxSmallFile != 5 || l.MaxConfigBytes != 7 {
+	l = Limits{MaxSmallFile: 5, MaxConfigBytes: 7, MaxDiscoverConfigBytes: 9}.withDefaults()
+	if l.MaxSmallFile != 5 || l.MaxConfigBytes != 7 || l.MaxDiscoverConfigBytes != 9 {
 		t.Fatalf("%+v", l)
 	}
 }

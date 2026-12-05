@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"github.com/go-vcs/gitproto/packfile"
 )
 
 // Discover finds the repository containing start, as git does from its working
@@ -27,7 +29,23 @@ import (
 // refuses (ErrBare) only a directory that is itself a git directory and is not
 // named `.git`, exactly as `safe.bareRepository=explicit` does; a `.git`
 // gitfile pointing to a bare repository, a `.git` directory with core.bare=true
-// and a bare repository named `.git` are accepted. A walk that ends without a repository is a *NotFoundError.
+// and a bare repository named `.git` are accepted. The decision is by position
+// only: the candidate's own config, commondir and core.worktree cannot change
+// it. A walk that ends without a repository is a *NotFoundError.
+//
+// A shaped `.git` directory that Open then rejects as not a repository (a
+// missing core.worktree, say) is skipped and the walk goes on upward, so the
+// parent's repository is returned where git would stop; every other failure is
+// fatal. The config bytes read by all candidates of one Discover are bounded by
+// Limits.MaxDiscoverConfigBytes (ErrLimit).
+//
+// Ceilings and the file-system rule are an optimisation that fail open, as
+// git's do, never a security boundary: a missing ceiling, a relative entry, a
+// case difference (case-insensitive file systems), a symlink swapped after the
+// check, a symlinked entry with CeilingsResolved set (or the entries after an
+// empty one in ParseCeilings), and a ceiling equal to start (the start is never
+// excluded) all let the walk climb. A server that must stay inside a tree sets
+// Options.Confine, which is enforced on every path resolved.
 //
 // Probing is by metadata only (lstat, stat): nothing is opened or read until
 // a candidate has the shape of a git directory, so no FIFO blocks the walk. A
@@ -38,6 +56,8 @@ func Discover(start string, o Options) (*Repository, error) {
 }
 
 func discover(start string, o Options, plat platform) (*Repository, error) {
+	budget := o.Limits.withDefaults().MaxDiscoverConfigBytes
+	o.cfgBudget = &budget
 	c := &opener{o: &o, lim: o.Limits.withDefaults(), plat: plat}
 	if o.Confine != "" {
 		cabs, err := sys.abs(o.Confine)
@@ -194,6 +214,20 @@ func (c *opener) try(d string) (*Repository, error) {
 	return r, nil
 }
 
+// charge takes n config bytes from the Discover-wide budget (a no-op for
+// Open); an empty budget is packfile.ErrLimit.
+func (c *opener) charge(path string, n int) error {
+	b := c.o.cfgBudget
+	if b == nil {
+		return nil
+	}
+	*b -= int64(n)
+	if *b < 0 {
+		return &Error{Kind: packfile.ErrLimit, Path: path, Msg: "config bytes read by one Discover exceed Limits.MaxDiscoverConfigBytes"}
+	}
+	return nil
+}
+
 // found opens gitDir (through Open's validation) with wt as the default work
 // tree, and applies the bare policy. implicit is true when the walk found the
 // directory itself to be a git directory (not through a `.git` entry in it).
@@ -241,6 +275,9 @@ func (c *opener) looksLikeGitDir(d string) bool {
 // documented shortcut for a ceiling on a slow or absent mount); the entries
 // before it are resolved here, and one that cannot be is dropped. resolved
 // reports that an empty entry was found: pass it as Options.CeilingsResolved.
+// The entries kept as they are (after an empty one, e.g. "link::link": the
+// second stays unresolved) are compared textually with the resolved walk and
+// fail open when they name a symlink; see Discover.
 func ParseCeilings(s string) (dirs []string, resolved bool) {
 	if s == "" {
 		return nil, false
