@@ -10,6 +10,8 @@ import (
 	"os/exec"
 	"slices"
 	"strings"
+
+	"github.com/go-vcs/gitproto/repo"
 )
 
 // GitRepo is a Repository backed by the git binary on an on-disk repository.
@@ -30,6 +32,18 @@ type GitRepo struct {
 	PackThreads int
 	// NoNativeRefs makes Refs always ask git, never read the ref files.
 	NoNativeRefs bool
+	// Repo is the opened repository the ref files are read through (HEAD and
+	// per-worktree refs from its GitDir, shared refs and packed-refs from its
+	// CommonDir, all on the handles Open validated). Nil means Refs opens Dir
+	// for each call; a caller that serves many requests opens it once
+	// (NewGitRepo) and keeps it open.
+	Repo *repo.Repository
+}
+
+// NewGitRepo is a GitRepo on an opened repository; the caller keeps r open
+// while the GitRepo is used and closes it.
+func NewGitRepo(r *repo.Repository) *GitRepo {
+	return &GitRepo{Dir: r.GitDir, Repo: r}
 }
 
 func (g *GitRepo) cmd(ctx context.Context, args ...string) *exec.Cmd {

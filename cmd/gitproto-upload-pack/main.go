@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/go-vcs/gitproto"
+	"github.com/go-vcs/gitproto/repo"
 	"github.com/spf13/cobra"
 )
 
@@ -54,15 +55,25 @@ func RootCmd() *cobra.Command {
 				fmt.Fprintln(cmd.ErrOrStderr(), "gitproto-upload-pack:", err)
 				return err
 			}
-			repo := &gitproto.GitRepo{Dir: gitDir(args[0]), Git: gitPath, PackThreads: threads}
-			srv := &gitproto.Server{Repo: repo, Agent: "gitproto"}
+			// One opened repository for the whole run: every ref read goes
+			// through the directory handles Open validated (a linked
+			// worktree's HEAD and per-worktree refs from its git dir, the
+			// shared refs from the common one).
+			opened, err := repo.Open(gitDir(args[0]), repo.Options{})
+			if err != nil {
+				fmt.Fprintln(cmd.ErrOrStderr(), "gitproto-upload-pack:", err)
+				return err
+			}
+			defer opened.Close()
+			gr := gitproto.NewGitRepo(opened)
+			gr.Git, gr.PackThreads = gitPath, threads
+			srv := &gitproto.Server{Repo: gr, Agent: "gitproto"}
 			var in io.Reader = cmd.InOrStdin()
 			out := cmd.OutOrStdout()
 			ctx := cmd.Context()
 			if ctx == nil {
 				ctx = context.Background()
 			}
-			var err error
 			switch {
 			case advertiseRefs:
 				err = srv.Advertise(out)

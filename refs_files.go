@@ -6,10 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"os"
-	"path/filepath"
 	"slices"
 	"strings"
+
+	"github.com/go-vcs/gitproto/packfile"
+	"github.com/go-vcs/gitproto/repo"
 )
 
 // Reading refs without a process.
@@ -51,9 +52,27 @@ var (
 	maxRefCount        = 1 << 20   // refs, loose and packed together
 	maxRefDirDepth     = 64        // directory levels under refs/
 	maxSymrefDepth     = 5         // git's own bound on symbolic ref chains
-
-	osReadFile = os.ReadFile // replaced by tests to inject a read error or a growing file
 )
+
+// refRead maps an error of a *repo.Repository read to this file's policy: a
+// missing file stays missing (the caller decides), a file over its bound is
+// refused (errRefBound), a file that is not regular where a regular one was
+// listed (a FIFO or device swapped in after the listing) is a hard error, never
+// handed to git, which would block on it, and anything else is not read
+// natively.
+func refRead(err error, what string) error {
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, fs.ErrNotExist):
+		return err
+	case errors.Is(err, packfile.ErrLimit):
+		return &errRefBound{what + " larger than the bound"}
+	case errors.Is(err, repo.ErrNotRepository):
+		return fmt.Errorf("gitproto: %s is not a regular file: %w", what, err)
+	}
+	return errUnsupported
+}
 
 // rawRef is one ref as stored.
 type rawRef struct {
@@ -66,15 +85,35 @@ type rawRef struct {
 // refsNative lists the refs of a "files" repository without a process, or
 // returns errUnsupported when the repository is not one this reader handles.
 func (g *GitRepo) refsNative(ctx context.Context, wantPeel bool) ([]Ref, error) {
-	if err := g.checkFilesBackend(); err != nil {
+	r := g.Repo
+	if r == nil {
+		if g.Dir == "" {
+			return nil, errUnsupported
+		}
+		// No opened repository: open one for this call. A directory that
+		// does not open is not one this reader vouches for; git decides.
+		var err error
+		if r, err = repo.Open(g.Dir, repo.Options{}); err != nil {
+			if errors.Is(err, packfile.ErrLimit) { // an oversized HEAD: refused, not handed to git
+				return nil, &errRefBound{"HEAD larger than the bound"}
+			}
+			return nil, errUnsupported
+		}
+		defer r.Close()
+	}
+	return g.refsOf(ctx, r, wantPeel)
+}
+
+func (g *GitRepo) refsOf(ctx context.Context, r *repo.Repository, wantPeel bool) ([]Ref, error) {
+	if err := checkFilesBackend(r); err != nil {
 		return nil, err
 	}
-	head, err := readRefFile(filepath.Join(g.Dir, "HEAD"))
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, errUnsupported // no HEAD: not a repository this reader knows
-	}
+	head, err := r.ReadFile("HEAD", int64(maxRefLineBytes))
 	if err != nil {
-		return nil, err
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, errUnsupported // no HEAD: not a repository this reader knows
+		}
+		return nil, refRead(err, "HEAD")
 	}
 	// Anything but "ref: refs/..." (a detached HEAD, garbage) is git's to judge.
 	headTarget, headID, _ := parseRefContent(head)
@@ -86,10 +125,10 @@ func (g *GitRepo) refsNative(ctx context.Context, wantPeel bool) ([]Ref, error) 
 	// Loose refs first, packed second: pack-refs writes the packed file
 	// before it deletes the loose ones, so this order never misses a ref
 	// that is being packed.
-	if err := walkLoose(ctx, filepath.Join(g.Dir, "refs"), "refs", 0, all); err != nil {
+	if err := walkLoose(ctx, r, "refs", 0, all); err != nil {
 		return nil, err
 	}
-	packed, err := readPacked(filepath.Join(g.Dir, "packed-refs"))
+	packed, err := readPacked(r)
 	if err != nil {
 		return nil, err
 	}
@@ -178,15 +217,18 @@ func (g *GitRepo) refsNative(ctx context.Context, wantPeel bool) ([]Ref, error) 
 }
 
 // checkFilesBackend refuses (errUnsupported) a repository that is not a plain
-// "files" one: a reftable or unknown extensions.refStorage, a linked worktree
-// (commondir), a reftable directory, an include in the config.
-func (g *GitRepo) checkFilesBackend() error {
-	for _, p := range []string{"commondir", "reftable"} {
-		if _, err := os.Lstat(filepath.Join(g.Dir, p)); !errors.Is(err, fs.ErrNotExist) {
-			return errUnsupported // present, or unreadable: not "plain files"
-		}
+// "files" one: a reftable or unknown extensions.refStorage, a reftable
+// directory, an include in the config. A linked worktree is read: its HEAD and
+// per-worktree refs from its own git directory, the rest from the common one
+// (the Repository routes each name, as git rev-parse --git-path does).
+func checkFilesBackend(r *repo.Repository) error {
+	if _, err := r.Lstat("reftable"); !errors.Is(err, fs.ErrNotExist) {
+		return errUnsupported // present, or unreadable: not "plain files"
 	}
-	cfg, err := readBounded(filepath.Join(g.Dir, "config"), int64(maxConfigBytes))
+	cfg, err := r.ReadFile("config", int64(maxConfigBytes))
+	if errors.Is(err, repo.ErrNotRepository) {
+		return refRead(err, "config") // a FIFO or device: git would block on it
+	}
 	if err != nil || !configIsFilesBackend(cfg) {
 		return errUnsupported
 	}
@@ -226,43 +268,6 @@ func configIsFilesBackend(cfg []byte) bool {
 		}
 	}
 	return n == 1 && found == "files" && bytes.Count(low, []byte("refstorage")) == 1
-}
-
-// readBounded reads a regular file of at most max bytes.
-func readBounded(path string, max int64) ([]byte, error) {
-	fi, err := os.Lstat(path)
-	if err != nil {
-		return nil, err
-	}
-	if !fi.Mode().IsRegular() {
-		return nil, errUnsupported
-	}
-	if fi.Size() > max {
-		return nil, &errRefBound{filepath.Base(path) + " larger than the bound"}
-	}
-	b, err := osReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(b)) > max {
-		return nil, &errRefBound{filepath.Base(path) + " grew past the bound"}
-	}
-	return b, nil
-}
-
-func readRefFile(path string) ([]byte, error) {
-	b, err := readBounded(path, int64(maxRefLineBytes))
-	if err != nil {
-		var eb *errRefBound
-		if errors.As(err, &eb) {
-			return nil, err
-		}
-		if errors.Is(err, fs.ErrNotExist) {
-			return nil, err // vanished: the caller decides whether that matters
-		}
-		return nil, errUnsupported
-	}
-	return b, nil
 }
 
 // parseRefContent parses a loose ref or HEAD file: "ref: <name>" gives a
@@ -308,41 +313,68 @@ func validRefName(n string) bool {
 	return true
 }
 
-// walkLoose reads the loose refs under dir (named prefix) into all.
-func walkLoose(ctx context.Context, dir, prefix string, depth int, all map[string]*rawRef) error {
+// perWorktreeDirs are the directories under refs/ that a linked worktree keeps
+// in its own git directory; git adds them to the listing of refs/ by hand
+// because the common directory's refs/ does not hold them
+// (add_per_worktree_entries_to_dir, refs/files-backend.c).
+var perWorktreeDirs = []string{"bisect", "worktree", "rewritten"}
+
+// walkLoose reads the loose refs under the directory name (a slash name such as
+// "refs/heads") into all, through the Repository's handles: every directory and
+// file is opened on them, so each name is read where Path says it lives.
+func walkLoose(ctx context.Context, r *repo.Repository, name string, depth int, all map[string]*rawRef) error {
 	if depth > maxRefDirDepth {
 		return &errRefBound{"refs/ nested deeper than the bound"}
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	ents, err := os.ReadDir(dir)
+	ents, err := r.ReadDir(name, maxRefCount)
 	if err != nil {
 		if depth > 0 && errors.Is(err, fs.ErrNotExist) {
 			return nil // packed away while we walked
 		}
+		if errors.Is(err, packfile.ErrLimit) {
+			return &errRefBound{name + " lists more entries than the bound"}
+		}
 		return errUnsupported
 	}
+	names := make([]string, 0, len(ents)+len(perWorktreeDirs))
+	kinds := make(map[string]fs.FileMode, len(ents)+len(perWorktreeDirs))
 	for _, e := range ents {
-		name := prefix + "/" + e.Name()
-		path := filepath.Join(dir, e.Name())
+		names = append(names, e.Name())
+		kinds[e.Name()] = e.Type()
+	}
+	if name == "refs" && r.Linked {
+		for _, d := range perWorktreeDirs {
+			// Whatever the common directory holds under that name, the
+			// worktree's own directory is what is read there.
+			if _, ok := kinds[d]; !ok {
+				names = append(names, d)
+			}
+			kinds[d] = fs.ModeDir
+		}
+	}
+	for _, base := range names {
+		sub := name + "/" + base
+		kind := kinds[base]
 		switch {
-		case e.IsDir():
-			if err := walkLoose(ctx, path, name, depth+1, all); err != nil {
+		case kind.IsDir():
+			if err := walkLoose(ctx, r, sub, depth+1, all); err != nil {
 				return err
 			}
-		case strings.HasSuffix(e.Name(), ".lock"):
+		case strings.HasSuffix(base, ".lock"):
 			continue // git's own lock files are not refs
-		case e.Type().IsRegular():
-			if !validRefName(name) {
+		case kind.IsRegular():
+			if !validRefName(sub) {
 				return errUnsupported
 			}
-			b, err := readRefFile(path)
+			b, err := r.ReadFile(sub, int64(maxRefLineBytes))
 			if err != nil {
 				if errors.Is(err, fs.ErrNotExist) {
-					continue
+					continue // packed away between the listing and the read
 				}
-				return err
+				return refRead(err, sub)
 			}
 			target, id, err := parseRefContent(b)
 			if err != nil {
@@ -351,22 +383,27 @@ func walkLoose(ctx context.Context, dir, prefix string, depth int, all map[strin
 			if len(all) >= maxRefCount {
 				return &errRefBound{"more than a million refs"}
 			}
-			all[name] = &rawRef{id: id, target: target, loose: true}
+			all[sub] = &rawRef{id: id, target: target, loose: true}
+		case kind&fs.ModeSymlink != 0:
+			return errUnsupported // git follows and judges it
 		default:
-			return errUnsupported // a symlink or special file
+			// A FIFO, device or socket is no ref and not git's to open: git
+			// would block on a FIFO. Refused here.
+			return fmt.Errorf("gitproto: %s is not a regular file (%v)", sub, kind.Type())
 		}
 	}
 	return nil
 }
 
-// readPacked reads packed-refs; a missing file is no packed refs.
-func readPacked(path string) (map[string]*rawRef, error) {
-	b, err := readBounded(path, int64(maxPackedRefsBytes))
+// readPacked reads packed-refs from the common directory; a missing file is no
+// packed refs.
+func readPacked(r *repo.Repository) (map[string]*rawRef, error) {
+	b, err := r.ReadFile("packed-refs", int64(maxPackedRefsBytes))
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil, nil
 		}
-		return nil, err
+		return nil, refRead(err, "packed-refs")
 	}
 	return parsePackedRefs(b)
 }

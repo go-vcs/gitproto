@@ -3,7 +3,6 @@ package gitproto
 import (
 	"context"
 	"errors"
-	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -11,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/go-vcs/gitproto/repo"
 )
 
 // layout writes a git directory (config "[core]", HEAD on refs/heads/main)
@@ -22,8 +23,10 @@ func layout(t *testing.T, files map[string]string) *GitRepo {
 	for k, v := range files {
 		all[k] = v
 	}
-	if err := os.MkdirAll(filepath.Join(dir, "refs", "heads"), 0o755); err != nil {
-		t.Fatal(err)
+	for _, d := range []string{filepath.Join("refs", "heads"), "objects"} { // objects: Open needs it
+		if err := os.MkdirAll(filepath.Join(dir, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
 	}
 	for k, v := range all {
 		p := filepath.Join(dir, k)
@@ -185,99 +188,77 @@ func TestHeadBound(t *testing.T) {
 }
 
 func TestWalkLooseVanishedDir(t *testing.T) {
-	missing := filepath.Join(t.TempDir(), "gone")
+	g := layout(t, map[string]string{"refs/file": ""})
+	r := openRepo(t, g.Dir)
 	all := map[string]*rawRef{}
 	// Below refs/ a directory packed away during the walk is not an error ...
-	if err := walkLoose(context.Background(), missing, "refs/x", 1, all); err != nil {
+	if err := walkLoose(context.Background(), r, "refs/x", 1, all); err != nil {
 		t.Fatalf("depth 1: %v", err)
 	}
-	// ... but refs/ itself missing is not a repository we read.
-	if err := walkLoose(context.Background(), missing, "refs", 0, all); !errors.Is(err, errUnsupported) {
-		t.Fatalf("depth 0: %v", err)
-	}
 	// A path that is not a directory is not a vanished one.
-	f := filepath.Join(t.TempDir(), "file")
-	if err := os.WriteFile(f, nil, 0o644); err != nil {
-		t.Fatal(err)
-	}
 	// (Windows reports a file read as a directory as "path not found".)
-	if err := walkLoose(context.Background(), f, "refs/x", 1, all); runtime.GOOS != "windows" && !errors.Is(err, errUnsupported) {
+	if err := walkLoose(context.Background(), r, "refs/file", 1, all); runtime.GOOS != "windows" && !errors.Is(err, errUnsupported) {
 		t.Fatalf("not a dir: %v", err)
 	}
 	if len(all) != 0 {
 		t.Fatalf("%v", all)
 	}
-}
-
-func TestReadBounded(t *testing.T) {
-	dir := t.TempDir()
-	file := filepath.Join(dir, "f")
-	if err := os.WriteFile(file, []byte("abcd"), 0o644); err != nil {
+	// ... but refs/ itself missing is not a repository we read.
+	if err := os.RemoveAll(filepath.Join(g.Dir, "refs")); err != nil {
 		t.Fatal(err)
 	}
-	if b, err := readBounded(file, 4); err != nil || string(b) != "abcd" {
-		t.Fatalf("at the bound: %q %v", b, err)
-	}
-	var eb *errRefBound
-	if _, err := readBounded(file, 3); !errors.As(err, &eb) {
-		t.Fatalf("over the bound: %v", err)
-	}
-	// An oversized file is refused from its size, without reading it.
-	oldRead := osReadFile
-	osReadFile = func(string) ([]byte, error) { t.Error("read an oversized file"); return nil, nil }
-	_, _ = readBounded(file, 3)
-	osReadFile = oldRead
-	if _, err := readBounded(filepath.Join(dir, "none"), 4); !errors.Is(err, fs.ErrNotExist) || errors.Is(err, errUnsupported) {
-		t.Fatalf("missing: %v", err)
-	}
-	if _, err := readBounded(dir, 4); !errors.Is(err, errUnsupported) {
-		t.Fatalf("a directory: %v", err)
-	}
-	if runtime.GOOS != "windows" {
-		ln := filepath.Join(dir, "ln")
-		if err := os.Symlink(file, ln); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := readBounded(ln, 4); !errors.Is(err, errUnsupported) {
-			t.Fatalf("a symlink: %v", err)
-		}
-	}
-
-	old := osReadFile
-	defer func() { osReadFile = old }()
-	osReadFile = func(string) ([]byte, error) { return []byte("abcdef"), nil }
-	if _, err := readBounded(file, 4); !errors.As(err, &eb) { // the file grew after the stat
-		t.Fatalf("grown file: %v", err)
-	}
-	boom := errors.New("boom")
-	osReadFile = func(string) ([]byte, error) { return nil, boom }
-	if _, err := readBounded(file, 4); !errors.Is(err, boom) {
-		t.Fatalf("read error: %v", err)
-	}
-	// readRefFile turns any other error into "not read natively", a missing
-	// file stays missing.
-	if _, err := readRefFile(file); !errors.Is(err, errUnsupported) {
-		t.Fatalf("readRefFile: %v", err)
-	}
-	if _, err := readRefFile(filepath.Join(dir, "none")); !errors.Is(err, fs.ErrNotExist) {
-		t.Fatalf("readRefFile missing: %v", err)
+	if err := walkLoose(context.Background(), r, "refs", 0, all); !errors.Is(err, errUnsupported) {
+		t.Fatalf("depth 0: %v", err)
 	}
 }
 
-func TestLooseFileVanishedIsSkipped(t *testing.T) {
-	// A file listed and then gone (packed away) is skipped, not fatal.
-	g := layout(t, map[string]string{"refs/heads/a": oidA + "\n"})
-	old := osReadFile
-	defer func() { osReadFile = old }()
-	osReadFile = func(p string) ([]byte, error) {
-		if filepath.Base(p) == "a" {
-			return nil, &fs.PathError{Op: "open", Path: p, Err: fs.ErrNotExist}
-		}
-		return old(p)
+// openRepo opens dir as a repository for the test and closes it with it.
+func openRepo(t *testing.T, dir string) *repo.Repository {
+	t.Helper()
+	r, err := repo.Open(dir, repo.Options{})
+	if err != nil {
+		t.Fatal(err)
 	}
-	got, err := native(t, g)
-	if err != nil || len(got) != 1 || got[0].Name != "HEAD" {
+	t.Cleanup(func() { r.Close() })
+	return r
+}
+
+// A ref larger than the bound is refused (errRefBound), not read and not handed
+// to git; so is a packed-refs file and a config.
+func TestHostileOversizedRef(t *testing.T) {
+	var eb *errRefBound
+	big := strings.Repeat("a", maxRefLineBytes+1)
+	if _, err := native(t, layout(t, map[string]string{"refs/heads/big": big})); !errors.As(err, &eb) {
+		t.Errorf("loose ref: %v", err)
+	}
+	old := maxPackedRefsBytes
+	defer func() { maxPackedRefsBytes = old }()
+	maxPackedRefsBytes = 16
+	if _, err := native(t, layout(t, map[string]string{"packed-refs": strings.Repeat("#", 17)})); !errors.As(err, &eb) {
+		t.Errorf("packed-refs: %v", err)
+	}
+}
+
+// A repository opened by the caller is read through its handles, and a bare
+// repository needs no work tree.
+func TestRefsThroughAnOpenedRepository(t *testing.T) {
+	g := layout(t, map[string]string{"refs/heads/main": oidA + "\n"})
+	r := openRepo(t, g.Dir)
+	ng := NewGitRepo(r)
+	ng.Git = g.Git
+	if ng.Dir != r.GitDir {
+		t.Fatalf("Dir %q, GitDir %q", ng.Dir, r.GitDir)
+	}
+	got, err := native(t, ng)
+	if err != nil || len(got) != 2 || got[0].Name != "HEAD" || got[1].ID != oidA {
 		t.Fatalf("%+v %v", got, err)
+	}
+	// A directory that does not open is git's to judge.
+	if _, err := (&GitRepo{Dir: filepath.Join(t.TempDir(), "none")}).refsNative(context.Background(), true); !errors.Is(err, errUnsupported) {
+		t.Fatalf("unopenable: %v", err)
+	}
+	if _, err := (&GitRepo{}).refsNative(context.Background(), true); !errors.Is(err, errUnsupported) {
+		t.Fatalf("no Dir: %v", err)
 	}
 }
 
