@@ -214,6 +214,11 @@ func (c *opener) try(d string) (*Repository, error) {
 	return r, nil
 }
 
+// candidateCost is charged to the Discover budget for every candidate that
+// reaches the config read, so a tree of shaped `.git` directories with tiny
+// configs is bounded (default budget 8 MiB: 128 candidates).
+const candidateCost = 64 << 10
+
 // charge takes n config bytes from the Discover-wide budget (a no-op for
 // Open); an empty budget is packfile.ErrLimit.
 func (c *opener) charge(path string, n int) error {

@@ -85,15 +85,47 @@ func TestDiscoverConfigBudgetIsPerCall(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Discover(few, Options{Limits: Limits{MaxDiscoverConfigBytes: 6 * st.Size()}}); !errors.Is(err, ErrNotFound) {
+	if _, err := Discover(few, Options{Limits: Limits{MaxDiscoverConfigBytes: 6 * (st.Size() + candidateCost)}}); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("exact budget: %v", err)
 	}
-	if _, err := Discover(few, Options{Limits: Limits{MaxDiscoverConfigBytes: 6*st.Size() - 1}}); !errors.Is(err, packfile.ErrLimit) {
+	if _, err := Discover(few, Options{Limits: Limits{MaxDiscoverConfigBytes: 6*(st.Size()+candidateCost) - 1}}); !errors.Is(err, packfile.ErrLimit) {
 		t.Fatalf("one byte short: %v", err)
 	}
 	for i := 0; i < 10; i++ {
 		if _, err := Open(filepath.Join(few, ".git"), Options{Limits: Limits{MaxDiscoverConfigBytes: 1}}); errors.Is(err, packfile.ErrLimit) {
 			t.Fatal("Open is not budgeted")
 		}
+	}
+}
+
+// R1: rejected shaped candidates with TINY configs cost a fixed amount of the
+// budget each, so 450 of them end in ErrLimit after at most 128 candidates,
+// with and without NoHops, instead of walking all 450 levels.
+func TestDiscoverCandidateCost(t *testing.T) {
+	if candidateCost*128 != defaultMaxDiscoverConfigBytes {
+		t.Fatalf("candidateCost %d does not divide the default budget into 128", candidateCost)
+	}
+	const levels = 450
+	w := real(t, t.TempDir())
+	d := w
+	for i := 0; i < levels; i++ {
+		d = mkdir(t, filepath.Join(d, "l"))
+		g := filepath.Join(d, ".git")
+		handGitDir(t, g, false)
+		write(t, filepath.Join(g, "config"), "[core]\n\tworktree = /nonexistent-discover-cost\n")
+	}
+	for _, nh := range []bool{false, true} {
+		_, err := Discover(d, Options{NoHops: nh})
+		if !errors.Is(err, packfile.ErrLimit) {
+			t.Fatalf("NoHops=%v: %v", nh, err)
+		}
+	}
+	// Deterministic bound (no timing): exactly one fixed cost per candidate.
+	per := int64(candidateCost + len("[core]\n\tworktree = /nonexistent-discover-cost\n"))
+	if _, err := Discover(d, Options{Limits: Limits{MaxDiscoverConfigBytes: levels * per}}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("exact budget: %v", err)
+	}
+	if _, err := Discover(d, Options{Limits: Limits{MaxDiscoverConfigBytes: levels*per - 1}}); !errors.Is(err, packfile.ErrLimit) {
+		t.Fatalf("one byte short: %v", err)
 	}
 }
