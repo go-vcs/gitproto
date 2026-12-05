@@ -107,8 +107,12 @@ func FuzzDiscoverTree(f *testing.F) {
 			if _, serr := os.Stat(r.GitDir); serr != nil {
 				t.Errorf("GitDir %s: %v", r.GitDir, serr)
 			}
-			if o.Bare != BareAll && filepath.Base(r.GitDir) != ".git" {
-				t.Errorf("default policy returned %s, not named .git", r.GitDir)
+			// git's rule (setup.c is_implicit_bare_repo), restated here
+			// from the C source on slash-normalised paths.
+			gd := filepath.ToSlash(r.GitDir)
+			if o.Bare != BareAll && !strings.HasSuffix(gd, "/.git") &&
+				!strings.Contains(gd, "/.git/worktrees/") && !strings.Contains(gd, "/.git/modules/") {
+				t.Errorf("default policy returned %s, not an implicit bare repo by git's rule", r.GitDir)
 			}
 			if o.Confine != "" {
 				for _, p := range []string{r.GitDir, r.CommonDir, r.WorkTree, r.ObjectsDir} {

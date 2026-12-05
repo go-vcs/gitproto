@@ -1,12 +1,15 @@
 package repo
 
+import "math"
+
 // BarePolicy is safe.bareRepository: which bare repositories a walk accepts.
 type BarePolicy int
 
 const (
 	// BareExplicit, the zero value and the safe default, is git's
 	// safe.bareRepository=explicit: a walk refuses a directory that is itself
-	// a git directory and is not named `.git`; only an explicit path (Open,
+	// a git directory and is not an implicit bare repository by git's rule
+	// (named `.git`, or inside `.git/worktrees/` or `.git/modules/`); only an explicit path (Open,
 	// Options.GitDir) reaches one. A bare repository reached through a `.git`
 	// gitfile or directory is accepted, as git accepts it.
 	BareExplicit BarePolicy = iota
@@ -25,7 +28,8 @@ type Limits struct {
 	// across ONE Discover, all candidates together: a hostile tree of shaped
 	// `.git` directories with large configs costs a bounded amount, however
 	// deep the walk. Exceeding it is packfile.ErrLimit (fatal, fail closed).
-	// Default 8 MiB.
+	// Default max(8 MiB, 2*MaxConfigBytes): a config at the Open limit is never
+	// refused by Discover alone.
 	MaxDiscoverConfigBytes int64
 	// MaxWalkDepth bounds the number of directories Discover climbs.
 	// Default 4096.
@@ -50,6 +54,15 @@ func (l Limits) withDefaults() Limits {
 	}
 	if l.MaxDiscoverConfigBytes <= 0 {
 		l.MaxDiscoverConfigBytes = defaultMaxDiscoverConfigBytes
+		// One candidate may read config and config.worktree, each up to
+		// MaxConfigBytes, so the default never sits below what Open accepts.
+		if l.MaxConfigBytes > defaultMaxDiscoverConfigBytes/2 {
+			if l.MaxConfigBytes > math.MaxInt64/2 {
+				l.MaxDiscoverConfigBytes = math.MaxInt64
+			} else {
+				l.MaxDiscoverConfigBytes = 2 * l.MaxConfigBytes
+			}
+		}
 	}
 	if l.MaxWalkDepth <= 0 {
 		l.MaxWalkDepth = defaultMaxWalkDepth

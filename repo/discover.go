@@ -228,6 +228,18 @@ func (c *opener) charge(path string, n int) error {
 	return nil
 }
 
+// isImplicitBareRepo ports is_implicit_bare_repo (setup.c): the path ends with
+// a `.git` component, or lies inside the git directory of a secondary worktree
+// (`/.git/worktrees/`) or of a non-embedded submodule (`/.git/modules/`). Git
+// compares with '/' separators (Windows paths are normalised first).
+func isImplicitBareRepo(path string) bool {
+	p := filepath.ToSlash(path)
+	if p == ".git" || strings.HasSuffix(p, "/.git") {
+		return true
+	}
+	return strings.Contains(p, "/.git/worktrees/") || strings.Contains(p, "/.git/modules/")
+}
+
 // found opens gitDir (through Open's validation) with wt as the default work
 // tree, and applies the bare policy. implicit is true when the walk found the
 // directory itself to be a git directory (not through a `.git` entry in it).
@@ -236,11 +248,11 @@ func (c *opener) found(gitDir, wt string, implicit bool) (*Repository, error) {
 	if err != nil {
 		return nil, err
 	}
-	if implicit && c.o.Bare != BareAll && filepath.Base(r.GitDir) != ".git" {
+	if implicit && c.o.Bare != BareAll && !isImplicitBareRepo(r.GitDir) {
 		// safe.bareRepository=explicit (setup.c): git refuses only a directory
-		// that is itself a git directory and is not named `.git`. A gitfile
-		// target, a `.git` directory with core.bare=true and a bare repository
-		// named `.git` are all accepted.
+		// that is itself a git directory and is not an implicit bare repo
+		// (see isImplicitBareRepo). A gitfile target, a `.git` directory with
+		// core.bare=true and a bare repository named `.git` are all accepted.
 		err := fail(ErrBare, r.GitDir, "a bare repository found by the walk (Options.Bare is BareExplicit)")
 		r.Close()
 		return nil, err

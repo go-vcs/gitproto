@@ -47,6 +47,18 @@ func TestDiscoverBareExplicitAgainstGit(t *testing.T) {
 			mkRepo(t, w)
 			return filepath.Join(w, ".git", "refs")
 		}},
+		{"inside main/.git/worktrees/wt (implicit by path)", func(t *testing.T, w string) string {
+			main := filepath.Join(w, "main")
+			mkRepo(t, main)
+			mustGit(t, main, "-c", "user.name=a", "-c", "user.email=a@b", "commit", "--allow-empty", "-m", "x")
+			mustGit(t, main, "worktree", "add", "--detach", filepath.Join(w, "wt"))
+			return filepath.Join(main, ".git", "worktrees", "wt")
+		}},
+		{"inside main/.git/modules/x (implicit by path)", func(t *testing.T, w string) string {
+			mkRepo(t, filepath.Join(w, "main"))
+			mkRepo(t, filepath.Join(w, "main", ".git", "modules", "x"), "--bare")
+			return filepath.Join(w, "main", ".git", "modules", "x")
+		}},
 		{"F1 control: bare repo b.git, no config line", func(t *testing.T, w string) string {
 			mkRepo(t, filepath.Join(w, "b.git"), "--bare")
 			return filepath.Join(w, "b.git")
