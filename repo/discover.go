@@ -23,8 +23,11 @@ import (
 // A `.git` directory that is not a git directory is skipped, as git skips it; a
 // `.git` file whose target is not a git directory, and a `.git` that is a FIFO,
 // a socket or a device, are errors (ErrNotRepository), never a reason to climb.
-// A bare repository found by the walk is ErrBare unless Options.Bare is
-// BareAll. A walk that ends without a repository is a *NotFoundError.
+// Options.Bare is git's safe.bareRepository. Under BareExplicit the walk
+// refuses (ErrBare) only a directory that is itself a git directory and is not
+// named `.git`, exactly as `safe.bareRepository=explicit` does; a `.git`
+// gitfile pointing to a bare repository, a `.git` directory with core.bare=true
+// and a bare repository named `.git` are accepted. A walk that ends without a repository is a *NotFoundError.
 //
 // Probing is by metadata only (lstat, stat): nothing is opened or read until
 // a candidate has the shape of a git directory, so no FIFO blocks the walk. A
@@ -159,12 +162,17 @@ func (c *opener) try(d string) (*Repository, error) {
 			switch {
 			case fi.Mode().IsRegular():
 				// A gitfile: git dies on one it cannot follow.
-				r, err := c.found(gp, d)
+				r, err := c.found(gp, d, false)
 				return r, err
 			case fi.IsDir():
-				r, err := c.found(gp, d)
-				if err == nil || !errors.Is(err, ErrNotRepository) {
-					return r, err
+				// git tests the shape (is_git_directory) before the owner: a
+				// `.git` that is not a git directory is skipped whoever owns
+				// it, and only a valid one can be ErrUnsafe.
+				if c.looksLikeGitDir(gp) {
+					r, err := c.found(gp, d, false)
+					if err == nil || !errors.Is(err, ErrNotRepository) {
+						return r, err
+					}
 				}
 				// Not a git directory: git goes on upward.
 			default:
@@ -175,7 +183,7 @@ func (c *opener) try(d string) (*Repository, error) {
 	if !c.looksLikeGitDir(d) {
 		return nil, nil
 	}
-	r, err := c.found(d, "")
+	r, err := c.found(d, "", true)
 	if err != nil {
 		if errors.Is(err, ErrNotRepository) {
 			return nil, nil
@@ -187,26 +195,23 @@ func (c *opener) try(d string) (*Repository, error) {
 }
 
 // found opens gitDir (through Open's validation) with wt as the default work
-// tree, and applies the bare policy.
-func (c *opener) found(gitDir, wt string) (*Repository, error) {
+// tree, and applies the bare policy. implicit is true when the walk found the
+// directory itself to be a git directory (not through a `.git` entry in it).
+func (c *opener) found(gitDir, wt string, implicit bool) (*Repository, error) {
 	r, err := openWith(gitDir, *c.o, c.plat, wt)
 	if err != nil {
 		return nil, err
 	}
-	if err := c.bareAllowed(r); err != nil {
+	if implicit && c.o.Bare != BareAll && filepath.Base(r.GitDir) != ".git" {
+		// safe.bareRepository=explicit (setup.c): git refuses only a directory
+		// that is itself a git directory and is not named `.git`. A gitfile
+		// target, a `.git` directory with core.bare=true and a bare repository
+		// named `.git` are all accepted.
+		err := fail(ErrBare, r.GitDir, "a bare repository found by the walk (Options.Bare is BareExplicit)")
 		r.Close()
 		return nil, err
 	}
 	return r, nil
-}
-
-func (c *opener) bareAllowed(r *Repository) error {
-	if r.Bare && c.o.Bare != BareAll {
-		err := fail(ErrBare, r.GitDir, "a bare repository found by the walk (Options.Bare is BareExplicit)")
-		r.Close()
-		return err
-	}
-	return nil
 }
 
 // looksLikeGitDir is the cheap shape test that keeps the walk from opening and

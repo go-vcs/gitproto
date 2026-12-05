@@ -4,9 +4,11 @@ package repo
 type BarePolicy int
 
 const (
-	// BareExplicit, the zero value and the safe default, refuses a bare
-	// repository that discovery stumbled on; only an explicit path (Open,
-	// Options.GitDir) reaches one.
+	// BareExplicit, the zero value and the safe default, is git's
+	// safe.bareRepository=explicit: a walk refuses a directory that is itself
+	// a git directory and is not named `.git`; only an explicit path (Open,
+	// Options.GitDir) reaches one. A bare repository reached through a `.git`
+	// gitfile or directory is accepted, as git accepts it.
 	BareExplicit BarePolicy = iota
 	// BareAll accepts any bare repository a walk finds (git 2.x behaviour).
 	BareAll

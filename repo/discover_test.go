@@ -543,10 +543,13 @@ func TestDiscoverDefaultsAndWorkTreeConfig(t *testing.T) {
 	if (Limits{}).withDefaults().MaxWalkDepth != 4096 {
 		t.Fatal("default depth")
 	}
-	// core.bare=true in .git: bare, refused by the walk.
+	// core.bare=true in .git: bare, but reached through `.git`, which
+	// safe.bareRepository=explicit accepts.
 	mustGit(t, w, "config", "core.bare", "true")
-	if _, err := Discover(w, Options{}); !errors.Is(err, ErrBare) {
+	if r, err := Discover(w, Options{}); err != nil || !r.Bare {
 		t.Fatal(err)
+	} else {
+		r.Close()
 	}
 	want := oracleView(t, w, filepath.Dir(w))
 	r, err := Discover(w, Options{Bare: BareAll})

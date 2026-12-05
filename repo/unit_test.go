@@ -367,6 +367,15 @@ func TestSmallParsers(t *testing.T) {
 			t.Errorf("parseGitfile(%q) = %q, %v", in, got, err)
 		}
 	}
+	// A gitfile loses only its line break (git's read_gitfile_gently): a
+	// trailing space is part of the path.
+	for in, want := range map[string]string{
+		"gitdir: /a \r\n": "/a ", "gitdir: /a\r\n\r\n": "/a", "gitdir: /a\t": "/a\t", "gitdir:  /a": " /a", "gitdir: /a\r": "/a",
+	} {
+		if got, err := parseGitfile([]byte(in)); err != nil || got != want {
+			t.Errorf("parseGitfile(%q) = %q, %v; want %q", in, got, err, want)
+		}
+	}
 	if s, err := parseCommondir([]byte("../x \n")); err != nil || s != "../x" {
 		t.Fatal(s, err)
 	}
