@@ -96,7 +96,6 @@ func (g *GitRepo) cmd(ctx context.Context, args ...string) *exec.Cmd {
 	}
 	c.Env = env
 	ownProcessGroup(c)
-	c.WaitDelay = 2 * time.Second
 	return c
 }
 
@@ -114,6 +113,10 @@ func (g *GitRepo) run(ctx context.Context, stdin string, args ...string) ([]byte
 		defer cancel()
 	}
 	c := g.cmd(ctx, args...)
+	// Only these short calls give up on pipes a surviving child holds. WritePack
+	// has none: Wait there returns only after every byte reached its writer, so
+	// no write to w happens after WritePack returns.
+	c.WaitDelay = 2 * time.Second
 	var out bytes.Buffer
 	errb := &boundedBuffer{max: 4096}
 	c.Stdout, c.Stderr = &out, errb
