@@ -28,8 +28,9 @@ type Limits struct {
 	// across ONE Discover, all candidates together: a hostile tree of shaped
 	// `.git` directories with large configs costs a bounded amount, however
 	// deep the walk. Exceeding it is packfile.ErrLimit (fatal, fail closed).
-	// Default max(8 MiB, 2*MaxConfigBytes): a config at the Open limit is never
-	// refused by Discover alone.
+	// Default max(8 MiB, 2*MaxConfigBytes+64 KiB): a config at the Open limit
+	// is never refused by Discover alone. Every candidate opened also costs
+	// 64 KiB; a value below 64 KiB is raised to 64 KiB.
 	MaxDiscoverConfigBytes int64
 	// MaxWalkDepth bounds the number of directories Discover climbs.
 	// Default 4096.
@@ -56,13 +57,19 @@ func (l Limits) withDefaults() Limits {
 		l.MaxDiscoverConfigBytes = defaultMaxDiscoverConfigBytes
 		// One candidate may read config and config.worktree, each up to
 		// MaxConfigBytes, so the default never sits below what Open accepts.
-		if l.MaxConfigBytes > defaultMaxDiscoverConfigBytes/2 {
-			if l.MaxConfigBytes > math.MaxInt64/2 {
+		// plus the fixed candidate cost.
+		if l.MaxConfigBytes > (defaultMaxDiscoverConfigBytes-candidateCost)/2 {
+			if l.MaxConfigBytes > (math.MaxInt64-candidateCost)/2 {
 				l.MaxDiscoverConfigBytes = math.MaxInt64
 			} else {
-				l.MaxDiscoverConfigBytes = 2 * l.MaxConfigBytes
+				l.MaxDiscoverConfigBytes = 2*l.MaxConfigBytes + candidateCost
 			}
 		}
+	}
+	// A budget below one candidate's fixed cost would refuse every Discover:
+	// it is raised to candidateCost.
+	if l.MaxDiscoverConfigBytes < candidateCost {
+		l.MaxDiscoverConfigBytes = candidateCost
 	}
 	if l.MaxWalkDepth <= 0 {
 		l.MaxWalkDepth = defaultMaxWalkDepth

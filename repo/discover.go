@@ -215,7 +215,7 @@ func (c *opener) try(d string) (*Repository, error) {
 }
 
 // candidateCost is charged to the Discover budget for every candidate that
-// reaches the config read, so a tree of shaped `.git` directories with tiny
+// is opened (charged at entry), so a tree of shaped `.git` directories with tiny
 // configs is bounded (default budget 8 MiB: 128 candidates).
 const candidateCost = 64 << 10
 
@@ -249,6 +249,11 @@ func isImplicitBareRepo(path string) bool {
 // tree, and applies the bare policy. implicit is true when the walk found the
 // directory itself to be a git directory (not through a `.git` entry in it).
 func (c *opener) found(gitDir, wt string, implicit bool) (*Repository, error) {
+	// Every candidate on which the walk opens anything beyond the stat costs a
+	// fixed amount of the budget, charged at entry, whatever rejects it later.
+	if err := c.charge(gitDir, candidateCost); err != nil {
+		return nil, err
+	}
 	r, err := openWith(gitDir, *c.o, c.plat, wt)
 	if err != nil {
 		return nil, err

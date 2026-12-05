@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -144,7 +145,11 @@ func readSmallOwn(root *os.Root, name, shown string, max int64, own func(*os.Fil
 			return nil, nil, err
 		}
 	}
-	b, err := sys.readAll(io.LimitReader(f, max+1))
+	lim := max
+	if lim < math.MaxInt64 {
+		lim++ // one byte over the bound tells "too large" from "exactly max"
+	}
+	b, err := sys.readAll(io.LimitReader(f, lim))
 	if err != nil {
 		return nil, nil, classify(err, shown)
 	}

@@ -129,3 +129,45 @@ func TestDiscoverCandidateCost(t *testing.T) {
 		t.Fatalf("one byte short: %v", err)
 	}
 }
+
+// R1 (round 3): candidates rejected BEFORE the config read are charged too.
+func TestDiscoverCandidateCostRejectedEarly(t *testing.T) {
+	// 450 levels overflow PATH_MAX once `.git/objects` is appended; 300 is
+	// well past the 128 candidates the default budget allows.
+	const levels = 300
+	for _, row := range []struct {
+		name  string
+		setup func(t *testing.T, g string)
+		nh    []bool
+	}{
+		{"commondir to a non-git directory", func(t *testing.T, g string) {
+			write(t, filepath.Join(g, "commondir"), "../nowhere\n")
+		}, []bool{false}},
+		{"garbage HEAD", func(t *testing.T, g string) {
+			write(t, filepath.Join(g, "HEAD"), "garbage\n")
+		}, []bool{false, true}},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			d := real(t, t.TempDir())
+			for i := 0; i < levels; i++ {
+				d = mkdir(t, filepath.Join(d, "l"))
+				g := filepath.Join(d, ".git")
+				handGitDir(t, g, false)
+				row.setup(t, g)
+			}
+			for _, nh := range row.nh {
+				_, err := Discover(d, Options{NoHops: nh})
+				if !errors.Is(err, packfile.ErrLimit) {
+					t.Fatalf("NoHops=%v: %v", nh, err)
+				}
+				// Exact: one candidate cost each, nothing else.
+				if _, err := Discover(d, Options{NoHops: nh, Limits: Limits{MaxDiscoverConfigBytes: levels * candidateCost}}); errors.Is(err, packfile.ErrLimit) {
+					t.Fatalf("NoHops=%v exact budget: %v", nh, err)
+				}
+				if _, err := Discover(d, Options{NoHops: nh, Limits: Limits{MaxDiscoverConfigBytes: levels*candidateCost - 1}}); !errors.Is(err, packfile.ErrLimit) {
+					t.Fatalf("NoHops=%v one byte short: %v", nh, err)
+				}
+			}
+		})
+	}
+}

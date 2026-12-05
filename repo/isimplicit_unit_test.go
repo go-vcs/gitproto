@@ -36,16 +36,22 @@ func TestDiscoverBudgetDefaultFollowsMaxConfigBytes(t *testing.T) {
 	for _, c := range []struct{ cfg, want int64 }{
 		{0, 8 << 20},
 		{1 << 20, 8 << 20},
-		{4 << 20, 8 << 20},
-		{(4 << 20) + 1, (8 << 20) + 2},
-		{16 << 20, 32 << 20},
+		{4 << 20, 8<<20 + candidateCost},
+		{(4 << 20) - candidateCost/2, 8 << 20},
+		{(4 << 20) - candidateCost/2 + 1, (8 << 20) + 2},
+		{5 << 20, 10<<20 + candidateCost}, // config + config.worktree at 5 MiB each
+		{16 << 20, 32<<20 + candidateCost},
 		{1<<63 - 1, 1<<63 - 1},
 	} {
 		if got := (Limits{MaxConfigBytes: c.cfg}).withDefaults().MaxDiscoverConfigBytes; got != c.want {
 			t.Errorf("MaxConfigBytes %d: budget %d, want %d", c.cfg, got, c.want)
 		}
 	}
-	if got := (Limits{MaxConfigBytes: 16 << 20, MaxDiscoverConfigBytes: 5}).withDefaults().MaxDiscoverConfigBytes; got != 5 {
+	if got := (Limits{MaxConfigBytes: 16 << 20, MaxDiscoverConfigBytes: candidateCost + 5}).withDefaults().MaxDiscoverConfigBytes; got != candidateCost+5 {
 		t.Errorf("explicit budget overridden: %d", got)
+	}
+	// Below one candidate's cost it would refuse every Discover: raised.
+	if got := (Limits{MaxDiscoverConfigBytes: 5}).withDefaults().MaxDiscoverConfigBytes; got != candidateCost {
+		t.Errorf("tiny explicit budget: %d", got)
 	}
 }

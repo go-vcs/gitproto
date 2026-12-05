@@ -236,14 +236,8 @@ func openWith(gitDir string, o Options, plat platform, defWT string) (r *Reposit
 	// Configuration and format.
 	cfgPath := filepath.Join(r.CommonDir, "config")
 	var cfg *gitconfig.Config
-	// Every candidate that got this far costs a fixed amount of the Discover
-	// budget, whatever its config holds, so rejected shaped candidates are
-	// bounded too.
-	err = c.charge(cfgPath, candidateCost)
-	var b []byte
-	if err == nil {
-		b, err = readSmall(r.commonRoot, "config", cfgPath, c.lim.MaxConfigBytes)
-	}
+	// The fixed cost of a candidate is charged at its entry (opener.found).
+	b, err := readSmall(r.commonRoot, "config", cfgPath, c.lim.MaxConfigBytes)
 	if err == nil {
 		err = c.charge(cfgPath, len(b))
 	}
