@@ -1,0 +1,313 @@
+package repo
+
+import (
+	"errors"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+)
+
+// Discover finds the repository containing start, as git does from its working
+// directory: at each directory, from start upwards, a `.git` directory or file
+// is tried and then the directory itself as a git dir (a bare repository), and
+// the walk stops at a ceiling, at a file-system boundary, at the root or after
+// Limits.MaxWalkDepth directories. Every candidate is validated by the same
+// code as Open.
+//
+// With Options.GitDir set there is no walk: that directory is opened, ceilings
+// and the file-system rule do not apply, a bare repository is accepted, and
+// start (when not empty) is only the default work tree.
+//
+// A `.git` directory that is not a git directory is skipped, as git skips it; a
+// `.git` file whose target is not a git directory, and a `.git` that is a FIFO,
+// a socket or a device, are errors (ErrNotRepository), never a reason to climb.
+// A bare repository found by the walk is ErrBare unless Options.Bare is
+// BareAll. A walk that ends without a repository is a *NotFoundError.
+//
+// Probing is by metadata only (lstat, stat): nothing is opened or read until
+// a candidate has the shape of a git directory, so no FIFO blocks the walk. A
+// file system that itself hangs (a dead network mount in an ancestor) hangs
+// the stat, as it does git's.
+func Discover(start string, o Options) (*Repository, error) {
+	return discover(start, o, hostPlatform())
+}
+
+func discover(start string, o Options, plat platform) (*Repository, error) {
+	c := &opener{o: &o, lim: o.Limits.withDefaults(), plat: plat}
+	if o.Confine != "" {
+		cabs, err := sys.abs(o.Confine)
+		if err != nil {
+			return nil, failWrap(ErrConfined, o.Confine, err)
+		}
+		if c.baseDir, err = sys.eval(cabs); err != nil {
+			return nil, failWrap(ErrConfined, o.Confine, err)
+		}
+	}
+	var real string
+	if start != "" {
+		abs, err := sys.abs(start)
+		if err != nil {
+			return nil, failWrap(ErrNotRepository, start, err)
+		}
+		if real, err = c.physical(abs); err != nil {
+			return nil, err
+		}
+		if o.NoHops {
+			if err = c.noSymlinkHop(abs, real); err != nil {
+				return nil, err
+			}
+		}
+		fi, err := sys.statPath(real)
+		if err != nil {
+			return nil, failWrap(ErrNotRepository, real, err)
+		}
+		if !fi.IsDir() {
+			return nil, fail(ErrNotRepository, real, "start is not a directory")
+		}
+	}
+	if o.GitDir != "" {
+		return openWith(o.GitDir, o, plat, real)
+	}
+	switch start {
+	case "":
+		return nil, fail(ErrNotRepository, "", "empty path")
+	}
+
+	ceilings := c.ceilings()
+	for d, depth := real, 1; ; depth++ {
+		r, err := c.try(d)
+		if err != nil || r != nil {
+			return r, err
+		}
+		parent := filepath.Dir(d)
+		stop := func(reason string) error {
+			return &NotFoundError{Start: real, StoppedAt: d, Reason: reason}
+		}
+		switch {
+		case parent == d:
+			return nil, stop(ReasonRoot)
+		case c.baseDir != "" && normPath(d) == normPath(c.baseDir):
+			// Confine is the top of what may be looked at.
+			return nil, stop(ReasonCeiling)
+		case isCeiling(ceilings, parent):
+			return nil, stop(ReasonCeiling)
+		case depth >= c.lim.MaxWalkDepth:
+			return nil, stop(ReasonDepthLimit)
+		}
+		if !o.AcrossFilesystems {
+			dd, ok, err := sys.devOf(d)
+			if err != nil {
+				return nil, failWrap(ErrNotRepository, d, err)
+			}
+			if ok {
+				pd, _, err := sys.devOf(parent)
+				if err != nil {
+					return nil, failWrap(ErrNotRepository, parent, err)
+				}
+				if pd != dd {
+					return nil, stop(ReasonFilesystemBoundary)
+				}
+			}
+		}
+		d = parent
+	}
+}
+
+// ceilings is the list the walk stops below, cleaned and, unless
+// Options.CeilingsResolved, resolved on disk. A relative entry is ignored, and
+// so is an entry that cannot be resolved, as git ignores it.
+func (c *opener) ceilings() []string {
+	var out []string
+	for _, e := range c.o.Ceilings {
+		if e == "" || !filepath.IsAbs(e) {
+			continue
+		}
+		e = filepath.Clean(e)
+		if !c.o.CeilingsResolved {
+			r, err := sys.eval(e)
+			if err != nil {
+				continue
+			}
+			e = r
+		}
+		out = append(out, normPath(e))
+	}
+	return out
+}
+
+func isCeiling(ceilings []string, p string) bool {
+	n := normPath(p)
+	for _, c := range ceilings {
+		if c == n {
+			return true
+		}
+	}
+	return false
+}
+
+// try looks for a repository at d: d/.git first, then d itself.
+func (c *opener) try(d string) (*Repository, error) {
+	gp := filepath.Join(d, ".git")
+	if fi, err := sys.lstatPath(gp); err == nil {
+		if fi.Mode()&fs.ModeSymlink != 0 {
+			// git follows it; a dangling link is as good as no `.git`.
+			fi, err = sys.statPath(gp)
+		}
+		if err == nil {
+			switch {
+			case fi.Mode().IsRegular():
+				// A gitfile: git dies on one it cannot follow.
+				r, err := c.found(gp, d)
+				return r, err
+			case fi.IsDir():
+				r, err := c.found(gp, d)
+				if err == nil || !errors.Is(err, ErrNotRepository) {
+					return r, err
+				}
+				// Not a git directory: git goes on upward.
+			default:
+				return nil, fail(ErrNotRepository, gp, "not a file or directory (%v)", fi.Mode().Type())
+			}
+		}
+	}
+	if !c.looksLikeGitDir(d) {
+		return nil, nil
+	}
+	r, err := c.found(d, "")
+	if err != nil {
+		if errors.Is(err, ErrNotRepository) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	r.InsideGitDir = true
+	return r, nil
+}
+
+// found opens gitDir (through Open's validation) with wt as the default work
+// tree, and applies the bare policy.
+func (c *opener) found(gitDir, wt string) (*Repository, error) {
+	r, err := openWith(gitDir, *c.o, c.plat, wt)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.bareAllowed(r); err != nil {
+		r.Close()
+		return nil, err
+	}
+	return r, nil
+}
+
+func (c *opener) bareAllowed(r *Repository) error {
+	if r.Bare && c.o.Bare != BareAll {
+		err := fail(ErrBare, r.GitDir, "a bare repository found by the walk (Options.Bare is BareExplicit)")
+		r.Close()
+		return err
+	}
+	return nil
+}
+
+// looksLikeGitDir is the cheap shape test that keeps the walk from opening and
+// ownership-checking every ancestor: HEAD, and either a commondir or the
+// objects and refs directories.
+func (c *opener) looksLikeGitDir(d string) bool {
+	if _, err := sys.statPath(filepath.Join(d, "HEAD")); err != nil {
+		if _, err2 := sys.lstatPath(filepath.Join(d, "HEAD")); err2 != nil {
+			return false
+		}
+	}
+	if _, err := sys.lstatPath(filepath.Join(d, "commondir")); err == nil {
+		return true
+	}
+	for _, n := range []string{"objects", "refs"} {
+		fi, err := sys.statPath(filepath.Join(d, n))
+		if err != nil || !fi.IsDir() {
+			return false
+		}
+	}
+	return true
+}
+
+// ParseCeilings parses the value of GIT_CEILING_DIRECTORIES: entries separated
+// by os.PathListSeparator, relative entries ignored. An empty entry makes the
+// entries after it be kept as they are, without symlink resolution (git's
+// documented shortcut for a ceiling on a slow or absent mount); the entries
+// before it are resolved here, and one that cannot be is dropped. resolved
+// reports that an empty entry was found: pass it as Options.CeilingsResolved.
+func ParseCeilings(s string) (dirs []string, resolved bool) {
+	if s == "" {
+		return nil, false
+	}
+	parts := strings.Split(s, string(os.PathListSeparator))
+	empty := -1
+	for i, e := range parts {
+		if e == "" {
+			empty = i
+			break
+		}
+	}
+	for i, e := range parts {
+		if e == "" || !filepath.IsAbs(e) {
+			continue
+		}
+		e = filepath.Clean(e)
+		if empty >= 0 && i < empty {
+			// Before the empty entry: resolved now, dropped when it cannot be.
+			r, err := sys.eval(e)
+			if err != nil {
+				continue
+			}
+			e = r
+		}
+		dirs = append(dirs, e)
+	}
+	return dirs, empty >= 0
+}
+
+// OptionsFromEnv maps the GIT_* variables onto Options: GIT_DIR, GIT_WORK_TREE,
+// GIT_COMMON_DIR, GIT_OBJECT_DIRECTORY, GIT_CEILING_DIRECTORIES and
+// GIT_DISCOVERY_ACROSS_FILESYSTEM. lookup is os.LookupEnv in a command; this
+// package never reads the environment itself. An empty variable is unset.
+// GIT_ALTERNATE_OBJECT_DIRECTORIES set is ErrUnsupported (odb refuses
+// alternates), and so is a GIT_DISCOVERY_ACROSS_FILESYSTEM that is not a boolean.
+func OptionsFromEnv(lookup func(string) (string, bool)) (Options, error) {
+	var o Options
+	get := func(k string) string {
+		v, _ := lookup(k)
+		return v
+	}
+	if get("GIT_ALTERNATE_OBJECT_DIRECTORIES") != "" {
+		return Options{}, fail(ErrUnsupported, "", "GIT_ALTERNATE_OBJECT_DIRECTORIES is set: alternates are not supported")
+	}
+	o.GitDir = get("GIT_DIR")
+	o.WorkTree = get("GIT_WORK_TREE")
+	o.CommonDir = get("GIT_COMMON_DIR")
+	o.ObjectsDir = get("GIT_OBJECT_DIRECTORY")
+	o.Ceilings, o.CeilingsResolved = ParseCeilings(get("GIT_CEILING_DIRECTORIES"))
+	if v := get("GIT_DISCOVERY_ACROSS_FILESYSTEM"); v != "" {
+		b, ok := parseGitBool(v)
+		if !ok {
+			return Options{}, fail(ErrUnsupported, "", "GIT_DISCOVERY_ACROSS_FILESYSTEM=%q is not a boolean", v)
+		}
+		o.AcrossFilesystems = b
+	}
+	return o, nil
+}
+
+// parseGitBool is git's boolean: true/yes/on or a non-zero integer, false/no/off
+// or zero.
+func parseGitBool(s string) (v, ok bool) {
+	switch strings.ToLower(s) {
+	case "true", "yes", "on":
+		return true, true
+	case "false", "no", "off":
+		return false, true
+	}
+	n, err := strconv.Atoi(s)
+	if err != nil {
+		return false, false
+	}
+	return n != 0, true
+}

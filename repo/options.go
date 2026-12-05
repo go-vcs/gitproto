@@ -19,11 +19,15 @@ type Limits struct {
 	MaxSmallFile int64
 	// MaxConfigBytes bounds config and config.worktree. Default 1 MiB.
 	MaxConfigBytes int64
+	// MaxWalkDepth bounds the number of directories Discover climbs.
+	// Default 4096.
+	MaxWalkDepth int
 }
 
 const (
 	defaultMaxSmallFile   = 8 << 10
 	defaultMaxConfigBytes = 1 << 20
+	defaultMaxWalkDepth   = 4096
 	maxPathBytes          = 64 << 10
 )
 
@@ -33,6 +37,9 @@ func (l Limits) withDefaults() Limits {
 	}
 	if l.MaxConfigBytes <= 0 {
 		l.MaxConfigBytes = defaultMaxConfigBytes
+	}
+	if l.MaxWalkDepth <= 0 {
+		l.MaxWalkDepth = defaultMaxWalkDepth
 	}
 	return l
 }
@@ -46,8 +53,23 @@ type Options struct {
 	// replaces CommonDir/objects.
 	WorkTree, CommonDir, ObjectsDir string
 
+	// GitDir (GIT_DIR), when set, makes Discover skip the walk: it opens that
+	// directory (or gitfile), ignoring ceilings and the file-system rule, and
+	// start is only the default work tree. Open ignores it.
+	GitDir string
+
+	// Ceilings (GIT_CEILING_DIRECTORIES): absolute directories the walk does
+	// not climb into; the start itself is never excluded. They are resolved
+	// with EvalSymlinks unless CeilingsResolved (git's empty-entry shortcut,
+	// see ParseCeilings). AcrossFilesystems (GIT_DISCOVERY_ACROSS_FILESYSTEM)
+	// lets the walk climb into a directory on another device.
+	Ceilings          []string
+	CeilingsResolved  bool
+	AcrossFilesystems bool
+
 	// Bare is safe.bareRepository. It is consulted by Discover only: Open
-	// names its repository explicitly and always accepts a bare one.
+	// names its repository explicitly and always accepts a bare one, and so
+	// does Discover with GitDir set.
 	Bare BarePolicy
 
 	// Ownership (safe.directory, git-config(1)). The zero value checks every

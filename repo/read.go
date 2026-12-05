@@ -31,6 +31,12 @@ type sysOps struct {
 	// hop runs before each component of a NoHops walk is opened (tests swap a
 	// directory there).
 	hop func(path string)
+	// lstatPath, statPath and devOf are Discover's probes, by path: metadata
+	// only, never an open, so a FIFO named `.git` cannot block the walk. devOf
+	// reports the device of a directory, ok false where the system has none.
+	lstatPath func(path string) (fs.FileInfo, error)
+	statPath  func(path string) (fs.FileInfo, error)
+	devOf     func(path string) (dev uint64, ok bool, err error)
 }
 
 // dotted names a directory entry so that the kernel resolves its last
@@ -60,6 +66,10 @@ var sys = sysOps{
 	abs:      filepath.Abs,
 	eval:     filepath.EvalSymlinks,
 	readlink: func(root *os.Root, name string) (string, error) { return root.Readlink(name) },
+
+	lstatPath: os.Lstat,
+	statPath:  os.Stat,
+	devOf:     hostDev,
 }
 
 // isEscape reports an os.Root refusal to leave the root (a ".." or a symlink

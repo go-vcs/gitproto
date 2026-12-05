@@ -33,6 +33,7 @@ type Repository struct {
 	Bare               bool // core.bare, else the name rule (not ".git" = bare); never for a linked worktree
 	Linked             bool // GitDir has a commondir
 	WorkTreeFromConfig bool // core.worktree chose WorkTree (servers should log it)
+	InsideGitDir       bool // Discover started inside the git dir itself (step 2b of the walk)
 
 	FormatVersion int               // core.repositoryformatversion: 0 or 1
 	Extensions    map[string]string // extensions.* as read, keys lower-cased
@@ -59,7 +60,14 @@ func Open(gitDir string, o Options) (*Repository, error) {
 	return open(gitDir, o, hostPlatform())
 }
 
-func open(gitDir string, o Options, plat platform) (r *Repository, err error) {
+func open(gitDir string, o Options, plat platform) (*Repository, error) {
+	return openWith(gitDir, o, plat, "")
+}
+
+// openWith is open for a Discover that found the git dir from a work tree:
+// defWT, physical, is the work tree when neither o.WorkTree nor core.worktree
+// names one, and it keeps the repository from being judged bare by its name.
+func openWith(gitDir string, o Options, plat platform, defWT string) (r *Repository, err error) {
 	if gitDir == "" {
 		return nil, fail(ErrNotRepository, "", "empty path")
 	}
@@ -271,6 +279,8 @@ func open(gitDir string, o Options, plat platform) (r *Repository, err error) {
 		r.Bare = false
 	case bareSet:
 		r.Bare = bare
+	case defWT != "":
+		r.Bare = false
 	default:
 		r.Bare = filepath.Base(abs) != ".git"
 	}
@@ -302,6 +312,9 @@ func open(gitDir string, o Options, plat platform) (r *Repository, err error) {
 			}
 			r.WorkTreeFromConfig = true
 		}
+	}
+	if r.WorkTree == "" && defWT != "" && !r.Linked && !r.Bare && o.CommonDir == "" {
+		r.WorkTree = defWT
 	}
 	if r.WorkTree != "" {
 		// A repository that has a work tree is not bare.
