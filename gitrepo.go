@@ -8,9 +8,12 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
+	"github.com/go-vcs/gitproto/packfile"
 	"github.com/go-vcs/gitproto/repo"
 )
 
@@ -38,6 +41,31 @@ type GitRepo struct {
 	// for each call; a caller that serves many requests opens it once
 	// (NewGitRepo) and keeps it open.
 	Repo *repo.Repository
+	// GitTimeout bounds the git processes that list the refs when the ref
+	// files are not read natively (reftable, an include, a config the reader
+	// does not take): such a process can wait forever on a FIFO swapped in for
+	// HEAD. Zero means DefaultGitTimeout; negative means no bound.
+	GitTimeout time.Duration
+}
+
+// DefaultGitTimeout is GitRepo.GitTimeout when it is zero.
+const DefaultGitTimeout = 30 * time.Second
+
+// ConfigBeyondReader reports whether err, from repo.Open, is the config being
+// over its bound or not one the reader parses: a repository git serves, so the
+// caller falls back to a GitRepo without an opened Repository (git, bounded by
+// GitTimeout) instead of refusing it. A FIFO, an ownership refusal or any other
+// failure is not one.
+func ConfigBeyondReader(err error) bool {
+	var e *repo.Error
+	if !errors.As(err, &e) || !(errors.Is(err, packfile.ErrLimit) || errors.Is(err, repo.ErrUnsupported)) {
+		return false
+	}
+	switch filepath.Base(e.Path) {
+	case "config", "config.worktree":
+		return true
+	}
+	return false
 }
 
 // NewGitRepo is a GitRepo on an opened repository; the caller keeps r open
@@ -156,6 +184,15 @@ func (g *GitRepo) refs(ctx context.Context, peel bool) ([]Ref, error) {
 		if err == nil || !errors.Is(err, errUnsupported) {
 			return refs, err
 		}
+	}
+	if g.GitTimeout >= 0 {
+		d := g.GitTimeout
+		if d == 0 {
+			d = DefaultGitTimeout
+		}
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, d)
+		defer cancel()
 	}
 	return g.refsViaGit(ctx)
 }

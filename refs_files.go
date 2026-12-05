@@ -94,6 +94,9 @@ func (g *GitRepo) refsNative(ctx context.Context, wantPeel bool) ([]Ref, error) 
 		// does not open is not one this reader vouches for; git decides.
 		var err error
 		if r, err = repo.Open(g.Dir, repo.Options{}); err != nil {
+			if ConfigBeyondReader(err) {
+				return nil, errUnsupported // git serves it, bounded by GitTimeout
+			}
 			if errors.Is(err, packfile.ErrLimit) { // an oversized HEAD: refused, not handed to git
 				return nil, &errRefBound{"HEAD larger than the bound"}
 			}
@@ -319,6 +322,10 @@ func validRefName(n string) bool {
 // (add_per_worktree_entries_to_dir, refs/files-backend.c).
 var perWorktreeDirs = []string{"bisect", "worktree", "rewritten"}
 
+// walkHook, when set (tests only), runs after a directory is listed and before
+// its entries are read: the window in which a ref can be packed away.
+var walkHook func(dir string)
+
 // walkLoose reads the loose refs under the directory name (a slash name such as
 // "refs/heads") into all, through the Repository's handles: every directory and
 // file is opened on them, so each name is read where Path says it lives.
@@ -345,11 +352,19 @@ func walkLoose(ctx context.Context, r *repo.Repository, name string, depth int, 
 		names = append(names, e.Name())
 		kinds[e.Name()] = e.Type()
 	}
+	if walkHook != nil {
+		walkHook(name)
+	}
 	if name == "refs" && r.Linked {
 		for _, d := range perWorktreeDirs {
-			// Whatever the common directory holds under that name, the
-			// worktree's own directory is what is read there.
-			if _, ok := kinds[d]; !ok {
+			// A directory of that name is the worktree's own. A regular
+			// file of that name is a shared ref (is_per_worktree_ref
+			// matches "refs/worktree/", slash included): kept as listed.
+			k, ok := kinds[d]
+			if ok && !k.IsDir() {
+				continue
+			}
+			if !ok {
 				names = append(names, d)
 			}
 			kinds[d] = fs.ModeDir
@@ -387,9 +402,10 @@ func walkLoose(ctx context.Context, r *repo.Repository, name string, depth int, 
 		case kind&fs.ModeSymlink != 0:
 			return errUnsupported // git follows and judges it
 		default:
-			// A FIFO, device or socket is no ref and not git's to open: git
-			// would block on a FIFO. Refused here.
-			return fmt.Errorf("gitproto: %s is not a regular file (%v)", sub, kind.Type())
+			// A FIFO, device or socket is no ref: git's loose_fill_ref_dir
+			// takes only regular files, directories and symlinks, so it is
+			// skipped, never opened.
+			continue
 		}
 	}
 	return nil

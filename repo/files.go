@@ -21,7 +21,12 @@ import (
 // rootFor returns the handle that holds name and the name relative to it. Names
 // are slash separated, relative to the repository, without ".." or NUL; the
 // object store has its own method (Objects).
-func (r *Repository) rootFor(name string) (*os.Root, string, string, error) {
+//
+// file says the name is read as a regular file: git's is_per_worktree_ref
+// matches "refs/worktree/" with its slash, so a FILE named exactly refs/bisect,
+// refs/worktree or refs/rewritten is a shared ref, kept in the common directory
+// (only the directory of that name is per-worktree).
+func (r *Repository) rootFor(name string, file bool) (*os.Root, string, string, error) {
 	if r.gitRoot == nil || r.commonRoot == nil {
 		return nil, "", "", errors.New("repo: read on a closed Repository")
 	}
@@ -39,12 +44,13 @@ func (r *Repository) rootFor(name string) (*os.Root, string, string, error) {
 			}
 		}
 	}
-	if clean == "objects" || strings.HasPrefix(clean, "objects/") {
+	if strings.EqualFold(clean, "objects") || len(clean) > 8 && strings.EqualFold(clean[:8], "objects/") {
 		return nil, "", "", fail(ErrConfined, name, "the object store is read through Objects")
 	}
 	base := r.CommonDir
 	root := r.commonRoot
-	if clean != "." && perWorktree(clean) {
+	sharedFile := file && (clean == "refs/bisect" || clean == "refs/worktree" || clean == "refs/rewritten")
+	if clean != "." && perWorktree(clean) && !sharedFile {
 		base, root = r.GitDir, r.gitRoot
 	}
 	if clean == "." {
@@ -58,7 +64,7 @@ func (r *Repository) rootFor(name string) (*os.Root, string, string, error) {
 // (a FIFO, a device, a directory) is ErrNotRepository and is never opened for
 // reading beyond the fstat; a file over max is packfile.ErrLimit.
 func (r *Repository) ReadFile(name string, max int64) ([]byte, error) {
-	root, rel, shown, err := r.rootFor(name)
+	root, rel, shown, err := r.rootFor(name, true)
 	if err != nil {
 		return nil, err
 	}
@@ -67,7 +73,7 @@ func (r *Repository) ReadFile(name string, max int64) ([]byte, error) {
 
 // Lstat is Lstat of name, without following a final symlink.
 func (r *Repository) Lstat(name string) (fs.FileInfo, error) {
-	root, rel, shown, err := r.rootFor(name)
+	root, rel, shown, err := r.rootFor(name, false)
 	if err != nil {
 		return nil, err
 	}
@@ -81,11 +87,18 @@ func (r *Repository) Lstat(name string) (fs.FileInfo, error) {
 	return fi, nil
 }
 
+// maxDirEntries clamps ReadDir's max, so that max+1 cannot wrap.
+const maxDirEntries = 1 << 30
+
 // ReadDir lists the directory name, at most max entries (packfile.ErrLimit
-// above). The directory is opened as a directory ("name/.", which refuses a
+// above; a negative max is refused the same way, a huge one is clamped). The directory is opened as a directory ("name/.", which refuses a
 // FIFO at once), and what was opened must be a directory.
 func (r *Repository) ReadDir(name string, max int) ([]fs.DirEntry, error) {
-	root, rel, shown, err := r.rootFor(name)
+	if max < 0 {
+		return nil, &Error{Kind: packfile.ErrLimit, Path: name, Msg: "negative entry bound"}
+	}
+	max = min(max, maxDirEntries)
+	root, rel, shown, err := r.rootFor(name, false)
 	if err != nil {
 		return nil, err
 	}
