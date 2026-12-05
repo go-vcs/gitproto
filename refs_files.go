@@ -355,19 +355,29 @@ func walkLoose(ctx context.Context, r *repo.Repository, name string, depth int, 
 	if walkHook != nil {
 		walkHook(name)
 	}
+	var wtDirs []string // the worktree's own directories shadowed by a shared non-directory
 	if name == "refs" && r.Linked {
 		for _, d := range perWorktreeDirs {
-			// A directory of that name is the worktree's own. A regular
-			// file of that name is a shared ref (is_per_worktree_ref
-			// matches "refs/worktree/", slash included): kept as listed.
+			// A directory of that name is the worktree's own. A non-directory
+			// of that name in the common directory (a shared ref; "refs/worktree/"
+			// is per-worktree, slash included) stays as listed AND does not hide
+			// the worktree's directory: git lists both (the dir entry is distinct
+			// from the file entry). The non-directory is never opened here when it
+			// is not a regular file, and the directory is read per worktree.
 			k, ok := kinds[d]
 			if ok && !k.IsDir() {
+				wtDirs = append(wtDirs, d)
 				continue
 			}
 			if !ok {
 				names = append(names, d)
 			}
 			kinds[d] = fs.ModeDir
+		}
+	}
+	for _, d := range wtDirs {
+		if err := walkLoose(ctx, r, name+"/"+d, depth+1, all); err != nil {
+			return err
 		}
 	}
 	for _, base := range names {

@@ -8,7 +8,6 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -41,10 +40,13 @@ type GitRepo struct {
 	// for each call; a caller that serves many requests opens it once
 	// (NewGitRepo) and keeps it open.
 	Repo *repo.Repository
-	// GitTimeout bounds the git processes that list the refs when the ref
-	// files are not read natively (reftable, an include, a config the reader
-	// does not take): such a process can wait forever on a FIFO swapped in for
-	// HEAD. Zero means DefaultGitTimeout; negative means no bound.
+	// GitTimeout bounds every short git process this type starts to list or
+	// resolve refs (the fallback listing, the peel of a loose ref, rev-parse,
+	// cat-file): such a process can wait forever on a FIFO swapped in for HEAD
+	// or planted at objects/info/alternates. On the deadline the whole process
+	// group is killed (unix). Zero means DefaultGitTimeout. A NEGATIVE value
+	// means NO bound, by design: only an operator's own setting reaches it.
+	// pack-objects is not bounded by it.
 	GitTimeout time.Duration
 }
 
@@ -58,14 +60,10 @@ const DefaultGitTimeout = 30 * time.Second
 // failure is not one.
 func ConfigBeyondReader(err error) bool {
 	var e *repo.Error
-	if !errors.As(err, &e) || !(errors.Is(err, packfile.ErrLimit) || errors.Is(err, repo.ErrUnsupported)) {
-		return false
-	}
-	switch filepath.Base(e.Path) {
-	case "config", "config.worktree":
-		return true
-	}
-	return false
+	// The step that failed is named by repo (Error.Config), not guessed from
+	// the path: a gitfile or a directory called "config" is not the config.
+	return errors.As(err, &e) && e.Config &&
+		(errors.Is(err, packfile.ErrLimit) || errors.Is(err, repo.ErrUnsupported))
 }
 
 // NewGitRepo is a GitRepo on an opened repository; the caller keeps r open
@@ -86,6 +84,9 @@ func (g *GitRepo) cmd(ctx context.Context, args ...string) *exec.Cmd {
 		"GIT_CONFIG_GLOBAL=" + os.DevNull,
 		"GIT_TERMINAL_PROMPT=0",
 		"GIT_NO_REPLACE_OBJECTS=1",
+		// A config naming a promisor remote must not make a listing run the
+		// command it configures to fetch an absent object.
+		"GIT_NO_LAZY_FETCH=1",
 		"LC_ALL=C",
 	}
 	for _, k := range []string{"PATH", "SYSTEMROOT", "TMPDIR", "TEMP", "TMP"} {
@@ -94,12 +95,24 @@ func (g *GitRepo) cmd(ctx context.Context, args ...string) *exec.Cmd {
 		}
 	}
 	c.Env = env
+	ownProcessGroup(c)
+	c.WaitDelay = 2 * time.Second
 	return c
 }
 
 // run executes a git command with stdin and returns stdout; a non-zero exit
-// is an *exec.ExitError carrying a bounded stderr.
+// is an *exec.ExitError carrying a bounded stderr. The process runs under
+// GitTimeout (the resource is bounded here, so no caller can forget it).
 func (g *GitRepo) run(ctx context.Context, stdin string, args ...string) ([]byte, error) {
+	if g.GitTimeout >= 0 {
+		d := g.GitTimeout
+		if d == 0 {
+			d = DefaultGitTimeout
+		}
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, d)
+		defer cancel()
+	}
 	c := g.cmd(ctx, args...)
 	var out bytes.Buffer
 	errb := &boundedBuffer{max: 4096}
@@ -184,15 +197,6 @@ func (g *GitRepo) refs(ctx context.Context, peel bool) ([]Ref, error) {
 		if err == nil || !errors.Is(err, errUnsupported) {
 			return refs, err
 		}
-	}
-	if g.GitTimeout >= 0 {
-		d := g.GitTimeout
-		if d == 0 {
-			d = DefaultGitTimeout
-		}
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, d)
-		defer cancel()
 	}
 	return g.refsViaGit(ctx)
 }

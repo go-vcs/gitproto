@@ -86,3 +86,20 @@ func TestConfigOverTheBoundFallsBackToGit(t *testing.T) {
 		t.Error("ConfigBeyondReader(nil)")
 	}
 }
+
+// ConfigBeyondReader reads the step repo says failed, not a path's base name:
+// a gitfile that is itself called "config" and is over the gitfile bound is no
+// config over the bound.
+func TestConfigBeyondReaderIgnoresAFileNamedConfig(t *testing.T) {
+	gf := filepath.Join(t.TempDir(), "config")
+	if err := os.WriteFile(gf, []byte("gitdir: "+strings.Repeat("x", 9<<10)+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, err := repo.Open(gf, repo.Options{})
+	if err == nil {
+		t.Fatal("Open accepted an oversized gitfile")
+	}
+	if gitproto.ConfigBeyondReader(err) {
+		t.Errorf("ConfigBeyondReader(%v) = true for a gitfile named config", err)
+	}
+}
