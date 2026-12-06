@@ -376,17 +376,33 @@ repository with no `git` binary and no environment read (`repo` never starts a
 process and never calls `os.Getenv`; you pass what you want).
 
 ```go
-// A path you trust to be a git directory (bare, or a .git directory or file):
-r, err := repo.Open("/srv/git/x.git", repo.Options{})
-// Or walk up from a directory, as git does from its working directory:
-r, err := repo.Discover(dir, repo.Options{Confine: tenantDir})
-if errors.Is(err, repo.ErrNotFound) { /* *repo.NotFoundError: Start, StoppedAt, Reason */ }
-defer r.Close()
+// Quoted from repo/example_test.go, which is compiled and run by go test.
+func serveFrom(ctx context.Context, dir, tenantDir string) (*gitproto.Server, error) {
+	// Walk up from dir, as git does from its working directory. For a path
+	// you trust to be a git directory: repo.Open("/srv/git/x.git", repo.Options{})
+	r, err := repo.Discover(dir, repo.Options{Confine: tenantDir})
+	if err != nil {
+		var nf *repo.NotFoundError // Start, StoppedAt, Reason
+		if errors.As(err, &nf) {
+			return nil, fmt.Errorf("no repository above %s: %s", nf.Start, nf.Reason)
+		}
+		return nil, err
+	}
+	defer r.Close()
 
-gr := gitproto.NewGitRepo(r)         // refs are read through r, not by path
-refs, err := gr.Refs(ctx)            // HEAD, loose and packed refs, linked worktrees too
-srv := &gitproto.Server{Repo: gr}
-st, err := r.Objects(odb.Limits{})   // object store on the handle Open validated
+	gr := gitproto.NewGitRepo(r) // refs are read through r, not by path
+	refs, err := gr.Refs(ctx)    // HEAD, loose and packed refs, linked worktrees too
+	if err != nil {
+		return nil, err
+	}
+	st, err := r.Objects(odb.Limits{}) // object store on the handle Open validated
+	if err != nil {
+		return nil, err
+	}
+	defer st.Close()
+	fmt.Println(len(refs), "refs")
+	return &gitproto.Server{Repo: gr}, nil
+}
 ```
 
 `Open` validates one git directory, follows one gitfile and one `commondir`
@@ -422,8 +438,9 @@ Options that matter for a server hosting hostile repositories:
 Bounds (`Options.Limits`, zero is the default), each refused with
 `packfile.ErrLimit`: a small file (`HEAD`, gitfile, `commondir`) 8 KiB, a config
 1 MiB, the config bytes read by all candidates of ONE `Discover`
-(`MaxDiscoverConfigBytes`, 8 MiB at least, and 64 KiB charged per candidate
-opened), and the walk depth (`MaxWalkDepth`, 4096). Probing is by `lstat` and
+(`MaxDiscoverConfigBytes`, default max(8 MiB, 2 x `MaxConfigBytes` + 64 KiB),
+an explicit value used as given but never below 64 KiB; 64 KiB charged per
+candidate opened), and the walk depth (`MaxWalkDepth`, 4096). Probing is by `lstat` and
 `stat` only, so no FIFO blocks the walk. Every error satisfies `errors.Is` with
 exactly one of `ErrNotFound`, `ErrNotRepository`, `ErrUnsafe`, `ErrBare`,
 `ErrUnsupported`, `ErrConfined` (or `packfile.ErrLimit`); `*repo.Error` carries
