@@ -89,15 +89,15 @@ func safeListed(list []string, path string) bool {
 		if e == "*" {
 			return true
 		}
-		// git compares forward-slash text; on Windows an entry may use either
-		// separator, and a rooted path without a drive ("/a", "\a") is absolute
-		// for git (is_absolute_path), though not for filepath.IsAbs.
+		// git compares forward-slash text, and on Windows an entry may use
+		// either separator.
 		e = filepath.ToSlash(e)
 		if dir, ok := strings.CutSuffix(e, "/*"); ok {
 			if dir == "" {
 				dir = "/"
 			}
-			if !rooted(dir) {
+			dir, ok = absEntry(dir)
+			if !ok {
 				continue
 			}
 			d := normPath(dir)
@@ -106,7 +106,8 @@ func safeListed(list []string, path string) bool {
 			}
 			continue
 		}
-		if !rooted(e) {
+		e, ok := absEntry(e)
+		if !ok {
 			continue
 		}
 		if normPath(e) == path {
@@ -116,10 +117,32 @@ func safeListed(list []string, path string) bool {
 	return false
 }
 
-// rooted reports whether a slash-separated safe.directory entry is absolute.
-func rooted(p string) bool {
-	return strings.HasPrefix(p, "/") || filepath.IsAbs(p)
+// absEntry returns a slash-separated safe.directory entry as an absolute path,
+// or false when git would not take it as one (allow_safe_dir, setup.c).
+//
+// On Windows git's is_absolute_path also accepts a rooted path with no drive
+// ("/a", "\a"), and path_allowlist_apply then anchors it with real_pathdup to
+// the current drive. absEntry does the same through filepath.Abs
+// (GetFullPathName). Compared as it is, "/*" would cover every UNC path
+// ("//server/share/...") and "/a" no drive path at all.
+// A leading "//" is a UNC path, which names its own volume.
+func absEntry(p string) (string, bool) {
+	if isWindows && strings.HasPrefix(p, "/") && !strings.HasPrefix(p, "//") {
+		a, err := anchorDrive(p)
+		if err != nil || !filepath.IsAbs(a) {
+			return "", false
+		}
+		return a, true
+	}
+	if filepath.IsAbs(p) {
+		return p, true
+	}
+	return "", false
 }
+
+// anchorDrive gives a rooted, drive-less Windows path the current drive; a
+// variable so that a test on any platform can stand in for GetFullPathName.
+var anchorDrive = filepath.Abs
 
 func normPath(p string) string {
 	p = filepath.ToSlash(filepath.Clean(p))

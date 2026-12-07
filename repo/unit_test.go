@@ -43,8 +43,19 @@ func TestTrustedOwner(t *testing.T) {
 	}
 }
 
+// volumeRoot is "/" on unix and the current drive's root ("C:\") on Windows:
+// an opened path always carries its volume there.
+func volumeRoot(t *testing.T) string {
+	t.Helper()
+	root, err := filepath.Abs(string(filepath.Separator))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return root
+}
+
 func TestSafeListed(t *testing.T) {
-	root := string(filepath.Separator)
+	root := volumeRoot(t)
 	abs := func(p string) string { return filepath.Join(root, filepath.FromSlash(p)) }
 	for _, tc := range []struct {
 		list []string
@@ -70,8 +81,47 @@ func TestSafeListed(t *testing.T) {
 	}
 }
 
+// On Windows a drive-less rooted entry is anchored to the current drive, as
+// git's real_pathdup does, so "/*" does not cover a UNC path and "/a" matches
+// the drive path. anchorDrive stands in for GetFullPathName on any platform.
+func TestSafeListedAnchorsDriveLessEntries(t *testing.T) {
+	defer func(v bool, f func(string) (string, error)) { isWindows, anchorDrive = v, f }(isWindows, anchorDrive)
+	isWindows = true
+	// vol stands for the current drive; it must be absolute on the host, as
+	// GetFullPathName's result is, or absEntry refuses it.
+	vol := filepath.Join(volumeRoot(t), "vol")
+	anchorDrive = func(p string) (string, error) { return vol + p, nil }
+	in := func(p string) string { return filepath.Join(vol, filepath.FromSlash(p)) }
+	for _, tc := range []struct {
+		list []string
+		path string
+		want bool
+	}{
+		{[]string{"/*"}, "//server/share/x", false},
+		{[]string{"/*"}, in("a"), true},
+		{[]string{"/a/b"}, in("a/b"), true},
+		{[]string{"/a/b"}, "/a/b", false},
+		{[]string{"/a/*"}, in("a/b"), true},
+		{[]string{"/a/*"}, "/a/b", false},
+		{[]string{"//server/share"}, "//server/share", true},
+	} {
+		if got := safeListed(tc.list, tc.path); got != tc.want {
+			t.Errorf("safeListed(%q, %q) = %v", tc.list, tc.path, got)
+		}
+	}
+	// An anchor that fails, or does not come back absolute, vouches for nothing.
+	anchorDrive = func(string) (string, error) { return "", errors.New("boom") }
+	if safeListed([]string{"/*"}, in("a")) {
+		t.Error("failed anchor vouched")
+	}
+	anchorDrive = func(p string) (string, error) { return "rel" + p, nil }
+	if safeListed([]string{"/a"}, "rel/a") {
+		t.Error("relative anchor vouched")
+	}
+}
+
 func TestOwnershipCheck(t *testing.T) {
-	root := string(filepath.Separator)
+	root := volumeRoot(t)
 	p := filepath.Join(root, "x", "r")
 	plat := func(owner string, oerr error, self ...string) platform {
 		return platform{
