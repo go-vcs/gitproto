@@ -86,13 +86,21 @@ jobs:
 
   # Each fuzz target for 20 s; the committed corpus under testdata/fuzz is
   # always replayed by the test job.
+  #
+  # The fuzz engine runs on Go 1.27, not on the go.mod floor: before go1.27.0,
+  # internal/fuzz reported "context deadline exceeded" as a failure when
+  # -fuzztime expired in the window where the parent context is done and the
+  # worker context is not yet (go.dev/issue/75804; fixed in
+  # src/internal/fuzz/fuzz.go of go1.27.0, absent from go1.26.11). It failed
+  # this job twice with no crasher (#34 FuzzReader, #35 FuzzDecodeCommit).
+  # The test job still runs the go.mod toolchain and replays the corpus.
   fuzz:
     name: fuzz smoke
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
-        with: { go-version-file: go.mod, check-latest: true, cache: true }
+        with: { go-version: '1.27.x', check-latest: true, cache: true }
       - run: go test -run '^$' -fuzz '^FuzzReader$' -fuzztime 20s ./pktline
       - run: go test -run '^$' -fuzz '^FuzzParseRequest$' -fuzztime 20s .
       - run: go test -run '^$' -fuzz '^FuzzParseFetch$' -fuzztime 20s .
