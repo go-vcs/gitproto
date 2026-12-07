@@ -8,7 +8,8 @@ import (
 	"testing"
 )
 
-// These tests hold three guards whose removal dereferences nil. Each call
+// These tests hold guards whose removal dereferences nil or indexes out of
+// range. Each call
 // goes through noPanic, so a removed guard is a failed assertion in this
 // test rather than a crash of the whole test binary.
 //
@@ -92,6 +93,29 @@ func TestDiscoverGuardBareCandidate(t *testing.T) {
 	defer r.Close()
 	if r.GitDir != b || !r.InsideGitDir {
 		t.Fatalf("BareAll: %+v", r)
+	}
+}
+
+// A name shorter than the reserved word it is compared with answers false
+// instead of indexing past its end (every empty path component goes through
+// it, so TestValidWin32Path would crash first).
+func TestHasUpperPrefixGuard(t *testing.T) {
+	for _, c := range []struct {
+		s, upper string
+		want     bool
+	}{
+		{"", "AUX", false},
+		{"AU", "AUX", false},
+		{"au", "AUX", false},
+		{"AUX", "AUX", true},
+		{"aUxx", "AUX", true},
+		{"AUY", "AUX", false},
+	} {
+		var got bool
+		noPanic(t, "hasUpperPrefix("+c.s+", "+c.upper+")", func() { got = hasUpperPrefix(c.s, c.upper) })
+		if got != c.want {
+			t.Errorf("hasUpperPrefix(%q, %q) = %v", c.s, c.upper, got)
+		}
 	}
 }
 

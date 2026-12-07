@@ -245,13 +245,17 @@ func (c *opener) rel(abs string) (string, error) {
 // resolve turns a path found in a file (relative to from) into an absolute
 // one. On Windows a UNC, device or drive-relative path is refused when nothing
 // confines it: following it would make the server authenticate to a host the
-// repository chose.
+// repository chose. A path git for Windows would not open (validWin32Path) is
+// refused there in every case, as git does.
 func (c *opener) resolve(from, s string) (string, error) {
 	if len(s) > maxPathBytes {
 		return "", &Error{Kind: packfile.ErrLimit, Msg: "path is longer than 64 KiB"}
 	}
 	if isWindows && c.o.Confine == "" && windowsHostile(s) {
 		return "", fail(ErrConfined, s, "UNC, device or drive-relative path")
+	}
+	if isWindows && !validWin32Path(s) {
+		return "", fail(ErrNotRepository, s, "not a valid Windows path (trailing space or period, reserved name or character)")
 	}
 	s = filepath.FromSlash(s)
 	// Neither Join nor Clean: they remove `x/..` lexically, before the

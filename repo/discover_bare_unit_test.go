@@ -125,7 +125,10 @@ func TestDiscoverGitfileTrailingSpace(t *testing.T) {
 	handGitDir(t, filepath.Join(w, "gd"), false)
 	write(t, filepath.Join(w, "wt", ".git"), "gitdir: ../gd \n")
 	o := Options{Ceilings: []string{filepath.Dir(w)}}
-	if _, err := Discover(filepath.Join(w, "wt"), o); !errors.Is(err, ErrNotRepository) {
+	if r, err := Discover(filepath.Join(w, "wt"), o); !errors.Is(err, ErrNotRepository) {
+		if err == nil {
+			r.Close() // or TempDir's cleanup fails on Windows
+		}
 		t.Fatalf("path with a trailing space, only `gd` exists: %v", err)
 	}
 	if runtime.GOOS == "windows" {

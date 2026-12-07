@@ -138,13 +138,26 @@ func discover(start string, o Options, plat platform) (*Repository, error) {
 	}
 }
 
+// ceilingAbs keeps an absolute ceiling entry and drops a relative or empty
+// one. On Windows a rooted entry without a drive ("/x", `\x`) is anchored to
+// the current drive, as git does, and the device namespace and incomplete UNC
+// paths are dropped, with the rules of a safe.directory entry (absEntry).
+func ceilingAbs(e string) (string, bool) {
+	a, ok := absEntry(filepath.ToSlash(e))
+	if !ok {
+		return "", false
+	}
+	return filepath.FromSlash(a), true
+}
+
 // ceilings is the list the walk stops below, cleaned and, unless
 // Options.CeilingsResolved, resolved on disk. A relative entry is ignored, and
 // so is an entry that cannot be resolved, as git ignores it.
 func (c *opener) ceilings() []string {
 	var out []string
 	for _, e := range c.o.Ceilings {
-		if e == "" || !filepath.IsAbs(e) {
+		e, ok := ceilingAbs(e)
+		if !ok {
 			continue
 		}
 		e = filepath.Clean(e)
@@ -313,7 +326,8 @@ func ParseCeilings(s string) (dirs []string, resolved bool) {
 		}
 	}
 	for i, e := range parts {
-		if e == "" || !filepath.IsAbs(e) {
+		e, ok := ceilingAbs(e)
+		if !ok {
 			continue
 		}
 		e = filepath.Clean(e)

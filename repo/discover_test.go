@@ -25,7 +25,8 @@ func gitIn(t *testing.T, dir, ceil string, args ...string) (string, error) {
 		"GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@example.com",
 	}
 	out, err := cmd.Output()
-	return strings.TrimSpace(string(out)), err
+	// git for Windows prints C:/x; the paths we return use the OS separator.
+	return filepath.FromSlash(strings.TrimSpace(string(out))), err
 }
 
 type gitView struct {
@@ -486,8 +487,18 @@ func TestOptionsFromEnvAndCeilings(t *testing.T) {
 	if o.GitDir != "/g" || o.WorkTree != "/w" || o.CommonDir != "/c" || o.ObjectsDir != "/o" || !o.AcrossFilesystems || o.CeilingsResolved {
 		t.Fatalf("%+v", o)
 	}
-	if len(o.Ceilings) != 2 || o.Ceilings[0] != "/x" || o.Ceilings[1] != "/y" {
-		t.Fatalf("%v", o.Ceilings)
+	want := []string{"/x", "/y"}
+	if isWindows { // a rooted entry gets the current drive, as in git
+		for i, w := range want {
+			a, err := filepath.Abs(w)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want[i] = a
+		}
+	}
+	if len(o.Ceilings) != 2 || o.Ceilings[0] != want[0] || o.Ceilings[1] != want[1] {
+		t.Fatalf("%v, want %v", o.Ceilings, want)
 	}
 	if o, err = OptionsFromEnv(func(string) (string, bool) { return "", false }); err != nil || o.GitDir != "" || o.Ceilings != nil || o.AcrossFilesystems {
 		t.Fatalf("%+v %v", o, err)

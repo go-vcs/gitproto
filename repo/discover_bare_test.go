@@ -120,7 +120,10 @@ func TestGitfileTrailingSpaceAgainstGit(t *testing.T) {
 	if _, err := gitIn(t, filepath.Join(w, "wt"), filepath.Dir(w), "rev-parse", "--absolute-git-dir"); err == nil {
 		t.Skip("git accepted a trailing space")
 	}
-	if _, err := Discover(filepath.Join(w, "wt"), Options{Ceilings: []string{filepath.Dir(w)}}); !errors.Is(err, ErrNotRepository) {
-		t.Fatal(err)
+	if r, err := Discover(filepath.Join(w, "wt"), Options{Ceilings: []string{filepath.Dir(w)}}); !errors.Is(err, ErrNotRepository) {
+		if err == nil {
+			r.Close() // or TempDir's cleanup fails on Windows
+		}
+		t.Fatalf("git refused, we: %v", err)
 	}
 }
