@@ -111,6 +111,11 @@ func TestSafeListedAnchorsDriveLessEntries(t *testing.T) {
 		{[]string{"//server/*"}, "//server/share/x", false},
 		{[]string{"//./*"}, "//./pipe/x", false},
 		{[]string{"//"}, "//", false},
+		// The device namespace is refused as a whole.
+		{[]string{"//?/UNC/*"}, "//?/UNC/server/share/x", false},
+		{[]string{"//./unc/*"}, "//./UNC/server/share/x", false},
+		{[]string{"//?/GLOBALROOT/*"}, "//?/GLOBALROOT/Device/x", false},
+		{[]string{"//?/C:/a"}, "//?/C:/a", false},
 	} {
 		if got := safeListed(tc.list, tc.path); got != tc.want {
 			t.Errorf("safeListed(%q, %q) = %v", tc.list, tc.path, got)

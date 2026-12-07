@@ -126,12 +126,15 @@ func safeListed(list []string, path string) bool {
 // (GetFullPathName). Compared as it is, "/*" would cover every UNC path
 // ("//server/share/...") and "/a" no drive path at all.
 // A leading "//" is a UNC path, which names its own volume only when it has
-// both a host and a share ("//server/share", "//?/C:"): a bare "//", "//x"
-// or "//./" would be a prefix of every UNC or device path, so it is refused.
+// both a host and a share ("//server/share"): a bare "//" or "//server" would
+// be a prefix of every UNC path, so it is refused. An entry in the device
+// namespace ("//?/...", "//./...") is refused as a whole: its "UNC" and
+// "GLOBALROOT" forms reach every server or volume through one prefix, and
+// listing the plain path is enough to vouch for it.
 func absEntry(p string) (string, bool) {
 	if isWindows && strings.HasPrefix(p, "//") {
 		parts := strings.SplitN(p[2:], "/", 3)
-		if len(parts) < 2 || parts[0] == "" || parts[1] == "" {
+		if len(parts) < 2 || parts[0] == "" || parts[1] == "" || parts[0] == "?" || parts[0] == "." {
 			return "", false
 		}
 	}
