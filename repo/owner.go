@@ -91,26 +91,24 @@ func safeListed(list []string, path string) bool {
 		}
 		// git compares forward-slash text, and on Windows an entry may use
 		// either separator.
-		e = filepath.ToSlash(e)
-		if dir, ok := strings.CutSuffix(e, "/*"); ok {
-			if dir == "" {
-				dir = "/"
-			}
-			dir, ok = absEntry(dir)
-			if !ok {
-				continue
-			}
-			d := normPath(dir)
-			if d != path && strings.HasPrefix(path, strings.TrimSuffix(d, "/")+"/") {
+		dir, beneath := strings.CutSuffix(filepath.ToSlash(e), "/*")
+		if beneath && dir == "" {
+			dir = "/"
+		}
+		// One guard for both forms: an entry git would not take as absolute
+		// vouches for nothing.
+		a, ok := absEntry(dir)
+		if !ok {
+			continue
+		}
+		d := normPath(a)
+		if !beneath {
+			if d == path {
 				return true
 			}
 			continue
 		}
-		e, ok := absEntry(e)
-		if !ok {
-			continue
-		}
-		if normPath(e) == path {
+		if d != path && strings.HasPrefix(path, strings.TrimSuffix(d, "/")+"/") {
 			return true
 		}
 	}

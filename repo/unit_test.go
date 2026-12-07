@@ -132,6 +132,18 @@ func TestSafeListedAnchorsDriveLessEntries(t *testing.T) {
 	}
 }
 
+// A refused entry must not fall through to the comparison: its empty
+// stand-in cleans to ".", which would then match the path ".".
+func TestSafeListedRefusedEntryVouchesForNothing(t *testing.T) {
+	for _, e := range []string{"rel", "./rel", "rel/*", "./*"} {
+		for _, p := range []string{".", "rel", "x"} {
+			if safeListed([]string{e}, p) {
+				t.Errorf("safeListed(%q, %q) vouched for a relative entry", e, p)
+			}
+		}
+	}
+}
+
 func TestOwnershipCheck(t *testing.T) {
 	root := volumeRoot(t)
 	p := filepath.Join(root, "x", "r")
