@@ -16,7 +16,19 @@ var sys = struct {
 	stat    func(f *os.File) (fs.FileInfo, error)
 	readAt  func(f *os.File, b []byte, off int64) (int, error)
 	readAll func(r io.Reader, size int64) ([]byte, error)
+	// statPath and openBase are Open's by-path steps: a test swaps the
+	// directory for a FIFO between the two.
+	statPath func(path string) (fs.FileInfo, error)
+	openBase func(path string) (*os.Root, error)
 }{
+	statPath: os.Stat,
+	// The trailing "/." makes the kernel resolve the last component as a
+	// directory: without it a directory swapped for a FIFO between the Stat and
+	// this open blocks until a writer appears (os.OpenRoot opens with no
+	// O_DIRECTORY and no O_NONBLOCK).
+	openBase: func(path string) (*os.Root, error) {
+		return os.OpenRoot(path + string(os.PathSeparator) + ".")
+	},
 	// O_NONBLOCK: opening a FIFO for reading returns at once instead of
 	// waiting for a writer; the caller's fstat then refuses it.
 	open: func(root *os.Root, name string) (*os.File, error) {
