@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("gitdir: a\x00b\nsecond\n")
