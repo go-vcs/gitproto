@@ -3,6 +3,7 @@ package repo
 import (
 	"errors"
 	"io/fs"
+	"math"
 	"path/filepath"
 	"testing"
 )
@@ -99,7 +100,7 @@ func TestDiscoverGuardBareCandidate(t *testing.T) {
 func TestChargeWithoutBudget(t *testing.T) {
 	c := &opener{o: &Options{}}
 	var err error
-	noPanic(t, "charge without a budget", func() { err = c.charge("x", 1<<40) })
+	noPanic(t, "charge without a budget", func() { err = c.charge("x", math.MaxInt) })
 	if err != nil {
 		t.Fatalf("charge without a budget: %v", err)
 	}
