@@ -104,6 +104,13 @@ func TestSafeListedAnchorsDriveLessEntries(t *testing.T) {
 		{[]string{"/a/*"}, in("a/b"), true},
 		{[]string{"/a/*"}, "/a/b", false},
 		{[]string{"//server/share"}, "//server/share", true},
+		{[]string{"//server/share/*"}, "//server/share/x", true},
+		// An incomplete UNC volume would prefix every UNC or device path.
+		{[]string{"///*"}, "//server/share/x", false},
+		{[]string{`\\\*`}, "//server/share/x", false},
+		{[]string{"//server/*"}, "//server/share/x", false},
+		{[]string{"//./*"}, "//./pipe/x", false},
+		{[]string{"//"}, "//", false},
 	} {
 		if got := safeListed(tc.list, tc.path); got != tc.want {
 			t.Errorf("safeListed(%q, %q) = %v", tc.list, tc.path, got)

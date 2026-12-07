@@ -125,8 +125,16 @@ func safeListed(list []string, path string) bool {
 // the current drive. absEntry does the same through filepath.Abs
 // (GetFullPathName). Compared as it is, "/*" would cover every UNC path
 // ("//server/share/...") and "/a" no drive path at all.
-// A leading "//" is a UNC path, which names its own volume.
+// A leading "//" is a UNC path, which names its own volume only when it has
+// both a host and a share ("//server/share", "//?/C:"): a bare "//", "//x"
+// or "//./" would be a prefix of every UNC or device path, so it is refused.
 func absEntry(p string) (string, bool) {
+	if isWindows && strings.HasPrefix(p, "//") {
+		parts := strings.SplitN(p[2:], "/", 3)
+		if len(parts) < 2 || parts[0] == "" || parts[1] == "" {
+			return "", false
+		}
+	}
 	if isWindows && strings.HasPrefix(p, "/") && !strings.HasPrefix(p, "//") {
 		a, err := anchorDrive(p)
 		if err != nil || !filepath.IsAbs(a) {
