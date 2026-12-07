@@ -1,6 +1,9 @@
 package repo
 
-import "testing"
+import (
+	"path/filepath"
+	"testing"
+)
 
 // Containment is judged on whole path components.
 func TestUnder(t *testing.T) {
@@ -18,6 +21,7 @@ func TestUnder(t *testing.T) {
 		{"/", "/", "", true},
 		{"/srv", "/other", "", false},
 	} {
+		c.root, c.p, c.rest = filepath.FromSlash(c.root), filepath.FromSlash(c.p), filepath.FromSlash(c.rest)
 		rest, ok := under(c.root, c.p)
 		if ok != c.ok || (ok && rest != c.rest) {
 			t.Errorf("under(%q, %q) = %q, %v; want %q, %v", c.root, c.p, rest, ok, c.rest, c.ok)

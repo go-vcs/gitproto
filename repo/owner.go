@@ -89,11 +89,15 @@ func safeListed(list []string, path string) bool {
 		if e == "*" {
 			return true
 		}
+		// git compares forward-slash text; on Windows an entry may use either
+		// separator, and a rooted path without a drive ("/a", "\a") is absolute
+		// for git (is_absolute_path), though not for filepath.IsAbs.
+		e = filepath.ToSlash(e)
 		if dir, ok := strings.CutSuffix(e, "/*"); ok {
 			if dir == "" {
 				dir = "/"
 			}
-			if !filepath.IsAbs(dir) {
+			if !rooted(dir) {
 				continue
 			}
 			d := normPath(dir)
@@ -102,7 +106,7 @@ func safeListed(list []string, path string) bool {
 			}
 			continue
 		}
-		if !filepath.IsAbs(e) {
+		if !rooted(e) {
 			continue
 		}
 		if normPath(e) == path {
@@ -110,6 +114,11 @@ func safeListed(list []string, path string) bool {
 		}
 	}
 	return false
+}
+
+// rooted reports whether a slash-separated safe.directory entry is absolute.
+func rooted(p string) bool {
+	return strings.HasPrefix(p, "/") || filepath.IsAbs(p)
 }
 
 func normPath(p string) string {

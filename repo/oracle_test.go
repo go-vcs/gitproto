@@ -156,7 +156,7 @@ func TestOpenAgainstGit(t *testing.T) {
 			if !filepath.IsAbs(want) {
 				want = filepath.Join(lw, want)
 			}
-			if got := r.Path(n); real0(want) != real0(got) {
+			if got := r.Path(n); filepath.ToSlash(real0(want)) != filepath.ToSlash(real0(got)) {
 				t.Errorf("Path(%q) = %s, git says %s", n, got, want)
 			}
 		}
