@@ -243,15 +243,17 @@ func (c *opener) rel(abs string) (string, error) {
 }
 
 // resolve turns a path found in a file (relative to from) into an absolute
-// one. On Windows a UNC, device or drive-relative path is refused when nothing
-// confines it: following it would make the server authenticate to a host the
-// repository chose. A path git for Windows would not open (validWin32Path) is
-// refused there in every case, as git does.
+// one. On Windows a drive-relative path (`C:x`) is refused in every case, and a
+// UNC or device path unless it lies on Confine's own volume: following it would
+// make the server authenticate to a host the repository chose, and resolving
+// it on disk (physical) would do so before Confine is checked. A path git for
+// Windows would not open (validWin32Path) is refused there in every case, as
+// git does.
 func (c *opener) resolve(from, s string) (string, error) {
 	if len(s) > maxPathBytes {
 		return "", &Error{Kind: packfile.ErrLimit, Msg: "path is longer than 64 KiB"}
 	}
-	if isWindows && c.o.Confine == "" && windowsHostile(s) {
+	if isWindows && windowsHostile(s) && (driveRelative(s) || !c.onBaseVolume(s)) {
 		return "", fail(ErrConfined, s, "UNC, device or drive-relative path")
 	}
 	if isWindows && !validWin32Path(s) {
@@ -279,6 +281,38 @@ func windowsHostile(p string) bool {
 	}
 	return false
 }
+
+// driveRelative reports `C:` or `C:x`: a path on a drive's current directory.
+func driveRelative(p string) bool {
+	return len(p) >= 2 && p[1] == ':' && asciiLetter(p[0]) && (len(p) == 2 || p[2] != '/' && p[2] != '\\')
+}
+
+// onBaseVolume reports a UNC or device path whose volume (`\\host\share`,
+// `\\.\pipe`) is Confine's own, compared lexically -- nothing is resolved on
+// disk before that -- and with ASCII-only case folding, which leaves the
+// Kelvin sign apart from k as Windows does.
+func (c *opener) onBaseVolume(s string) bool {
+	if c.baseDir == "" {
+		return false
+	}
+	v, b := volumeName(filepath.FromSlash(s)), volumeName(c.baseDir)
+	return v != "" && len(v) == len(b) && hasUpperPrefix(v, asciiUpper(b))
+}
+
+// asciiUpper upper-cases ASCII letters only.
+func asciiUpper(s string) string {
+	u := []byte(s)
+	for i, c := range u {
+		if c >= 'a' && c <= 'z' {
+			u[i] = c - ('a' - 'A')
+		}
+	}
+	return string(u)
+}
+
+// volumeName is filepath.VolumeName; tests replace it to exercise Windows
+// volumes on another platform.
+var volumeName = filepath.VolumeName
 
 // trusted resolves a path the CALLER passed (Open's argument, WorkTree,
 // CommonDir, ObjectsDir) to its physical form on disk, as git does, so that a

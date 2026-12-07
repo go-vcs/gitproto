@@ -244,10 +244,13 @@ func TestWindowsHostile(t *testing.T) {
 	if _, err := c.resolve(`C:\r`, `\\evil\share`); !errors.Is(err, ErrConfined) {
 		t.Fatalf("got %v", err)
 	}
-	c.o.Confine = `C:\r`
-	if _, err := c.resolve(`C:\r`, `\\evil\share`); errors.Is(err, ErrConfined) {
-		t.Fatal("with Confine the root decides")
+	// With Confine too: resolving it on disk would contact the host before
+	// the root could refuse it (TestResolveHostileUnderConfine).
+	c.o.Confine, c.baseDir = `C:\r`, `C:\r`
+	if _, err := c.resolve(`C:\r`, `\\evil\share`); !errors.Is(err, ErrConfined) {
+		t.Fatalf("with Confine: got %v", err)
 	}
+	c.baseDir = ""
 	isWindows = false
 	c.o.Confine = ""
 	if _, err := c.resolve("/r", `\\evil\share`); err != nil {

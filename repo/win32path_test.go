@@ -3,6 +3,7 @@ package repo
 import (
 	"errors"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -128,6 +129,54 @@ func TestCeilingAbs(t *testing.T) {
 		c := &opener{o: &Options{Ceilings: []string{"", "rel", "./x"}, CeilingsResolved: resolved}}
 		if got := c.ceilings(); len(got) != 0 {
 			t.Errorf("CeilingsResolved=%v: relative entries kept: %q", resolved, got)
+		}
+	}
+}
+
+// Under Confine a UNC or device path is refused before anything is resolved on
+// disk unless it is on Confine's own volume, and a drive-relative path always.
+func TestResolveHostileUnderConfine(t *testing.T) {
+	defer func(v bool, f func(string) string) { isWindows, volumeName = v, f }(isWindows, volumeName)
+	isWindows = true
+	// Windows' volume rule, for the forms used here.
+	volumeName = func(p string) string {
+		p = strings.ReplaceAll(p, "/", `\`)
+		if len(p) >= 2 && p[1] == ':' {
+			return p[:2]
+		}
+		if !strings.HasPrefix(p, `\\`) {
+			return ""
+		}
+		parts := strings.SplitN(p[2:], `\`, 3)
+		if len(parts) < 2 {
+			return ""
+		}
+		return `\\` + parts[0] + `\` + parts[1]
+	}
+	for _, c := range []struct {
+		base, s string
+		ok      bool
+	}{
+		{`\\host\share\repos`, "//host/share/repos/gd", true},
+		{`\\host\share\repos`, "//HOST/Share/repos/gd", true},
+		{`\\host\share\repos`, "//evil/share/repos/gd", false},
+		{`\\host\share\repos`, "//host/other/gd", false},
+		{`\\host\share\repos`, "//host/sharex/gd", false},
+		{`\\kost\share`, "//\u212aost/share/gd", false},
+		{`\\host\share\repos`, "//./pipe/x", false},
+		{`C:\r`, "C:foo", false},
+		{`C:\r`, "C:", false},
+		{`C:\r`, "//host/share/x", false},
+		{"", "//host/share/x", false},
+	} {
+		o := &opener{o: &Options{Confine: "confined"}, baseDir: c.base}
+		got, err := o.resolve(`C:\r`, c.s)
+		if c.ok {
+			if err != nil || got != c.s {
+				t.Errorf("base %q: resolve(%q) = %q, %v", c.base, c.s, got, err)
+			}
+		} else if !errors.Is(err, ErrConfined) {
+			t.Errorf("base %q: resolve(%q) = %q, %v; want ErrConfined", c.base, c.s, got, err)
 		}
 	}
 }
