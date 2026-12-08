@@ -87,11 +87,9 @@ type rawRef struct {
 func (g *GitRepo) refsNative(ctx context.Context, wantPeel bool) ([]Ref, error) {
 	r := g.Repo
 	if r == nil {
-		if g.Dir == "" {
-			return nil, errUnsupported
-		}
 		// No opened repository: open one for this call. A directory that
 		// does not open is not one this reader vouches for; git decides.
+		// (An empty Dir is one: repo.Open refuses it as ErrNotRepository.)
 		var err error
 		if r, err = repo.Open(g.Dir, repo.Options{}); err != nil {
 			if ConfigBeyondReader(err) {
