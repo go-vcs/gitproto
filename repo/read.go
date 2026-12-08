@@ -287,16 +287,19 @@ func driveRelative(p string) bool {
 	return len(p) >= 2 && p[1] == ':' && asciiLetter(p[0]) && (len(p) == 2 || p[2] != '/' && p[2] != '\\')
 }
 
-// onBaseVolume reports a UNC or device path whose volume (`\\host\share`,
-// `\\.\pipe`) is Confine's own, compared lexically -- nothing is resolved on
-// disk before that -- and with ASCII-only case folding, which leaves the
-// Kelvin sign apart from k as Windows does.
+// onBaseVolume reports a plain UNC path whose volume (`\\host\share`) is
+// Confine's own, compared lexically -- nothing is resolved on disk before that
+// -- and with ASCII-only case folding, which leaves the Kelvin sign apart from
+// k as Windows does. A device-namespace path (`\\.\`, `\\?\`, `\??\`) never is:
+// there Windows applies `..` past the host, so `\\.\UNC\host\share\..\..\evil`
+// would carry Confine's volume and still name another machine.
 func (c *opener) onBaseVolume(s string) bool {
-	if c.baseDir == "" {
+	p := strings.ReplaceAll(s, "/", `\`)
+	if !strings.HasPrefix(p, `\\`) || strings.HasPrefix(p[2:], ".") || strings.HasPrefix(p[2:], "?") {
 		return false
 	}
 	v, b := volumeName(filepath.FromSlash(s)), volumeName(c.baseDir)
-	return v != "" && len(v) == len(b) && hasUpperPrefix(v, asciiUpper(b))
+	return b != "" && len(v) == len(b) && hasUpperPrefix(v, asciiUpper(b))
 }
 
 // asciiUpper upper-cases ASCII letters only.

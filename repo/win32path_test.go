@@ -164,6 +164,12 @@ func TestResolveHostileUnderConfine(t *testing.T) {
 		{`\\host\share\repos`, "//host/sharex/gd", false},
 		{`\\kost\share`, "//\u212aost/share/gd", false},
 		{`\\host\share\repos`, "//./pipe/x", false},
+		// Windows applies `..` past the host in the device namespace.
+		{`\\.\UNC\host\share\repos`, "//./UNC/host/share/../../evil/s/x", false},
+		{`\\?\UNC\host\share\repos`, "//?/UNC/host/share/x", false},
+		{`\??\UNC\host\share\repos`, `\??\UNC\host\share\x`, false},
+		// No volume on either side is no match.
+		{"", "//", false},
 		{`C:\r`, "C:foo", false},
 		{`C:\r`, "C:", false},
 		{`C:\r`, "//host/share/x", false},
@@ -172,7 +178,7 @@ func TestResolveHostileUnderConfine(t *testing.T) {
 		o := &opener{o: &Options{Confine: "confined"}, baseDir: c.base}
 		got, err := o.resolve(`C:\r`, c.s)
 		if c.ok {
-			if err != nil || got != c.s {
+			if err != nil || got != filepath.FromSlash(c.s) {
 				t.Errorf("base %q: resolve(%q) = %q, %v", c.base, c.s, got, err)
 			}
 		} else if !errors.Is(err, ErrConfined) {
