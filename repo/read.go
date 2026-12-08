@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -31,6 +32,12 @@ type sysOps struct {
 	// hop runs before each component of a NoHops walk is opened (tests swap a
 	// directory there).
 	hop func(path string)
+	// lstatPath, statPath and devOf are Discover's probes, by path: metadata
+	// only, never an open, so a FIFO named `.git` cannot block the walk. devOf
+	// reports the device of a directory, ok false where the system has none.
+	lstatPath func(path string) (fs.FileInfo, error)
+	statPath  func(path string) (fs.FileInfo, error)
+	devOf     func(path string) (dev uint64, ok bool, err error)
 }
 
 // dotted names a directory entry so that the kernel resolves its last
@@ -60,6 +67,10 @@ var sys = sysOps{
 	abs:      filepath.Abs,
 	eval:     filepath.EvalSymlinks,
 	readlink: func(root *os.Root, name string) (string, error) { return root.Readlink(name) },
+
+	lstatPath: os.Lstat,
+	statPath:  os.Stat,
+	devOf:     hostDev,
 }
 
 // isEscape reports an os.Root refusal to leave the root (a ".." or a symlink
@@ -134,7 +145,11 @@ func readSmallOwn(root *os.Root, name, shown string, max int64, own func(*os.Fil
 			return nil, nil, err
 		}
 	}
-	b, err := sys.readAll(io.LimitReader(f, max+1))
+	lim := max
+	if lim < math.MaxInt64 {
+		lim++ // one byte over the bound tells "too large" from "exactly max"
+	}
+	b, err := sys.readAll(io.LimitReader(f, lim))
 	if err != nil {
 		return nil, nil, classify(err, shown)
 	}
@@ -228,15 +243,21 @@ func (c *opener) rel(abs string) (string, error) {
 }
 
 // resolve turns a path found in a file (relative to from) into an absolute
-// one. On Windows a UNC, device or drive-relative path is refused when nothing
-// confines it: following it would make the server authenticate to a host the
-// repository chose.
+// one. On Windows a drive-relative path (`C:x`) is refused in every case, and a
+// UNC or device path unless it lies on Confine's own volume: following it would
+// make the server authenticate to a host the repository chose, and resolving
+// it on disk (physical) would do so before Confine is checked. A path git for
+// Windows would not open (validWin32Path) is refused there in every case, as
+// git does.
 func (c *opener) resolve(from, s string) (string, error) {
 	if len(s) > maxPathBytes {
 		return "", &Error{Kind: packfile.ErrLimit, Msg: "path is longer than 64 KiB"}
 	}
-	if isWindows && c.o.Confine == "" && windowsHostile(s) {
+	if isWindows && windowsHostile(s) && (driveRelative(s) || !c.onBaseVolume(s)) {
 		return "", fail(ErrConfined, s, "UNC, device or drive-relative path")
+	}
+	if isWindows && !validWin32Path(s) {
+		return "", fail(ErrNotRepository, s, "not a valid Windows path (trailing space or period, reserved name or character)")
 	}
 	s = filepath.FromSlash(s)
 	// Neither Join nor Clean: they remove `x/..` lexically, before the
@@ -260,6 +281,41 @@ func windowsHostile(p string) bool {
 	}
 	return false
 }
+
+// driveRelative reports `C:` or `C:x`: a path on a drive's current directory.
+func driveRelative(p string) bool {
+	return len(p) >= 2 && p[1] == ':' && asciiLetter(p[0]) && (len(p) == 2 || p[2] != '/' && p[2] != '\\')
+}
+
+// onBaseVolume reports a plain UNC path whose volume (`\\host\share`) is
+// Confine's own, compared lexically -- nothing is resolved on disk before that
+// -- and with ASCII-only case folding, which leaves the Kelvin sign apart from
+// k as Windows does. A device-namespace path (`\\.\`, `\\?\`, `\??\`) never is:
+// there Windows applies `..` past the host, so `\\.\UNC\host\share\..\..\evil`
+// would carry Confine's volume and still name another machine.
+func (c *opener) onBaseVolume(s string) bool {
+	p := strings.ReplaceAll(s, "/", `\`)
+	if !strings.HasPrefix(p, `\\`) || strings.HasPrefix(p[2:], ".") || strings.HasPrefix(p[2:], "?") {
+		return false
+	}
+	v, b := volumeName(filepath.FromSlash(s)), volumeName(c.baseDir)
+	return b != "" && len(v) == len(b) && hasUpperPrefix(v, asciiUpper(b))
+}
+
+// asciiUpper upper-cases ASCII letters only.
+func asciiUpper(s string) string {
+	u := []byte(s)
+	for i, c := range u {
+		if c >= 'a' && c <= 'z' {
+			u[i] = c - ('a' - 'A')
+		}
+	}
+	return string(u)
+}
+
+// volumeName is filepath.VolumeName; tests replace it to exercise Windows
+// volumes on another platform.
+var volumeName = filepath.VolumeName
 
 // trusted resolves a path the CALLER passed (Open's argument, WorkTree,
 // CommonDir, ObjectsDir) to its physical form on disk, as git does, so that a

@@ -65,6 +65,27 @@ func failWrap(kind error, path string, err error) error {
 	return &Error{Kind: kind, Path: path, Err: err}
 }
 
+// The reasons a walk ended without a repository (NotFoundError.Reason).
+const (
+	ReasonRoot               = "root"
+	ReasonCeiling            = "ceiling"
+	ReasonFilesystemBoundary = "filesystem boundary"
+	ReasonDepthLimit         = "depth limit"
+)
+
+// NotFoundError is the ErrNotFound error: the walk from Start stopped at
+// StoppedAt, a directory it looked into, for Reason.
+type NotFoundError struct {
+	Start, StoppedAt, Reason string
+}
+
+func (e *NotFoundError) Error() string {
+	return fmt.Sprintf("%s: from %s, stopped at %s (%s)", ErrNotFound.Error(), e.Start, e.StoppedAt, e.Reason)
+}
+
+// Is reports ErrNotFound.
+func (e *NotFoundError) Is(target error) bool { return target == ErrNotFound }
+
 // UnsafeError is the ErrUnsafe error: Path is owned by Owner (a uid, or a SID on
 // Windows) and the trusted identities were Want.
 type UnsafeError struct {

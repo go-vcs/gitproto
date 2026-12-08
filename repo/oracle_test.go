@@ -295,7 +295,8 @@ func TestGitfileForms(t *testing.T) {
 		{"plain", "gitdir: %s\n", true},
 		{"no newline", "gitdir: %s", true},
 		{"crlf", "gitdir: %s\r\n", true},
-		{"trailing spaces", "gitdir: %s  \n", true},
+		{"trailing spaces", "gitdir: %s  \n", false},
+		{"trailing tab", "gitdir: %s\t\n", false},
 		{"two lines", "gitdir: %s\nsecond\n", false},
 		{"no prefix", "%s\n", false},
 		{"empty path", "gitdir: \n", false},
@@ -306,14 +307,14 @@ func TestGitfileForms(t *testing.T) {
 			mustGit(t, w, "init", "-q", "--separate-git-dir", gd, wt)
 			write(t, filepath.Join(wt, ".git"), strings.Replace(tc.content, "%s", gd, 1))
 			r, err := Open(filepath.Join(wt, ".git"), Options{})
+			if err == nil {
+				defer r.Close() // or TempDir's cleanup fails on Windows
+			}
 			if tc.ok != (err == nil) {
 				t.Fatalf("err=%v", err)
 			}
-			if err == nil {
-				if r.GitDir != gd {
-					t.Fatal(r.GitDir)
-				}
-				r.Close()
+			if err == nil && r.GitDir != gd {
+				t.Fatal(r.GitDir)
 			}
 		})
 	}

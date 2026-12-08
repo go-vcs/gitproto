@@ -14,7 +14,7 @@ func FuzzGitfile(f *testing.F) {
 		if err != nil {
 			return
 		}
-		if s == "" || strings.ContainsAny(s, "\x00\r\n") || isSpace(s[len(s)-1]) {
+		if s == "" || strings.ContainsAny(s, "\x00\r\n") {
 			t.Fatalf("parseGitfile(%q) = %q", b, s)
 		}
 	})

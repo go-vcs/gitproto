@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -228,6 +229,10 @@ func TestReadSmallKinds(t *testing.T) {
 	_, err = readSmall(root, "missing", "missing", 10)
 	if !errors.Is(err, fs.ErrNotExist) || errors.Is(err, ErrNotRepository) {
 		t.Errorf("missing: %v", err)
+	}
+	// max+1 must not wrap at MaxInt64.
+	if b, err := readSmall(root, "f", "f", math.MaxInt64); err != nil || string(b) != "hello" {
+		t.Errorf("MaxInt64 bound: %q %v", b, err)
 	}
 	if b, err := readSmall(root, "f", "f", 5); err != nil || string(b) != "hello" {
 		t.Errorf("exact bound: %q %v", b, err)

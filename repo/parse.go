@@ -21,8 +21,8 @@ func isSpace(c byte) bool {
 // oneLine returns b with trailing whitespace trimmed, refusing an empty
 // result, a NUL and an embedded line break (a second line would otherwise end
 // up inside the path, where git would fail to find it anyway).
-func oneLine(b []byte) (string, error) {
-	for len(b) > 0 && isSpace(b[len(b)-1]) {
+func oneLine(b []byte, trim bool) (string, error) {
+	for trim && len(b) > 0 && isSpace(b[len(b)-1]) {
 		b = b[:len(b)-1]
 	}
 	if len(b) == 0 {
@@ -41,12 +41,17 @@ func parseGitfile(b []byte) (string, error) {
 	if !ok {
 		return "", errBadFile
 	}
-	return oneLine(rest)
+	// git (read_gitfile_gently) strips only the line break: a path that ends
+	// with a space is that path, and then it is not found.
+	for len(rest) > 0 && (rest[len(rest)-1] == '\n' || rest[len(rest)-1] == '\r') {
+		rest = rest[:len(rest)-1]
+	}
+	return oneLine(rest, false)
 }
 
 // parseCommondir parses the content of a `commondir` or worktree `gitdir`
 // file: one path.
-func parseCommondir(b []byte) (string, error) { return oneLine(b) }
+func parseCommondir(b []byte) (string, error) { return oneLine(b, true) }
 
 // validHEAD reports whether b is what a HEAD file holds: a symbolic ref into
 // refs/, or an object name (40 hexadecimal digits).

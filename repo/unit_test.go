@@ -244,10 +244,13 @@ func TestWindowsHostile(t *testing.T) {
 	if _, err := c.resolve(`C:\r`, `\\evil\share`); !errors.Is(err, ErrConfined) {
 		t.Fatalf("got %v", err)
 	}
-	c.o.Confine = `C:\r`
-	if _, err := c.resolve(`C:\r`, `\\evil\share`); errors.Is(err, ErrConfined) {
-		t.Fatal("with Confine the root decides")
+	// With Confine too: resolving it on disk would contact the host before
+	// the root could refuse it (TestResolveHostileUnderConfine).
+	c.o.Confine, c.baseDir = `C:\r`, `C:\r`
+	if _, err := c.resolve(`C:\r`, `\\evil\share`); !errors.Is(err, ErrConfined) {
+		t.Fatalf("with Confine: got %v", err)
 	}
+	c.baseDir = ""
 	isWindows = false
 	c.o.Confine = ""
 	if _, err := c.resolve("/r", `\\evil\share`); err != nil {
@@ -367,6 +370,15 @@ func TestSmallParsers(t *testing.T) {
 			t.Errorf("parseGitfile(%q) = %q, %v", in, got, err)
 		}
 	}
+	// A gitfile loses only its line break (git's read_gitfile_gently): a
+	// trailing space is part of the path.
+	for in, want := range map[string]string{
+		"gitdir: /a \r\n": "/a ", "gitdir: /a\r\n\r\n": "/a", "gitdir: /a\t": "/a\t", "gitdir:  /a": " /a", "gitdir: /a\r": "/a",
+	} {
+		if got, err := parseGitfile([]byte(in)); err != nil || got != want {
+			t.Errorf("parseGitfile(%q) = %q, %v; want %q", in, got, err, want)
+		}
+	}
 	if s, err := parseCommondir([]byte("../x \n")); err != nil || s != "../x" {
 		t.Fatal(s, err)
 	}
@@ -402,11 +414,11 @@ func TestErrors(t *testing.T) {
 
 func TestLimitsDefaults(t *testing.T) {
 	l := Limits{}.withDefaults()
-	if l.MaxSmallFile != 8<<10 || l.MaxConfigBytes != 1<<20 {
+	if l.MaxSmallFile != 8<<10 || l.MaxConfigBytes != 1<<20 || l.MaxDiscoverConfigBytes != 8<<20 {
 		t.Fatalf("%+v", l)
 	}
-	l = Limits{MaxSmallFile: 5, MaxConfigBytes: 7}.withDefaults()
-	if l.MaxSmallFile != 5 || l.MaxConfigBytes != 7 {
+	l = Limits{MaxSmallFile: 5, MaxConfigBytes: 7, MaxDiscoverConfigBytes: candidateCost + 9}.withDefaults()
+	if l.MaxSmallFile != 5 || l.MaxConfigBytes != 7 || l.MaxDiscoverConfigBytes != candidateCost+9 {
 		t.Fatalf("%+v", l)
 	}
 }

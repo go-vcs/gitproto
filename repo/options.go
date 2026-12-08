@@ -1,12 +1,17 @@
 package repo
 
+import "math"
+
 // BarePolicy is safe.bareRepository: which bare repositories a walk accepts.
 type BarePolicy int
 
 const (
-	// BareExplicit, the zero value and the safe default, refuses a bare
-	// repository that discovery stumbled on; only an explicit path (Open,
-	// Options.GitDir) reaches one.
+	// BareExplicit, the zero value and the safe default, is git's
+	// safe.bareRepository=explicit: a walk refuses a directory that is itself
+	// a git directory and is not an implicit bare repository by git's rule
+	// (named `.git`, or inside `.git/worktrees/` or `.git/modules/`); only an explicit path (Open,
+	// Options.GitDir) reaches one. A bare repository reached through a `.git`
+	// gitfile or directory is accepted, as git accepts it.
 	BareExplicit BarePolicy = iota
 	// BareAll accepts any bare repository a walk finds (git 2.x behaviour).
 	BareAll
@@ -19,12 +24,26 @@ type Limits struct {
 	MaxSmallFile int64
 	// MaxConfigBytes bounds config and config.worktree. Default 1 MiB.
 	MaxConfigBytes int64
+	// MaxDiscoverConfigBytes bounds the config and config.worktree bytes read
+	// across ONE Discover, all candidates together: a hostile tree of shaped
+	// `.git` directories with large configs costs a bounded amount, however
+	// deep the walk. Exceeding it is packfile.ErrLimit (fatal, fail closed).
+	// Default max(8 MiB, 2*MaxConfigBytes+64 KiB): a config at the Open limit
+	// is never refused by Discover alone. Every candidate opened also costs
+	// 64 KiB; a value below 64 KiB is raised to 64 KiB.
+	MaxDiscoverConfigBytes int64
+	// MaxWalkDepth bounds the number of directories Discover climbs.
+	// Default 4096.
+	MaxWalkDepth int
 }
 
 const (
 	defaultMaxSmallFile   = 8 << 10
 	defaultMaxConfigBytes = 1 << 20
-	maxPathBytes          = 64 << 10
+	defaultMaxWalkDepth   = 4096
+
+	defaultMaxDiscoverConfigBytes = 8 << 20
+	maxPathBytes                  = 64 << 10
 )
 
 func (l Limits) withDefaults() Limits {
@@ -33,6 +52,27 @@ func (l Limits) withDefaults() Limits {
 	}
 	if l.MaxConfigBytes <= 0 {
 		l.MaxConfigBytes = defaultMaxConfigBytes
+	}
+	if l.MaxDiscoverConfigBytes <= 0 {
+		l.MaxDiscoverConfigBytes = defaultMaxDiscoverConfigBytes
+		// One candidate may read config and config.worktree, each up to
+		// MaxConfigBytes, so the default never sits below what Open accepts.
+		// plus the fixed candidate cost.
+		if l.MaxConfigBytes > (defaultMaxDiscoverConfigBytes-candidateCost)/2 {
+			if l.MaxConfigBytes > (math.MaxInt64-candidateCost)/2 {
+				l.MaxDiscoverConfigBytes = math.MaxInt64
+			} else {
+				l.MaxDiscoverConfigBytes = 2*l.MaxConfigBytes + candidateCost
+			}
+		}
+	}
+	// A budget below one candidate's fixed cost would refuse every Discover:
+	// it is raised to candidateCost.
+	if l.MaxDiscoverConfigBytes < candidateCost {
+		l.MaxDiscoverConfigBytes = candidateCost
+	}
+	if l.MaxWalkDepth <= 0 {
+		l.MaxWalkDepth = defaultMaxWalkDepth
 	}
 	return l
 }
@@ -46,8 +86,24 @@ type Options struct {
 	// replaces CommonDir/objects.
 	WorkTree, CommonDir, ObjectsDir string
 
+	// GitDir (GIT_DIR), when set, makes Discover skip the walk: it opens that
+	// directory (or gitfile), ignoring ceilings and the file-system rule, and
+	// start is only the default work tree. Open ignores it.
+	GitDir string
+
+	// Ceilings (GIT_CEILING_DIRECTORIES): absolute directories the walk does
+	// not climb into; the start itself is never excluded. They are resolved
+	// with EvalSymlinks unless CeilingsResolved (git's empty-entry shortcut,
+	// see ParseCeilings). AcrossFilesystems (GIT_DISCOVERY_ACROSS_FILESYSTEM)
+	// lets the walk climb into a directory on another device. Like git's, both
+	// fail open (see Discover) and are not a security boundary: use Confine.
+	Ceilings          []string
+	CeilingsResolved  bool
+	AcrossFilesystems bool
+
 	// Bare is safe.bareRepository. It is consulted by Discover only: Open
-	// names its repository explicitly and always accepts a bare one.
+	// names its repository explicitly and always accepts a bare one, and so
+	// does Discover with GitDir set.
 	Bare BarePolicy
 
 	// Ownership (safe.directory, git-config(1)). The zero value checks every
@@ -94,4 +150,8 @@ type Options struct {
 	NoHops bool
 
 	Limits Limits
+
+	// cfgBudget is the config bytes one Discover may still read, shared by
+	// every candidate it opens; nil outside Discover.
+	cfgBudget *int64
 }
