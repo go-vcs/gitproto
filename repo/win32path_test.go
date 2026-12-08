@@ -118,7 +118,8 @@ func TestCeilingAbs(t *testing.T) {
 		t.Error("an entry that cannot be anchored is kept")
 	}
 	isWindows = false
-	for e, want := range map[string]bool{"": false, "rel": false, "/x": true, "//host": true} {
+	// Only the host's IsAbs decides: on a Windows host "/x" has no drive.
+	for e, want := range map[string]bool{"": false, "rel": false, "/x": filepath.IsAbs("/x"), "//host": filepath.IsAbs("//host")} {
 		if _, ok := ceilingAbs(e); ok != want {
 			t.Errorf("ceilingAbs(%q) kept=%v", e, ok)
 		}

@@ -532,8 +532,14 @@ func TestOptionsFromEnvAndCeilings(t *testing.T) {
 	}
 	sep := string(os.PathListSeparator)
 	d, r := ParseCeilings("/nonexistent-zz" + sep + sep + "/after")
-	if !r || len(d) != 1 || d[0] != "/after" {
-		t.Fatalf("%v %v", d, r)
+	after := "/after"
+	if isWindows { // anchored to the current drive, as above
+		if after, err = filepath.Abs(after); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !r || len(d) != 1 || d[0] != after {
+		t.Fatalf("%v %v, want %q", d, r, after)
 	}
 }
 
