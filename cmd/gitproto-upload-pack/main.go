@@ -11,8 +11,10 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"time"
 
 	"github.com/go-vcs/gitproto"
+	"github.com/go-vcs/gitproto/repo"
 	"github.com/spf13/cobra"
 )
 
@@ -36,6 +38,7 @@ func RootCmd() *cobra.Command {
 		advertiseRefs bool
 		threads       int
 		gitPath       string
+		gitTimeout    time.Duration
 	)
 	cmd := &cobra.Command{
 		Use:           "gitproto-upload-pack [flags] <directory>",
@@ -54,15 +57,32 @@ func RootCmd() *cobra.Command {
 				fmt.Fprintln(cmd.ErrOrStderr(), "gitproto-upload-pack:", err)
 				return err
 			}
-			repo := &gitproto.GitRepo{Dir: gitDir(args[0]), Git: gitPath, PackThreads: threads}
-			srv := &gitproto.Server{Repo: repo, Agent: "gitproto"}
+			// One opened repository for the whole run: every ref read goes
+			// through the directory handles Open validated (a linked
+			// worktree's HEAD and per-worktree refs from its git dir, the
+			// shared refs from the common one).
+			var gr *gitproto.GitRepo
+			opened, err := repo.Open(gitDir(args[0]), repo.Options{})
+			switch {
+			case err == nil:
+				defer opened.Close()
+				gr = gitproto.NewGitRepo(opened)
+			case gitproto.ConfigBeyondReader(err):
+				// A config over the bound or not one the reader parses: git
+				// serves such a repository, so it is served through git.
+				gr = &gitproto.GitRepo{Dir: gitDir(args[0])}
+			default:
+				fmt.Fprintln(cmd.ErrOrStderr(), "gitproto-upload-pack:", err)
+				return err
+			}
+			gr.Git, gr.PackThreads, gr.GitTimeout = gitPath, threads, gitTimeout
+			srv := &gitproto.Server{Repo: gr, Agent: "gitproto"}
 			var in io.Reader = cmd.InOrStdin()
 			out := cmd.OutOrStdout()
 			ctx := cmd.Context()
 			if ctx == nil {
 				ctx = context.Background()
 			}
-			var err error
 			switch {
 			case advertiseRefs:
 				err = srv.Advertise(out)
@@ -84,6 +104,7 @@ func RootCmd() *cobra.Command {
 	f.BoolVar(&statelessRPC, "stateless-rpc", false, "answer one request, no advertisement (smart HTTP)")
 	f.BoolVar(&advertiseRefs, "advertise-refs", false, "write the capability advertisement and exit (smart HTTP)")
 	f.IntVar(&threads, "pack-threads", 0, "git pack-objects --threads (0: git's default)")
+	f.DurationVar(&gitTimeout, "git-timeout", 0, "bound on the git processes that list refs when the ref files are not read natively (0: 30s, negative: none)")
 	f.StringVar(&gitPath, "git", "", "git executable (default: git from PATH)")
 	return cmd
 }

@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/go-vcs/gitproto"
+	"github.com/go-vcs/gitproto/repo"
 )
 
 // deadGit is a git executable that does not exist: a Refs call that succeeds
@@ -129,6 +130,81 @@ func TestNativeRefsNeverMisreadOtherBackends(t *testing.T) {
 	write(t, filepath.Join(wt, "commondir"), "../elsewhere\n")
 	if got, err := (&gitproto.GitRepo{Dir: wt, Git: deadGit(t.TempDir())}).Refs(context.Background()); err == nil {
 		t.Fatalf("a commondir repository was read natively: %+v", got)
+	}
+}
+
+// TestRefsOfAnOpenedRepositoryMatchGit is the oracle for refs read through a
+// *repo.Repository: a linked worktree (HEAD and refs/bisect, refs/worktree and
+// refs/rewritten from its own git dir, branches, tags and packed-refs from the
+// common one), a bare repository, and packed-refs with peeled lines, each
+// compared with git for-each-ref and git rev-parse. RefsUnpeeled with a git
+// that does not exist proves that no process was needed.
+func TestRefsOfAnOpenedRepositoryMatchGit(t *testing.T) {
+	f := newFixture(t)
+	git(t, f.Work, "pack-refs", "--all") // annotated tags get peeled lines
+	git(t, f.Work, "update-ref", "refs/heads/loose", f.Topic)
+	wtPath := filepath.Join(t.TempDir(), "wt")
+	git(t, f.Work, "worktree", "add", "-q", "-b", "wtbranch", wtPath, "topic")
+	for _, n := range []string{"refs/bisect/bad", "refs/worktree/mine", "refs/rewritten/x"} {
+		git(t, wtPath, "update-ref", n, f.Main)
+	}
+	bare := bareClone(t, f, "packed.git")
+	git(t, bare, "pack-refs", "--all")
+
+	for name, gitDir := range map[string]string{
+		"linked worktree": git(t, wtPath, "rev-parse", "--absolute-git-dir"),
+		"main worktree":   filepath.Join(f.Work, ".git"),
+		"bare, packed":    bare,
+	} {
+		want, err := (&gitproto.GitRepo{Dir: gitDir, NoNativeRefs: true}).Refs(context.Background())
+		if err != nil {
+			t.Fatalf("%s: git: %v", name, err)
+		}
+		r, err := repo.Open(gitDir, repo.Options{})
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		g := gitproto.NewGitRepo(r)
+		got, err := g.Refs(context.Background())
+		if err != nil || !reflect.DeepEqual(got, want) {
+			t.Errorf("%s:\n got %+v (%v)\nwant %+v", name, got, err, want)
+		}
+		g.Git = deadGit(t.TempDir())
+		un, err := g.RefsUnpeeled(context.Background())
+		if err != nil || len(un) != len(want) {
+			t.Fatalf("%s without git: %d refs, %v; want %d", name, len(un), err, len(want))
+		}
+		for i := range un {
+			if un[i].Name != want[i].Name || un[i].ID != want[i].ID {
+				t.Errorf("%s: %+v, want %+v", name, un[i], want[i])
+			}
+		}
+		if len(want) > 0 && want[0].Name == "HEAD" {
+			if id := git(t, gitDir, "rev-parse", "HEAD"); id != want[0].ID {
+				t.Errorf("%s: HEAD %s, rev-parse %s", name, want[0].ID, id)
+			}
+		}
+		r.Close()
+	}
+	// The worktree's own refs are really listed (the oracle agrees, this makes
+	// sure the case is not vacuous).
+	r, err := repo.Open(git(t, wtPath, "rev-parse", "--absolute-git-dir"), repo.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	got, err := gitproto.NewGitRepo(r).Refs(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]bool{}
+	for _, x := range got {
+		seen[x.Name] = true
+	}
+	for _, n := range []string{"refs/bisect/bad", "refs/worktree/mine", "refs/rewritten/x", "refs/heads/wtbranch", "refs/tags/v1"} {
+		if !seen[n] {
+			t.Errorf("%s not listed", n)
+		}
 	}
 }
 

@@ -35,6 +35,20 @@ type Error struct {
 	Path string // the path concerned, for logs only
 	Msg  string
 	Err  error // the underlying error, if any
+	// Config is true when the error comes from reading or judging the
+	// repository's config or config.worktree (size, parse, format, extension),
+	// whatever the file is named: a caller that tells "git can serve this
+	// repository" from "this is not one" reads it instead of a path's base name.
+	Config bool
+}
+
+// inConfig marks err, when it is an *Error, as coming from the config step.
+func inConfig(err error) error {
+	var e *Error
+	if errors.As(err, &e) {
+		e.Config = true
+	}
+	return err
 }
 
 func (e *Error) Error() string {

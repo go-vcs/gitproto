@@ -117,6 +117,7 @@ func TestLooseRefBounds(t *testing.T) {
 		}
 	}
 	must(os.MkdirAll(filepath.Join(dir, "refs", "heads"), 0o755))
+	must(os.MkdirAll(filepath.Join(dir, "objects"), 0o755))
 	must(os.WriteFile(filepath.Join(dir, "HEAD"), []byte("ref: refs/heads/main\n"), 0o644))
 	must(os.WriteFile(filepath.Join(dir, "config"), []byte("[core]\n"), 0o644))
 	big := filepath.Join(dir, "refs", "heads", "big")

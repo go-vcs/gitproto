@@ -244,22 +244,22 @@ func openWith(gitDir string, o Options, plat platform, defWT string) (r *Reposit
 	switch {
 	case err == nil:
 		if cfg, err = parseConfig(b, cfgPath, c.lim); err != nil {
-			return nil, err
+			return nil, inConfig(err)
 		}
 	case errors.Is(err, fs.ErrNotExist):
 		cfg = &gitconfig.Config{}
 		err = nil
 	default:
-		return nil, err
+		return nil, inConfig(err)
 	}
 	f, err := checkFormat(cfg, cfgPath)
 	if err != nil {
-		return nil, err
+		return nil, inConfig(err)
 	}
 	r.FormatVersion, r.Extensions = f.version, f.extensions
 	var wtCfg *gitconfig.Config
 	if wc, _, err2 := cfg.StrictBool("extensions.worktreeconfig"); err2 != nil {
-		return nil, failWrap(ErrUnsupported, cfgPath, err2)
+		return nil, inConfig(failWrap(ErrUnsupported, cfgPath, err2))
 	} else if wc {
 		p := filepath.Join(abs, "config.worktree")
 		wb, err2 := readSmall(gitRoot, "config.worktree", p, c.lim.MaxConfigBytes)
@@ -269,17 +269,17 @@ func openWith(gitDir string, o Options, plat platform, defWT string) (r *Reposit
 		switch {
 		case err2 == nil:
 			if wtCfg, err = parseConfig(wb, p, c.lim); err != nil {
-				return nil, err
+				return nil, inConfig(err)
 			}
 		case errors.Is(err2, fs.ErrNotExist):
 		default:
-			return nil, err2
+			return nil, inConfig(err2)
 		}
 	}
 	// core.bare and core.worktree: config.worktree first (git-worktree(1)).
 	bare, bareSet, err := lookupBool("core.bare", wtCfg, cfg)
 	if err != nil {
-		return nil, failWrap(ErrUnsupported, cfgPath, err)
+		return nil, inConfig(failWrap(ErrUnsupported, cfgPath, err))
 	}
 	switch {
 	case r.Linked:
