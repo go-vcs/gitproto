@@ -362,6 +362,116 @@ bombs under a memory limit; fuzz targets `FuzzParseIdx`, `FuzzEntryHeader`,
 `FuzzLooseDecode`, `FuzzPackEntry` with committed corpora. Bibliography opened:
 `gitformat-pack` and `gitrepository-layout` (git-scm.com/docs, read 2026-12-02).
 
+`odb.OpenRoot(root *os.Root, lim)` opens the store on a handle of the objects
+directory that the caller has already checked, so nothing is resolved by path
+again and a swap of the path after the check cannot redirect the store. The
+store opens its own handle: the caller may close `root` at once. It refuses
+`objects/info/alternates` entries but reads no config, so the caller must have
+checked that the object format is sha1; `repo.Repository.Objects` does it.
+
+## Repository discovery: `repo`
+
+Step 3 of [#23](https://github.com/go-vcs/gitproto/issues/23): find and open a
+repository with no `git` binary and no environment read (`repo` never starts a
+process and never calls `os.Getenv`; you pass what you want).
+
+```go
+// Quoted from repo/example_test.go, which is compiled and run by go test.
+func serveFrom(ctx context.Context, dir, tenantDir string) (*gitproto.Server, error) {
+	// Walk up from dir, as git does from its working directory. For a path
+	// you trust to be a git directory: repo.Open("/srv/git/x.git", repo.Options{})
+	r, err := repo.Discover(dir, repo.Options{Confine: tenantDir})
+	if err != nil {
+		var nf *repo.NotFoundError // Start, StoppedAt, Reason
+		if errors.As(err, &nf) {
+			return nil, fmt.Errorf("no repository above %s: %s", nf.Start, nf.Reason)
+		}
+		return nil, err
+	}
+	defer r.Close()
+
+	gr := gitproto.NewGitRepo(r) // refs are read through r, not by path
+	refs, err := gr.Refs(ctx)    // HEAD, loose and packed refs, linked worktrees too
+	if err != nil {
+		return nil, err
+	}
+	st, err := r.Objects(odb.Limits{}) // object store on the handle Open validated
+	if err != nil {
+		return nil, err
+	}
+	defer st.Close()
+	fmt.Println(len(refs), "refs")
+	return &gitproto.Server{Repo: gr}, nil
+}
+```
+
+`Open` validates one git directory, follows one gitfile and one `commondir`
+hop, and checks the repository format. `Discover` walks up from `start`, trying
+at each level `.git` (directory or file) and then the directory itself as a bare
+repository; every candidate goes through the code of `Open`. A `Repository`
+carries `GitDir`, `CommonDir`, `WorkTree`, `ObjectsDir`, `Bare`, `Linked` and
+the format; `Path` is `git rev-parse --git-path`, and `ReadFile`, `ReadDir` and
+`Lstat` read through the validated handles (open, fstat the handle, bounded
+read), so a FIFO swapped in for a file is refused at once, never waited on.
+`OptionsFromEnv(os.LookupEnv)` maps `GIT_DIR`, `GIT_WORK_TREE`,
+`GIT_COMMON_DIR`, `GIT_OBJECT_DIRECTORY`, `GIT_CEILING_DIRECTORIES` and
+`GIT_DISCOVERY_ACROSS_FILESYSTEM` onto `Options`; `ParseCeilings` parses a
+`GIT_CEILING_DIRECTORIES` value by itself.
+
+Options that matter for a server hosting hostile repositories:
+
+- `Confine`: a directory beneath which every resolved path must lie (an
+  `os.Root`); a symlink, `..`, gitfile or `commondir` that leaves it is
+  `ErrConfined`. Make it the tenant's directory, not a root shared by tenants.
+  `Ceilings` and `AcrossFilesystems` fail open, as git's do: they are not a
+  security boundary, `Confine` is.
+- `NoHops`: refuse a gitfile and a `commondir` (`ErrUnsupported`), and a path
+  that is or lies under a symlink; for a bare hosting server that needs none.
+- `Bare`: `BareExplicit` (the zero value) is `safe.bareRepository=explicit`;
+  `BareAll` accepts any bare repository a walk finds.
+- Ownership (`safe.directory`): every directory is checked against the effective
+  user; `SafeDirectories` (`*`, `<dir>`, `<dir>/*`), `TrustedUIDs`,
+  `SkipOwnership`. A refusal is `ErrUnsafe` (`*UnsafeError`).
+- `GitDir`, `WorkTree`, `CommonDir`, `ObjectsDir`: explicit overrides; with
+  `GitDir` set `Discover` does not walk.
+
+Bounds (`Options.Limits`, zero is the default), each refused with
+`packfile.ErrLimit`: a small file (`HEAD`, gitfile, `commondir`) 8 KiB, a config
+1 MiB, the config bytes read by all candidates of ONE `Discover`
+(`MaxDiscoverConfigBytes`, default max(8 MiB, 2 x `MaxConfigBytes` + 64 KiB),
+an explicit value used as given but never below 64 KiB; 64 KiB charged per
+candidate opened), and the walk depth (`MaxWalkDepth`, 4096). Probing is by `lstat` and
+`stat` only, so no FIFO blocks the walk. Every error satisfies `errors.Is` with
+exactly one of `ErrNotFound`, `ErrNotRepository`, `ErrUnsafe`, `ErrBare`,
+`ErrUnsupported`, `ErrConfined` (or `packfile.ErrLimit`); `*repo.Error` carries
+the path for the operator's log, never for a remote client.
+
+Deliberate deviations from git, each tested:
+
+- `Discover` skips a `.git` directory that `Open` then rejects as not a
+  repository (a missing `core.worktree`, say) and climbs, where git would stop.
+  Every other failure is fatal, and a `.git` that is a FIFO, socket or device
+  is an error, never a reason to climb.
+- Unsupported, refused with `ErrUnsupported`: repository format above 1, an
+  unknown extension, sha256, reftable, `include` in the repository config, a
+  gitfile that names a gitfile, `GIT_ALTERNATE_OBJECT_DIRECTORIES`.
+- `Ceilings` and the file-system rule are advisory (they fail open, like git's)
+  and the start directory is never excluded by a ceiling.
+- Only the repository's own `config` and `config.worktree` are read: no user or
+  system config, so `safe.directory` comes from `Options`, not from a file.
+
+`GitRepo` reads refs natively through `GitRepo.Repo` (HEAD and per-worktree refs
+from `GitDir`, shared refs and `packed-refs` from `CommonDir`), so a linked
+worktree is read without `git` and a ref swapped for a FIFO is refused at once
+(#31). Open once with `NewGitRepo` and keep it; with `Repo` nil, each call
+opens `Dir`. When a repository must fall back to `git` (reftable, an unparsed
+config, see above), the short processes are bounded by `GitRepo.GitTimeout`
+(`DefaultGitTimeout`, 30 s; negative means no bound; the process group is
+killed on the deadline on unix); `pack-objects` is not. `ConfigBeyondReader(err)`
+tells a config the reader cannot take from any other `Open` failure.
+`gitproto-upload-pack` opens the repository once and takes `--git-timeout`
+(0: 30 s, negative: none).
+
 ## Benchmark
 
 See [BENCHMARK.md](BENCHMARK.md).
