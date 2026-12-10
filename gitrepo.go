@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -347,6 +349,25 @@ func (g *GitRepo) CommonCommits(ctx context.Context, ids []string) ([]string, er
 	return common, nil
 }
 
+// checkAlternates refuses an objects/info/alternates that exists and is not a
+// regular file (a FIFO or device would block pack-objects forever) before any
+// process starts. A missing file is the normal case.
+func (g *GitRepo) checkAlternates() error {
+	objects := filepath.Join(g.Dir, "objects")
+	if g.Repo != nil && g.Repo.ObjectsDir != "" {
+		objects = g.Repo.ObjectsDir
+	}
+	p := filepath.Join(objects, "info", "alternates")
+	fi, err := os.Lstat(p)
+	switch {
+	case err == nil && !fi.Mode().IsRegular():
+		return fmt.Errorf("gitproto: %s is not a regular file (%v)", p, fi.Mode().Type())
+	case err != nil && !errors.Is(err, fs.ErrNotExist):
+		return fmt.Errorf("gitproto: %s: %w", p, err)
+	}
+	return nil
+}
+
 // WritePack implements Repository with git pack-objects --revs --stdout.
 func (g *GitRepo) WritePack(ctx context.Context, req PackRequest, w io.Writer) error {
 	args := []string{"pack-objects", "--revs", "--stdout", "--quiet"}
@@ -375,9 +396,12 @@ func (g *GitRepo) WritePack(ctx context.Context, req PackRequest, w io.Writer) e
 		}
 		in.WriteString("^" + id + "\n")
 	}
+	if err := g.checkAlternates(); err != nil {
+		return err
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	c := g.cmd(ctx, args...)
+	c := g.cmd(ctx, args...) // killed (whole group, unix) when the caller's ctx ends
 	c.Stdin = strings.NewReader(in.String())
 	errb := &boundedBuffer{max: 4096}
 	c.Stderr = errb
