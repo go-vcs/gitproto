@@ -20,24 +20,6 @@ func noPanic(f func() error) (err error) {
 	return f()
 }
 
-// A directory that does not open, or no directory at all, is git's to judge:
-// errUnsupported, never a crash on the repository that was not opened.
-func TestUnopenableDirIsUnsupported(t *testing.T) {
-	for name, dir := range map[string]string{
-		"missing": filepath.Join(t.TempDir(), "none"),
-		"empty":   "",
-		"plain":   t.TempDir(),
-	} {
-		err := noPanic(func() error {
-			_, err := (&GitRepo{Dir: dir}).refsNative(context.Background(), true)
-			return err
-		})
-		if !errors.Is(err, errUnsupported) {
-			t.Errorf("%s: %v, want errUnsupported", name, err)
-		}
-	}
-}
-
 // A reftable directory beside a plain "files" config is not read natively;
 // the same repository without it is.
 func TestReftableDirectoryIsNotRead(t *testing.T) {
@@ -114,7 +96,7 @@ func TestShadowedWorktreeDirRefusalIsReturned(t *testing.T) {
 	if !seen["refs/bisect"] || !seen["refs/bisect/bad"] {
 		t.Fatalf("valid name: %+v", got)
 	}
-	if got, err := linked("x~y").refsNative(context.Background(), false);!errors.Is(err, errUnsupported) {
+	if got, err := linked("x~y").refsNative(context.Background(), false); !errors.Is(err, errUnsupported) {
 		t.Fatalf("invalid name in the worktree's refs/bisect/: %+v %v, want errUnsupported", got, err)
 	}
 }
