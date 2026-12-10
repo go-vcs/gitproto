@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -95,6 +96,10 @@ func (g *GitRepo) cmd(ctx context.Context, args ...string) *exec.Cmd {
 		if v, ok := os.LookupEnv(k); ok {
 			env = append(env, k+"="+v)
 		}
+	}
+	if g.Repo != nil && g.Repo.ObjectsDir != "" {
+		// Git reads the directory the alternates check walked, not its own guess.
+		env = append(env, "GIT_OBJECT_DIRECTORY="+g.Repo.ObjectsDir)
 	}
 	c.Env = env
 	ownProcessGroup(c)
@@ -349,21 +354,95 @@ func (g *GitRepo) CommonCommits(ctx context.Context, ids []string) ([]string, er
 	return common, nil
 }
 
-// checkAlternates refuses an objects/info/alternates that exists and is not a
-// regular file (a FIFO or device would block pack-objects forever) before any
-// process starts. A missing file is the normal case.
-func (g *GitRepo) checkAlternates() error {
-	objects := filepath.Join(g.Dir, "objects")
+// Bounds of the alternates chain walk, after git's own: add_alternate_recursively
+// (odb/source-files.c in git/git) ignores a chain nested deeper than 5 levels.
+// Git reads each file whole; this walk refuses one above maxAlternatesBytes and a
+// chain naming more than maxAlternatesDirs object directories in all.
+const (
+	maxAlternatesDepth = 5
+	maxAlternatesBytes = 64 << 10
+	maxAlternatesDirs  = 1024
+)
+
+// objectsDir is the object directory git is given: cmd passes it as
+// GIT_OBJECT_DIRECTORY when Repo sets one, and the alternates check reads the
+// same directory.
+func (g *GitRepo) objectsDir() string {
 	if g.Repo != nil && g.Repo.ObjectsDir != "" {
-		objects = g.Repo.ObjectsDir
+		return g.Repo.ObjectsDir
+	}
+	return filepath.Join(g.Dir, "objects")
+}
+
+// checkAlternates walks the alternates chain as git does (each line of
+// info/alternates is an object directory, a relative one resolved against the
+// directory that holds the file; blank and # lines skipped; at most
+// maxAlternatesDepth levels) and refuses, before any process starts, an
+// info/alternates at any level that exists and is not a regular file once
+// symlinks are followed (a FIFO or device would block pack-objects forever; a
+// symlink to a regular file is fine), a file above maxAlternatesBytes, or a chain
+// of more than maxAlternatesDirs directories. A missing file is the normal case.
+// A file swapped for a FIFO after this check is not caught.
+func (g *GitRepo) checkAlternates() error {
+	seen := map[string]bool{}
+	return checkAlternatesAt(g.objectsDir(), 0, seen)
+}
+
+func checkAlternatesAt(objects string, depth int, seen map[string]bool) error {
+	objects = filepath.Clean(objects)
+	if seen[objects] {
+		return nil
+	}
+	if seen[objects] = true; len(seen) > maxAlternatesDirs {
+		return fmt.Errorf("gitproto: alternates name more than %d object directories", maxAlternatesDirs)
 	}
 	p := filepath.Join(objects, "info", "alternates")
-	fi, err := os.Lstat(p)
+	fi, err := os.Stat(p)
 	switch {
-	case err == nil && !fi.Mode().IsRegular():
-		return fmt.Errorf("gitproto: %s is not a regular file (%v)", p, fi.Mode().Type())
-	case err != nil && !errors.Is(err, fs.ErrNotExist):
+	case errors.Is(err, fs.ErrNotExist):
+		return nil
+	case err != nil:
 		return fmt.Errorf("gitproto: %s: %w", p, err)
+	case !fi.Mode().IsRegular():
+		return fmt.Errorf("gitproto: %s is not a regular file (%v)", p, fi.Mode().Type())
+	case fi.Size() > maxAlternatesBytes:
+		return fmt.Errorf("gitproto: %s is larger than %d bytes", p, maxAlternatesBytes)
+	}
+	f, err := os.Open(p)
+	if err != nil {
+		return fmt.Errorf("gitproto: %s: %w", p, err)
+	}
+	b, err := io.ReadAll(io.LimitReader(f, maxAlternatesBytes+1))
+	f.Close()
+	if err != nil {
+		return fmt.Errorf("gitproto: %s: %w", p, err)
+	}
+	if len(b) > maxAlternatesBytes {
+		return fmt.Errorf("gitproto: %s is larger than %d bytes", p, maxAlternatesBytes)
+	}
+	for line := range strings.SplitSeq(string(b), "\n") {
+		if line == "" || line[0] == '#' {
+			continue
+		}
+		if line[0] == '"' {
+			if u, err := strconv.Unquote(line); err == nil {
+				line = u
+			}
+		}
+		if line == "" {
+			continue
+		}
+		if !filepath.IsAbs(line) {
+			line = filepath.Join(objects, line)
+		}
+		// Git's depth counts the main store's entries as 0 and ignores the
+		// alternates of an entry at depth 5 (depth + 1 > 5); ours is one higher.
+		if depth > maxAlternatesDepth {
+			return nil // git ignores a chain nested this deep
+		}
+		if err := checkAlternatesAt(line, depth+1, seen); err != nil {
+			return err
+		}
 	}
 	return nil
 }

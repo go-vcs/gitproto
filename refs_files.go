@@ -339,7 +339,7 @@ func walkLoose(ctx context.Context, r *repo.Repository, name string, depth int, 
 }
 
 // walkLooseBudget is walkLoose with one budget shared by the whole walk: every
-// directory and every skipped lock file entry spends one unit (refs are bounded
+// directory, lock file and non-regular entry spends one unit (refs are bounded
 // by len(all)), so the entries held across all directories, not only per
 // directory, stay within maxRefCount and a tree of many small or empty
 // directories is refused.
@@ -361,7 +361,10 @@ func walkLooseBudget(ctx context.Context, r *repo.Repository, name string, depth
 		return errUnsupported
 	}
 	for _, e := range ents {
-		if e.IsDir() || strings.HasSuffix(e.Name(), ".lock") {
+		// Everything that does not become a ref is charged: directories, lock
+		// files, and every non-regular entry (FIFO, socket, device, symlink) the
+		// switch below skips. Regular files are counted by len(all).
+		if !e.Type().IsRegular() || strings.HasSuffix(e.Name(), ".lock") {
 			if *budget--; *budget < 0 {
 				return &errRefBound{"refs/ holds more entries than the bound"}
 			}
