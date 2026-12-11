@@ -388,10 +388,29 @@ func (g *GitRepo) checkAlternates() error {
 	return checkAlternatesAt(g.objectsDir(), 0, seen)
 }
 
+// alternatesExamineHook, when set (tests only), is called once per object
+// directory the walk actually examines.
+var alternatesExamineHook func(string)
+
+// readAlternates reads at most maxAlternatesBytes, refusing more.
+func readAlternates(r io.Reader) ([]byte, error) {
+	b, err := io.ReadAll(io.LimitReader(r, maxAlternatesBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(b) > maxAlternatesBytes {
+		return nil, fmt.Errorf("larger than %d bytes", maxAlternatesBytes)
+	}
+	return b, nil
+}
+
 func checkAlternatesAt(objects string, depth int, seen map[string]bool) error {
 	objects = filepath.Clean(objects)
 	if seen[objects] {
 		return nil
+	}
+	if alternatesExamineHook != nil {
+		alternatesExamineHook(objects)
 	}
 	if seen[objects] = true; len(seen) > maxAlternatesDirs {
 		return fmt.Errorf("gitproto: alternates name more than %d object directories", maxAlternatesDirs)
@@ -412,13 +431,10 @@ func checkAlternatesAt(objects string, depth int, seen map[string]bool) error {
 	if err != nil {
 		return fmt.Errorf("gitproto: %s: %w", p, err)
 	}
-	b, err := io.ReadAll(io.LimitReader(f, maxAlternatesBytes+1))
+	b, err := readAlternates(f)
 	f.Close()
 	if err != nil {
 		return fmt.Errorf("gitproto: %s: %w", p, err)
-	}
-	if len(b) > maxAlternatesBytes {
-		return fmt.Errorf("gitproto: %s is larger than %d bytes", p, maxAlternatesBytes)
 	}
 	for line := range strings.SplitSeq(string(b), "\n") {
 		if line == "" || line[0] == '#' {

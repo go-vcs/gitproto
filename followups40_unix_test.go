@@ -246,3 +246,65 @@ func TestLooseWalkChargesNonRegularEntries(t *testing.T) {
 		t.Fatalf("FIFOs at the budget: %v", err)
 	}
 }
+
+func TestCheckAlternatesUnreadableFile(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads everything")
+	}
+	root := t.TempDir()
+	g := &GitRepo{Dir: filepath.Join(root, "main")}
+	top := filepath.Join(g.Dir, "objects")
+	writeAlt(t, top, "")
+	p := filepath.Join(top, "info", "alternates")
+	if err := os.Chmod(p, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(p, 0o644) })
+	err := g.checkAlternates()
+	if !errors.Is(err, fs.ErrPermission) {
+		t.Fatalf("got %v, want a permission error", err)
+	}
+}
+
+type failingReader struct{}
+
+func (failingReader) Read([]byte) (int, error) { return 0, errors.New("boom") }
+
+func TestReadAlternatesBounds(t *testing.T) {
+	if _, err := readAlternates(failingReader{}); err == nil {
+		t.Fatal("read error swallowed")
+	}
+	if _, err := readAlternates(strings.NewReader(strings.Repeat("x", maxAlternatesBytes+1))); err == nil {
+		t.Fatal("oversize accepted")
+	}
+	b, err := readAlternates(strings.NewReader(strings.Repeat("x", maxAlternatesBytes)))
+	if err != nil || len(b) != maxAlternatesBytes {
+		t.Fatalf("at the bound: %d bytes, %v", len(b), err)
+	}
+}
+
+func TestCheckAlternatesExaminesEachDirOnce(t *testing.T) {
+	root := t.TempDir()
+	g := &GitRepo{Dir: filepath.Join(root, "main")}
+	top := filepath.Join(g.Dir, "objects")
+	a, b, c := filepath.Join(root, "a"), filepath.Join(root, "b"), filepath.Join(root, "c")
+	// Diamond top -> a,b ; a -> c ; b -> c ; c listed twice by b.
+	writeAlt(t, top, a+"\n"+b+"\n"+a+"\n")
+	writeAlt(t, a, c+"\n")
+	writeAlt(t, b, c+"\n"+c+"\n")
+	writeAlt(t, c, "")
+	count := map[string]int{}
+	alternatesExamineHook = func(d string) { count[d]++ }
+	t.Cleanup(func() { alternatesExamineHook = nil })
+	if err := g.checkAlternates(); err != nil {
+		t.Fatal(err)
+	}
+	if len(count) != 4 {
+		t.Fatalf("examined %v, want 4 dirs", count)
+	}
+	for d, n := range count {
+		if n != 1 {
+			t.Errorf("%s examined %d times", d, n)
+		}
+	}
+}
