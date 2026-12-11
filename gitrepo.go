@@ -392,6 +392,10 @@ func (g *GitRepo) checkAlternates() error {
 // directory the walk actually examines.
 var alternatesExamineHook func(string)
 
+// readAlternatesFn is a seam: a test forces the read-failure path, which a
+// regular file cannot reach once Stat has passed it.
+var readAlternatesFn = readAlternates
+
 // readAlternates reads at most maxAlternatesBytes, refusing more.
 func readAlternates(r io.Reader) ([]byte, error) {
 	b, err := io.ReadAll(io.LimitReader(r, maxAlternatesBytes+1))
@@ -431,7 +435,7 @@ func checkAlternatesAt(objects string, depth int, seen map[string]bool) error {
 	if err != nil {
 		return fmt.Errorf("gitproto: %s: %w", p, err)
 	}
-	b, err := readAlternates(f)
+	b, err := readAlternatesFn(f)
 	f.Close()
 	if err != nil {
 		return fmt.Errorf("gitproto: %s: %w", p, err)

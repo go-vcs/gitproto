@@ -308,3 +308,14 @@ func TestCheckAlternatesExaminesEachDirOnce(t *testing.T) {
 		}
 	}
 }
+
+func TestCheckAlternatesReadFailureRefuses(t *testing.T) {
+	root := t.TempDir()
+	g := &GitRepo{Dir: filepath.Join(root, "main")}
+	writeAlt(t, filepath.Join(g.Dir, "objects"), "")
+	readAlternatesFn = func(io.Reader) ([]byte, error) { return nil, syscall.EIO }
+	t.Cleanup(func() { readAlternatesFn = readAlternates })
+	if err := g.checkAlternates(); !errors.Is(err, syscall.EIO) {
+		t.Fatalf("got %v, want the read error", err)
+	}
+}
