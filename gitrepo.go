@@ -534,6 +534,10 @@ func parseAlternates(s, base string) []string {
 			end++
 		}
 		s = s[end:]
+		// git keeps the entry as a C string: an escaped \000 ends it.
+		if i := strings.IndexByte(entry, 0); i >= 0 {
+			entry = entry[:i]
+		}
 		if entry == "" {
 			continue
 		}

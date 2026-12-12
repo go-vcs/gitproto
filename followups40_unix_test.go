@@ -296,6 +296,26 @@ func TestCheckAlternatesResolvesSymlinksBeforeDotDot(t *testing.T) {
 	}
 }
 
+func TestCheckAlternatesQuotedNULEndsEntry(t *testing.T) {
+	root := t.TempDir()
+	g := &GitRepo{Dir: filepath.Join(root, "main")}
+	top := filepath.Join(g.Dir, "objects")
+	bad := filepath.Join(root, "bad")
+	for _, d := range []string{top, filepath.Join(bad, "info")} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := syscall.Mkfifo(filepath.Join(bad, "info", "alternates"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// git sees the C string "<bad>", whatever follows the escaped NUL.
+	writeAlt(t, top, `"`+bad+`\000tail"`+"\n")
+	if err := g.checkAlternates(); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+		t.Fatalf("quoted \\000 entry: %v", err)
+	}
+}
+
 func TestCheckAlternatesSkipsUnusableEntries(t *testing.T) {
 	root := t.TempDir()
 	g := &GitRepo{Dir: filepath.Join(root, "main")}
