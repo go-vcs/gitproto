@@ -3,8 +3,6 @@
 package gitproto
 
 import (
-	"errors"
-	"os"
 	"os/exec"
 	"syscall"
 )
@@ -33,10 +31,9 @@ func ownProcessGroup(c *exec.Cmd) {
 		if c.Process == nil {
 			return nil
 		}
+		// A reaped leader fails here with os.ErrProcessDone, and Kill then reports
+		// the same, signalling nothing.
 		if err := c.Process.Signal(syscall.SIGSTOP); err != nil {
-			if errors.Is(err, os.ErrProcessDone) {
-				return err
-			}
 			return c.Process.Kill()
 		}
 		// A negative pid signals the group; fall back to the process alone.
