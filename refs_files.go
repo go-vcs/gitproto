@@ -69,6 +69,12 @@ func refRead(err error, what string) error {
 	case errors.Is(err, packfile.ErrLimit):
 		return &errRefBound{what + " larger than the bound"}
 	case errors.Is(err, repo.ErrNotRepository):
+		// Only a refusal with no underlying error is the non-regular file; a
+		// permission or I/O error keeps its errno (errors.Is(err, fs.ErrPermission)).
+		var re *repo.Error
+		if errors.As(err, &re) && re.Err != nil {
+			return fmt.Errorf("gitproto: %s could not be read: %w", what, err)
+		}
 		return fmt.Errorf("gitproto: %s is not a regular file: %w", what, err)
 	}
 	return errUnsupported
@@ -126,7 +132,7 @@ func (g *GitRepo) refsOf(ctx context.Context, r *repo.Repository, wantPeel bool)
 	// Loose refs first, packed second: pack-refs writes the packed file
 	// before it deletes the loose ones, so this order never misses a ref
 	// that is being packed.
-	if err := walkLoose(ctx, r, "refs", 0, all); err != nil {
+	if err := walkLoose(ctx, r, "refs", 0, all); err != nil { // one budget for the whole walk
 		return nil, err
 	}
 	packed, err := readPacked(r)
@@ -328,6 +334,16 @@ var walkHook func(dir string)
 // "refs/heads") into all, through the Repository's handles: every directory and
 // file is opened on them, so each name is read where Path says it lives.
 func walkLoose(ctx context.Context, r *repo.Repository, name string, depth int, all map[string]*rawRef) error {
+	budget := maxRefCount
+	return walkLooseBudget(ctx, r, name, depth, all, &budget)
+}
+
+// walkLooseBudget is walkLoose with one budget shared by the whole walk: every
+// directory, lock file and non-regular entry spends one unit (refs are bounded
+// by len(all)), so the entries held across all directories, not only per
+// directory, stay within maxRefCount and a tree of many small or empty
+// directories is refused.
+func walkLooseBudget(ctx context.Context, r *repo.Repository, name string, depth int, all map[string]*rawRef, budget *int) error {
 	if depth > maxRefDirDepth {
 		return &errRefBound{"refs/ nested deeper than the bound"}
 	}
@@ -343,6 +359,16 @@ func walkLoose(ctx context.Context, r *repo.Repository, name string, depth int, 
 			return &errRefBound{name + " lists more entries than the bound"}
 		}
 		return errUnsupported
+	}
+	for _, e := range ents {
+		// Everything that does not become a ref is charged: directories, lock
+		// files, and every non-regular entry (FIFO, socket, device, symlink) the
+		// switch below skips. Regular files are counted by len(all).
+		if !e.Type().IsRegular() || strings.HasSuffix(e.Name(), ".lock") {
+			if *budget--; *budget < 0 {
+				return &errRefBound{"refs/ holds more entries than the bound"}
+			}
+		}
 	}
 	names := make([]string, 0, len(ents)+len(perWorktreeDirs))
 	kinds := make(map[string]fs.FileMode, len(ents)+len(perWorktreeDirs))
@@ -374,7 +400,7 @@ func walkLoose(ctx context.Context, r *repo.Repository, name string, depth int, 
 		}
 	}
 	for _, d := range wtDirs {
-		if err := walkLoose(ctx, r, name+"/"+d, depth+1, all); err != nil {
+		if err := walkLooseBudget(ctx, r, name+"/"+d, depth+1, all, budget); err != nil {
 			return err
 		}
 	}
@@ -383,7 +409,7 @@ func walkLoose(ctx context.Context, r *repo.Repository, name string, depth int, 
 		kind := kinds[base]
 		switch {
 		case kind.IsDir():
-			if err := walkLoose(ctx, r, sub, depth+1, all); err != nil {
+			if err := walkLooseBudget(ctx, r, sub, depth+1, all, budget); err != nil {
 				return err
 			}
 		case strings.HasSuffix(base, ".lock"):
