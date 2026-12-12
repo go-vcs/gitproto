@@ -6,12 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -367,9 +365,26 @@ const (
 // objectsDir is the object directory git is given: cmd passes it as
 // GIT_OBJECT_DIRECTORY when Repo sets one, and the alternates check reads the
 // same directory.
+//
+// With no Repo, a Dir that is a linked worktree's git directory holds a
+// "commondir" file naming the directory whose objects git uses; that is
+// followed here too (a relative name is taken against Dir).
 func (g *GitRepo) objectsDir() string {
 	if g.Repo != nil && g.Repo.ObjectsDir != "" {
 		return g.Repo.ObjectsDir
+	}
+	if g.Repo == nil {
+		p := filepath.Join(g.Dir, "commondir")
+		if fi, err := os.Stat(p); err == nil && fi.Mode().IsRegular() && fi.Size() <= 4096 {
+			if b, err := os.ReadFile(p); err == nil {
+				if c := strings.TrimRight(string(b), "\r\n"); c != "" {
+					if !filepath.IsAbs(c) {
+						c = filepath.Join(g.Dir, c)
+					}
+					return filepath.Join(c, "objects")
+				}
+			}
+		}
 	}
 	return filepath.Join(g.Dir, "objects")
 }
@@ -408,7 +423,138 @@ func readAlternates(r io.Reader) ([]byte, error) {
 	return b, nil
 }
 
+// realPath is git's strbuf_realpath: absolute, symbolic links resolved (so a
+// "link/.." entry names what git opens, not the text-cleaned path).
+func realPath(p string) (string, error) {
+	if !filepath.IsAbs(p) {
+		// filepath.Abs would Clean, folding "link/.." textually.
+		wd, err := os.Getwd()
+		if err != nil {
+			return "", err
+		}
+		p = wd + "/" + p
+	}
+	return filepath.EvalSymlinks(p)
+}
+
+// unquoteC ports git's unquote_c_style (quote.c, git/git effcdde): s starts at
+// the opening double quote; it returns the unquoted text and the index one past
+// the closing quote. Only the escapes \a \b \f \n \r \t \v \\ \" and three
+// octal digits with a first digit 0-3 are accepted; anything else, or a
+// missing closing quote, is a failure.
+func unquoteC(s string) (string, int, bool) {
+	if s == "" || s[0] != '"' {
+		return "", 0, false
+	}
+	var sb strings.Builder
+	i := 1
+	for {
+		j := strings.IndexAny(s[i:], "\"\\")
+		if j < 0 {
+			return "", 0, false
+		}
+		sb.WriteString(s[i : i+j])
+		i += j
+		c := s[i]
+		i++
+		if c == '"' {
+			return sb.String(), i, true
+		}
+		if i >= len(s) {
+			return "", 0, false
+		}
+		ch := s[i]
+		i++
+		switch ch {
+		case 'a':
+			ch = '\a'
+		case 'b':
+			ch = '\b'
+		case 'f':
+			ch = '\f'
+		case 'n':
+			ch = '\n'
+		case 'r':
+			ch = '\r'
+		case 't':
+			ch = '\t'
+		case 'v':
+			ch = '\v'
+		case '\\', '"':
+		case '0', '1', '2', '3':
+			if i+1 >= len(s) || s[i] < '0' || s[i] > '7' || s[i+1] < '0' || s[i+1] > '7' {
+				return "", 0, false
+			}
+			ch = (ch-'0')<<6 | (s[i]-'0')<<3 | (s[i+1] - '0')
+			i += 2
+		default:
+			return "", 0, false
+		}
+		sb.WriteByte(ch)
+	}
+}
+
+// parseAlternates ports parse_alternates (odb/source-files.c, git/git
+// effcdde) for a "\n"-separated file: a C string (cut at a NUL); "#" consumes
+// to the separator; a quoted entry that unquotes is taken, one that does not
+// is taken raw to the separator; one character after the entry is skipped
+// (so text trailing a closing quote is read on from its second character); a
+// relative entry is joined to the realpath of base; the result is realpath'd,
+// and an entry that does not resolve is skipped.
+func parseAlternates(s, base string) []string {
+	if i := strings.IndexByte(s, 0); i >= 0 {
+		s = s[:i]
+	}
+	var out []string
+	for len(s) > 0 {
+		var entry string
+		end := -1
+		switch {
+		case s[0] == '#':
+			end = len(s)
+			if i := strings.IndexByte(s, '\n'); i >= 0 {
+				end = i
+			}
+		case s[0] == '"':
+			if u, e, ok := unquoteC(s); ok {
+				entry, end = u, e
+			}
+		}
+		if end < 0 {
+			end = len(s)
+			if i := strings.IndexByte(s, '\n'); i >= 0 {
+				end = i
+			}
+			entry = s[:end]
+		}
+		if end < len(s) {
+			end++
+		}
+		s = s[end:]
+		if entry == "" {
+			continue
+		}
+		path := entry
+		if !filepath.IsAbs(entry) && base != "" {
+			rb, err := realPath(base)
+			if err != nil {
+				continue
+			}
+			path = rb + "/" + entry
+		}
+		r, err := realPath(path)
+		if err != nil {
+			continue
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
 func checkAlternatesAt(objects string, depth int, seen map[string]bool) error {
+	if r, err := realPath(objects); err == nil {
+		objects = r
+	}
 	objects = filepath.Clean(objects)
 	if seen[objects] {
 		return nil
@@ -422,10 +568,10 @@ func checkAlternatesAt(objects string, depth int, seen map[string]bool) error {
 	p := filepath.Join(objects, "info", "alternates")
 	fi, err := os.Stat(p)
 	switch {
-	case errors.Is(err, fs.ErrNotExist):
-		return nil
 	case err != nil:
-		return fmt.Errorf("gitproto: %s: %w", p, err)
+		// Missing is the normal case; any other failure to reach the file is
+		// what git's open() meets too, and git warns and goes on without it.
+		return nil
 	case !fi.Mode().IsRegular():
 		return fmt.Errorf("gitproto: %s is not a regular file (%v)", p, fi.Mode().Type())
 	case fi.Size() > maxAlternatesBytes:
@@ -433,27 +579,18 @@ func checkAlternatesAt(objects string, depth int, seen map[string]bool) error {
 	}
 	f, err := os.Open(p)
 	if err != nil {
-		return fmt.Errorf("gitproto: %s: %w", p, err)
+		return nil // unreadable: git warns and continues (read_alternates)
 	}
 	b, err := readAlternatesFn(f)
 	f.Close()
 	if err != nil {
 		return fmt.Errorf("gitproto: %s: %w", p, err)
 	}
-	for line := range strings.SplitSeq(string(b), "\n") {
-		if line == "" || line[0] == '#' {
+	for _, line := range parseAlternates(string(b), objects) {
+		// git skips an entry that is not a usable directory
+		// (odb_files_dir_is_usable) and reads on.
+		if st, err := os.Stat(line); err != nil || !st.IsDir() {
 			continue
-		}
-		if line[0] == '"' {
-			if u, err := strconv.Unquote(line); err == nil {
-				line = u
-			}
-		}
-		if line == "" {
-			continue
-		}
-		if !filepath.IsAbs(line) {
-			line = filepath.Join(objects, line)
 		}
 		// Git's depth counts the main store's entries as 0 and ignores the
 		// alternates of an entry at depth 5 (depth + 1 > 5); ours is one higher.

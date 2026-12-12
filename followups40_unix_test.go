@@ -169,7 +169,11 @@ func TestCheckAlternatesChain(t *testing.T) {
 	// More directories than the bound are refused.
 	var sb strings.Builder
 	for i := range maxAlternatesDirs + 1 {
-		sb.WriteString("d" + strconv.Itoa(i) + "\n")
+		d := "d" + strconv.Itoa(i)
+		if err := os.Mkdir(filepath.Join(top, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		sb.WriteString(d + "\n")
 	}
 	writeAlt(t, top, sb.String())
 	if err := g.checkAlternates(); err == nil || !strings.Contains(err.Error(), "more than") {
@@ -260,9 +264,152 @@ func TestCheckAlternatesUnreadableFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { os.Chmod(p, 0o644) })
-	err := g.checkAlternates()
-	if !errors.Is(err, fs.ErrPermission) {
-		t.Fatalf("got %v, want a permission error", err)
+	// git warns and goes on without an alternates file it cannot open.
+	if err := g.checkAlternates(); err != nil {
+		t.Fatalf("unreadable file: %v", err)
+	}
+}
+
+// git realpaths the base and the joined path, so "link/.." names the link
+// target's parent, not the text-cleaned path: the guard must open what git opens.
+func TestCheckAlternatesResolvesSymlinksBeforeDotDot(t *testing.T) {
+	root := t.TempDir()
+	g := &GitRepo{Dir: filepath.Join(root, "main")}
+	top := filepath.Join(g.Dir, "objects")
+	deep := filepath.Join(root, "x", "y")    // link -> y, so link/.. is x
+	trap := filepath.Join(root, "x", "trap") // x/trap holds the FIFO
+	for _, d := range []string{top, deep, trap, filepath.Join(top, "trap")} {
+		if err := os.MkdirAll(filepath.Join(d, "info"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := syscall.Mkfifo(filepath.Join(trap, "info", "alternates"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(deep, filepath.Join(top, "link")); err != nil {
+		t.Fatal(err)
+	}
+	// Text-cleaned, link/../trap is top/trap (harmless); git opens x/trap (FIFO).
+	writeAlt(t, top, "link/../trap\n")
+	if err := g.checkAlternates(); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+		t.Fatalf("symlink/.. entry: %v", err)
+	}
+}
+
+func TestCheckAlternatesSkipsUnusableEntries(t *testing.T) {
+	root := t.TempDir()
+	g := &GitRepo{Dir: filepath.Join(root, "main")}
+	top := filepath.Join(g.Dir, "objects")
+	plain := filepath.Join(root, "plainfile")
+	if err := os.WriteFile(plain, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	bad := filepath.Join(root, "bad")
+	if err := os.MkdirAll(filepath.Join(bad, "info"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(filepath.Join(bad, "info", "alternates"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// A regular file as an entry is skipped; the next entry is still read.
+	writeAlt(t, top, plain+"\n")
+	if err := g.checkAlternates(); err != nil {
+		t.Fatalf("file entry: %v", err)
+	}
+	writeAlt(t, top, plain+"\n"+bad+"\n")
+	if err := g.checkAlternates(); err == nil {
+		t.Fatal("entry after a skipped one not read")
+	}
+}
+
+// Table from git's unquote_c_style and parse_alternates (quote.c,
+// odb/source-files.c): the raw entries before realpath.
+func TestUnquoteC(t *testing.T) {
+	for _, c := range []struct {
+		in   string
+		want string
+		end  int
+		ok   bool
+	}{
+		{`"abc"`, "abc", 5, true},
+		{`"a\tb\\c\"d"`, "a\tb\\c\"d", 12, true},
+		{`"\101"`, "A", 6, true},        // octal, first digit 0-3
+		{`"\477"`, "", 0, false},        // first octal digit over 3
+		{`"\18"`, "", 0, false},         // digit over 7
+		{`"\x41"`, "", 0, false},        // Go accepts, git rejects
+		{`"\u` + `0041"`, "", 0, false}, // Go accepts, git rejects
+		{`"\'"`, "", 0, false},          // Go accepts, git rejects
+		{`"abc`, "", 0, false},          // no closing quote
+		{`"abc\`, "", 0, false},         // backslash at the end
+		{`"abc"def`, "abc", 5, true},    // trailing text is left for the caller
+		{`abc`, "", 0, false},
+	} {
+		got, end, ok := unquoteC(c.in)
+		if got != c.want || end != c.end || ok != c.ok {
+			t.Errorf("unquoteC(%q) = %q,%d,%v; want %q,%d,%v", c.in, got, end, ok, c.want, c.end, c.ok)
+		}
+	}
+}
+
+func TestParseAlternatesLikeGit(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range []string{"a", "b", "c", "x/y"} {
+		if err := os.MkdirAll(filepath.Join(root, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p := func(d string) string { return filepath.Join(root, d) }
+	for _, c := range []struct {
+		name, in string
+		want     []string
+	}{
+		{"comment and blank", "# c\n\n" + p("a") + "\n", []string{p("a")}},
+		{"quoted with escape", `"` + p("a") + `"` + "\n", []string{p("a")}},
+		// Broken quoting falls back to the raw line, which does not resolve.
+		{"broken quote is raw", `"` + p("a") + "\n" + p("b") + "\n", []string{p("b")}},
+		// One character after the closing quote is skipped, the rest read on.
+		{"text after quote", `"` + p("a") + `"Xb` + "\n", []string{p("a")}}, // "b" is x/y/b: absent
+		{"text after quote, entry", `"` + p("a") + `"X` + p("b") + "\n", []string{p("a"), p("b")}},
+		{"hex escape rejected", `"` + p("a") + `\x41"` + "\n" + p("c") + "\n", []string{p("c")}},
+		{"relative", "../../c\n", []string{p("c")}}, // against base p("x/y")
+		{"NUL ends the string", p("a") + "\n\x00" + p("b") + "\n", []string{p("a")}},
+		{"missing entry skipped", p("nope") + "\n" + p("b") + "\n", []string{p("b")}},
+	} {
+		base := p("x/y")
+		got := parseAlternates(c.in, base)
+		if strings.Join(got, "|") != strings.Join(c.want, "|") {
+			t.Errorf("%s: got %q, want %q", c.name, got, c.want)
+		}
+	}
+}
+
+// Without a Repo, a linked worktree's git directory names the shared directory
+// in "commondir"; its objects are the ones git uses.
+func TestObjectsDirFollowsCommondir(t *testing.T) {
+	root := t.TempDir()
+	common := filepath.Join(root, "common")
+	wt := filepath.Join(common, "worktrees", "w")
+	if err := os.MkdirAll(wt, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	g := &GitRepo{Dir: wt}
+	if got, want := g.objectsDir(), filepath.Join(wt, "objects"); got != want {
+		t.Fatalf("no commondir: %s, want %s", got, want)
+	}
+	if err := os.WriteFile(filepath.Join(wt, "commondir"), []byte("../..\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := g.objectsDir(), filepath.Join(common, "objects"); got != want {
+		t.Fatalf("relative commondir: %s, want %s", got, want)
+	}
+	if err := os.WriteFile(filepath.Join(wt, "commondir"), []byte(common+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := g.objectsDir(), filepath.Join(common, "objects"); got != want {
+		t.Fatalf("absolute commondir: %s, want %s", got, want)
 	}
 }
 
