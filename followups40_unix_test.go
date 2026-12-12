@@ -14,6 +14,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	grepo "github.com/go-vcs/gitproto/repo"
 )
 
 // A permission error on a loose ref keeps its errno: it is reported as unreadable,
@@ -566,6 +568,16 @@ func TestObjectsDirRealpathsCommondir(t *testing.T) {
 	}
 }
 
+// With a Repo that sets no ObjectsDir, Dir/objects is used as it always was: Dir
+// is not required to look like a git directory.
+func TestObjectsDirWithRepoNeedsNoGitDirectory(t *testing.T) {
+	d := t.TempDir()
+	got, err := (&GitRepo{Dir: d, Repo: &grepo.Repository{}}).objectsDir()
+	if err != nil || got != filepath.Join(d, "objects") {
+		t.Fatalf("%q, %v", got, err)
+	}
+}
+
 // What git would die on or block on is refused, not ignored: an empty or
 // unreadable commondir, one that is not a regular file (a FIFO), one naming a
 // directory that does not exist; and a Dir that is not a git directory at all.
@@ -590,6 +602,11 @@ func TestObjectsDirRefusesWhatGitRefuses(t *testing.T) {
 		want  string
 	}{
 		{"empty commondir", func(t *testing.T, d string) { _ = os.WriteFile(cd(d), nil, 0o644) }, "failed to read"},
+		{"dangling commondir symlink", func(t *testing.T, d string) {
+			if err := os.Symlink(filepath.Join(d, "nowhere"), cd(d)); err != nil {
+				t.Fatal(err)
+			}
+		}, "failed to read"},
 		{"FIFO commondir", func(t *testing.T, d string) {
 			if err := syscall.Mkfifo(cd(d), 0o644); err != nil {
 				t.Fatal(err)

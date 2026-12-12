@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"time"
 )
 
 // Cancel after the leader was reaped must signal no group: the pid may belong to
@@ -78,7 +79,16 @@ func TestCancelFallsBackToTheLeader(t *testing.T) {
 	if err := c.Cancel(); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.Wait(); err == nil {
-		t.Fatal("the leader survived")
+	done := make(chan error, 1)
+	go func() { done <- c.Wait() }()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("the leader exited cleanly")
+		}
+	case <-time.After(10 * time.Second):
+		_ = syscall.Kill(c.Process.Pid, syscall.SIGKILL)
+		<-done
+		t.Fatal("the leader was left stopped")
 	}
 }
