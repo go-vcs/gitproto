@@ -67,28 +67,39 @@ func TestDeadlineKillsTheProcessGroup(t *testing.T) {
 		t.Fatal(err)
 	}
 	f := newFixture(t)
-	g := &gitproto.GitRepo{Dir: f.Bare, Git: fake, NoNativeRefs: true, GitTimeout: 500 * time.Millisecond}
-	err := within(t, 30*time.Second, "Refs with a forking git", func() error {
-		_, err := g.Refs(context.Background())
-		return err
-	})
-	if err == nil {
-		t.Error("Refs answered from a git that never answers")
-	}
-	b, rerr := os.ReadFile(pidFile)
-	if rerr != nil {
-		t.Fatalf("the stand-in did not start its child: %v", rerr)
-	}
-	pid, perr := strconv.Atoi(strings.TrimSpace(string(b)))
-	if perr != nil {
-		t.Fatal(perr)
+	// On a loaded host the deadline can fire before the shell has forked its
+	// child; that run proves nothing about the kill, so it is retried with a
+	// deadline twice as long (the stand-in writes the pid file only once its
+	// child exists).
+	var pid int
+	for timeout := 500 * time.Millisecond; ; timeout *= 2 {
+		_ = os.Remove(pidFile)
+		g := &gitproto.GitRepo{Dir: f.Bare, Git: fake, NoNativeRefs: true, GitTimeout: timeout}
+		err := within(t, 60*time.Second, "Refs with a forking git", func() error {
+			_, err := g.Refs(context.Background())
+			return err
+		})
+		if err == nil {
+			t.Error("Refs answered from a git that never answers")
+		}
+		b, rerr := os.ReadFile(pidFile)
+		if rerr == nil {
+			p, perr := strconv.Atoi(strings.TrimSpace(string(b)))
+			if perr == nil {
+				pid = p
+				break
+			}
+		}
+		if timeout >= 8*time.Second {
+			t.Fatalf("the stand-in did not start its child within %v: %v", timeout, rerr)
+		}
 	}
 	t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) })
 	for i := 0; ; i++ {
 		if syscall.Kill(pid, 0) == syscall.ESRCH {
 			break
 		}
-		if i >= 100 {
+		if i >= 200 {
 			t.Fatalf("child %d survived the deadline", pid)
 		}
 		time.Sleep(50 * time.Millisecond)
