@@ -14,7 +14,8 @@ func funcBlock(t *testing.T, name, src string) string {
 	if i < 0 {
 		t.Fatalf("%s: no serveFrom", name)
 	}
-	rest := src[i:]
+	// A Windows checkout may convert line endings (core.autocrlf).
+	rest := strings.ReplaceAll(src[i:], "\r\n", "\n")
 	j := strings.Index(rest, "\n}\n")
 	if j < 0 {
 		t.Fatalf("%s: serveFrom is not closed", name)
