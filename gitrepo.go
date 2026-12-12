@@ -423,12 +423,15 @@ func readAlternates(r io.Reader) ([]byte, error) {
 	return b, nil
 }
 
+// getwdFn is the seam for realPath's working-directory lookup.
+var getwdFn = os.Getwd
+
 // realPath is git's strbuf_realpath: absolute, symbolic links resolved (so a
 // "link/.." entry names what git opens, not the text-cleaned path).
 func realPath(p string) (string, error) {
 	if !filepath.IsAbs(p) {
 		// filepath.Abs would Clean, folding "link/.." textually.
-		wd, err := os.Getwd()
+		wd, err := getwdFn()
 		if err != nil {
 			return "", err
 		}

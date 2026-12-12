@@ -343,11 +343,31 @@ func TestUnquoteC(t *testing.T) {
 		{`"abc\`, "", 0, false},         // backslash at the end
 		{`"abc"def`, "abc", 5, true},    // trailing text is left for the caller
 		{`abc`, "", 0, false},
+		{`a"b"`, "", 0, false}, // must start with a quote
+		{``, "", 0, false},
+		{`"\17`, "", 0, false},   // octal cut short
+		{`"\1/7"`, "", 0, false}, // second digit below 0
+		{`"\189"`, "", 0, false}, // second digit over 7
+		{`"\17/"`, "", 0, false}, // third digit below 0
+		{`"\178"`, "", 0, false}, // third digit over 7
+		{`"\377"`, "\xff", 6, true},
 	} {
 		got, end, ok := unquoteC(c.in)
 		if got != c.want || end != c.end || ok != c.ok {
 			t.Errorf("unquoteC(%q) = %q,%d,%v; want %q,%d,%v", c.in, got, end, ok, c.want, c.end, c.ok)
 		}
+	}
+}
+
+func TestRealPathGetwdFailure(t *testing.T) {
+	old := getwdFn
+	defer func() { getwdFn = old }()
+	getwdFn = func() (string, error) { return "", errors.New("no cwd") }
+	if p, err := realPath("."); err == nil { // "/." would resolve, so only the error refuses
+		t.Fatalf("realPath(.) = %q, nil; want the getwd error", p)
+	}
+	if _, err := realPath("/"); err != nil {
+		t.Fatalf("absolute path must not need the cwd: %v", err)
 	}
 }
 
