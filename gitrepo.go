@@ -407,6 +407,14 @@ func (g *GitRepo) objectsDir() (string, error) {
 	return filepath.Join(common, "objects"), nil
 }
 
+// Seams for the I/O errors that a stat-checked regular file cannot be made to
+// raise in a test.
+var (
+	readAllFn  = io.ReadAll
+	readFullFn = io.ReadFull
+	readlinkFn = os.Readlink
+)
+
 // readCommonDir is get_common_dir_noenv for a gitdir whose commondir file exists.
 func readCommonDir(gitdir string) (string, error) {
 	p := filepath.Join(gitdir, "commondir")
@@ -427,7 +435,7 @@ func readCommonDir(gitdir string) (string, error) {
 		return "", fmt.Errorf("gitproto: failed to read %s: %w", p, err)
 	}
 	defer f.Close()
-	b, err := io.ReadAll(io.LimitReader(f, 4097))
+	b, err := readAllFn(io.LimitReader(f, 4097))
 	if err != nil {
 		return "", fmt.Errorf("gitproto: failed to read %s: %w", p, err)
 	}
@@ -454,7 +462,7 @@ func validateHeadRef(path string) error {
 		return err
 	}
 	if fi.Mode()&os.ModeSymlink != 0 {
-		t, err := os.Readlink(path)
+		t, err := readlinkFn(path)
 		if err != nil {
 			return err
 		}
@@ -472,7 +480,7 @@ func validateHeadRef(path string) error {
 	}
 	defer f.Close()
 	buf := make([]byte, 255)
-	n, err := io.ReadFull(f, buf)
+	n, err := readFullFn(f, buf)
 	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
 		return err
 	}
