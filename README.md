@@ -472,6 +472,22 @@ tells a config the reader cannot take from any other `Open` failure.
 `gitproto-upload-pack` opens the repository once and takes `--git-timeout`
 (0: 30 s, negative: none).
 
+With `Repo` nil, `GitRepo` still follows a linked worktree's `commondir` and
+checks the alternates chain, the way git reads `GIT_DIR` (`setup.c`,
+`get_common_dir_noenv` and `is_git_directory`): `Dir` must have a valid `HEAD`
+and `objects/` and `refs/` in the common directory, or `WritePack` refuses it;
+an empty, unreadable, oversized or non-regular `commondir` (a FIFO, which git
+would block on) is refused; a relative `commondir` is taken against `Dir` and
+resolved through symbolic links, as git's realpath does.
+
+Every `git` the package starts gets `GIT_NO_LAZY_FETCH=1`, which git 2.45 and
+later honour (`git(1)`, Environment Variables), and `GIT_ALLOW_PROTOCOL=none`,
+which git has long honoured (the test runs on the CI's git, not on an old
+one): a promisor remote named in the configuration cannot
+make a listing run the command it configures, even on a git older than 2.45
+that ignores the first variable. On such a git, a command that needs an absent
+object fails instead of fetching it.
+
 ## Benchmark
 
 See [BENCHMARK.md](BENCHMARK.md).

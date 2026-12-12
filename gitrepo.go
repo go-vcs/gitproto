@@ -88,6 +88,12 @@ func (g *GitRepo) cmd(ctx context.Context, args ...string) *exec.Cmd {
 		// A config naming a promisor remote must not make a listing run the
 		// command it configures to fetch an absent object.
 		"GIT_NO_LAZY_FETCH=1",
+		// GIT_NO_LAZY_FETCH is read by git 2.45 and later only; an older git
+		// ignores it. No transport is allowed either, so a lazy fetch on such a
+		// git has nothing to connect through and the command a promisor remote
+		// names is never run. (Git never starts a transport for the commands
+		// used here.)
+		"GIT_ALLOW_PROTOCOL=none",
 		"LC_ALL=C",
 	}
 	for _, k := range []string{"PATH", "SYSTEMROOT", "TMPDIR", "TEMP", "TMP"} {
@@ -366,27 +372,132 @@ const (
 // GIT_OBJECT_DIRECTORY when Repo sets one, and the alternates check reads the
 // same directory.
 //
-// With no Repo, a Dir that is a linked worktree's git directory holds a
-// "commondir" file naming the directory whose objects git uses; that is
-// followed here too (a relative name is taken against Dir).
-func (g *GitRepo) objectsDir() string {
+// With no Repo, Dir is checked the way git checks GIT_DIR (setup.c
+// is_git_directory, git/git effcdde 413-449: a valid HEAD, then objects/ and
+// refs/ in the common directory) and refused when it is not a git directory.
+// A linked worktree's git directory holds a "commondir" file naming the
+// directory whose objects git uses; it is read as get_common_dir_noenv does
+// (setup.c 321-348): present by lstat, read through any symlink, empty or
+// unreadable refused (git dies), trailing CR/LF dropped, a relative name taken
+// against Dir, and the result realpath'd. A commondir that is not a regular
+// file (a FIFO git would block on) is refused.
+func (g *GitRepo) objectsDir() (string, error) {
 	if g.Repo != nil && g.Repo.ObjectsDir != "" {
-		return g.Repo.ObjectsDir
+		return g.Repo.ObjectsDir, nil
 	}
-	if g.Repo == nil {
-		p := filepath.Join(g.Dir, "commondir")
-		if fi, err := os.Stat(p); err == nil && fi.Mode().IsRegular() && fi.Size() <= 4096 {
-			if b, err := os.ReadFile(p); err == nil {
-				if c := strings.TrimRight(string(b), "\r\n"); c != "" {
-					if !filepath.IsAbs(c) {
-						c = filepath.Join(g.Dir, c)
-					}
-					return filepath.Join(c, "objects")
-				}
-			}
+	if g.Repo != nil {
+		return filepath.Join(g.Dir, "objects"), nil
+	}
+	if err := validateHeadRef(filepath.Join(g.Dir, "HEAD")); err != nil {
+		return "", fmt.Errorf("gitproto: %s is not a git directory: %w", g.Dir, err)
+	}
+	common := g.Dir
+	if _, err := os.Lstat(filepath.Join(g.Dir, "commondir")); err == nil {
+		c, err := readCommonDir(g.Dir)
+		if err != nil {
+			return "", err
+		}
+		common = c
+	}
+	for _, sub := range []string{"objects", "refs"} {
+		if fi, err := os.Stat(filepath.Join(common, sub)); err != nil || !fi.IsDir() {
+			return "", fmt.Errorf("gitproto: %s is not a git directory: no %s/", g.Dir, sub)
 		}
 	}
-	return filepath.Join(g.Dir, "objects")
+	return filepath.Join(common, "objects"), nil
+}
+
+// readCommonDir is get_common_dir_noenv for a gitdir whose commondir file exists.
+func readCommonDir(gitdir string) (string, error) {
+	p := filepath.Join(gitdir, "commondir")
+	// Stat before Open: opening a FIFO with no writer blocks. A file swapped for
+	// a FIFO after this check is not caught.
+	fi, err := os.Stat(p)
+	if err != nil {
+		return "", fmt.Errorf("gitproto: failed to read %s: %w", p, err)
+	}
+	if !fi.Mode().IsRegular() {
+		return "", fmt.Errorf("gitproto: %s is not a regular file", p)
+	}
+	if fi.Size() > 4096 {
+		return "", fmt.Errorf("gitproto: %s is larger than 4096 bytes", p)
+	}
+	f, err := os.Open(p)
+	if err != nil {
+		return "", fmt.Errorf("gitproto: failed to read %s: %w", p, err)
+	}
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, 4097))
+	if err != nil {
+		return "", fmt.Errorf("gitproto: failed to read %s: %w", p, err)
+	}
+	c := strings.TrimRight(string(b), "\r\n")
+	if len(b) == 0 || len(b) > 4096 {
+		return "", fmt.Errorf("gitproto: failed to read %s: empty or too large", p)
+	}
+	if !filepath.IsAbs(c) {
+		c = gitdir + "/" + c
+	}
+	r, err := realPath(c)
+	if err != nil {
+		return "", fmt.Errorf("gitproto: %s names %q: %w", p, c, err)
+	}
+	return r, nil
+}
+
+// validateHeadRef is setup.c validate_headref (350-400): HEAD is a symlink to
+// "refs/...", or a file holding "ref:" and a name under refs/, or an object
+// name in hex.
+func validateHeadRef(path string) error {
+	fi, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		t, err := os.Readlink(path)
+		if err != nil {
+			return err
+		}
+		if strings.HasPrefix(t, "refs/") {
+			return nil
+		}
+		return errors.New("HEAD is a symlink outside refs/")
+	}
+	if !fi.Mode().IsRegular() {
+		return errors.New("HEAD is not a regular file")
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	buf := make([]byte, 255)
+	n, err := io.ReadFull(f, buf)
+	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+		return err
+	}
+	s := string(buf[:n])
+	if rest, ok := strings.CutPrefix(s, "ref:"); ok {
+		if strings.HasPrefix(strings.TrimLeft(rest, " \t\n\v\f\r"), "refs/") {
+			return nil
+		}
+	}
+	for _, l := range []int{40, 64} {
+		if len(s) >= l && isHex(s[:l]) {
+			return nil
+		}
+	}
+	return errors.New("HEAD is neither a ref nor an object name")
+}
+
+func isHex(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F') {
+			return false
+		}
+	}
+	return true
 }
 
 // checkAlternates walks the alternates chain as git does (each line of
@@ -399,8 +510,12 @@ func (g *GitRepo) objectsDir() string {
 // of more than maxAlternatesDirs directories. A missing file is the normal case.
 // A file swapped for a FIFO after this check is not caught.
 func (g *GitRepo) checkAlternates() error {
+	od, err := g.objectsDir()
+	if err != nil {
+		return err
+	}
 	seen := map[string]bool{}
-	return checkAlternatesAt(g.objectsDir(), 0, seen)
+	return checkAlternatesAt(od, 0, seen)
 }
 
 // alternatesExamineHook, when set (tests only), is called once per object

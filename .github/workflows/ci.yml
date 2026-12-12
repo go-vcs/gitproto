@@ -54,6 +54,26 @@ jobs:
       - run: go vet ./...
       - run: go test -count=1 ./...
 
+  # Files that no runner above compiles: repo/nohops_other.go, repo/owner_other.go
+  # (//go:build !unix && !windows) and gitproc_other.go. plan9 is the target that
+  # selects them; vet type-checks them and the tests. The tests tagged unix run
+  # on ubuntu and macos only: they need fork, process groups, mkfifo and mode-000
+  # files, which Windows and plan9 do not have, so there is nothing to run
+  # there. (js and wasip1 are not listed: odb uses syscall.O_NONBLOCK, which
+  # neither defines.)
+  cross:
+    name: vet (plan9/amd64)
+    runs-on: ubuntu-latest
+    env:
+      GOOS: plan9
+      GOARCH: amd64
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with: { go-version-file: go.mod, check-latest: true, cache: true }
+      - run: go vet ./...
+      - run: go build ./...
+
   race:
     name: race detector
     runs-on: ubuntu-latest
