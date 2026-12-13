@@ -523,9 +523,10 @@ outside `refs/heads/` are peeled with one `cat-file --batch-check` (a loose
 file does not say whether it names a tag); git refuses to write a non-commit
 under `refs/heads/`, so those are taken as commits. Bounds, refused with an
 error: packed-refs 256 MiB, 8 KiB per line or loose file, 64 directory levels
-under `refs/`, and one budget of 1,048,576 (2^20) units for the whole loose-ref walk
-(every ref, directory, lock file and non-regular entry spends one; more is
-refused). `FuzzParsePackedRefs` covers the parser.
+under `refs/`, a million (2^20) refs, loose and packed together, and a separate
+budget of 2^20 for the whole loose-ref walk, spent by every entry that does not
+become a ref (directory, lock file, FIFO, socket, device, symlink).
+`FuzzParsePackedRefs` covers the parser.
 
 Opened and used for the pack reader (git-scm.com, read 2026-11-28):
 `gitformat-pack` — entry header, OFS/REF delta encodings, delta instructions
