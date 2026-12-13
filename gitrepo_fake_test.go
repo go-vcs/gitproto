@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -222,8 +223,9 @@ func TestGitRepoNeverRunsGitForNothing(t *testing.T) {
 		t.Fatalf("missing git binary: %v", err)
 	}
 	// The start failure itself, not the "not started" error a Wait would give.
-	if !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("missing git binary: %v, want the start error (ErrNotExist)", err)
+	// (Windows reports it as exec.ErrNotFound, unix as ErrNotExist.)
+	if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, exec.ErrNotFound) {
+		t.Fatalf("missing git binary: %v, want the start error (not found)", err)
 	}
 }
 
