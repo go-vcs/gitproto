@@ -78,7 +78,8 @@ func openDir(root *os.Root, name, what string) (*os.File, fs.FileInfo, error) {
 }
 
 // openBelow is the ONE way this package opens a path beneath the objects
-// root: never blocking (O_NONBLOCK), the kind checked on the name and again on
+// root: never blocking (internal/nonblock.Flag, O_NONBLOCK wherever the
+// platform has one), the kind checked on the name and again on
 // the opened descriptor, and the two must be the same file. A call site that
 // opened by hand would be one more place a FIFO could hang the store.
 func openBelow(root *os.Root, name, what string, dir bool) (*os.File, fs.FileInfo, error) {

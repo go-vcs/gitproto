@@ -428,13 +428,16 @@ var (
 	errTooLarge   = errors.New("file too large")
 )
 
-// openFn opens without blocking (openNonblock on unix): opening a FIFO with no
-// writer would otherwise hang on the open itself.
+// openFn opens without blocking (openNonblock, with internal/nonblock.Flag,
+// on every platform that has O_NONBLOCK): opening a FIFO with no writer would
+// otherwise hang on the open itself.
 var openFn = openNonblock
 
 // openRegular opens p and checks the HANDLE (fstat), not the path: a path
 // checked by Stat and swapped for a FIFO before the open cannot hang us, since
-// the open does not block, and what was opened is what is judged.
+// the open does not block, and what was opened is what is judged. On wasip1,
+// where internal/nonblock.Flag is zero, a FIFO at p blocks the open (see
+// internal/nonblock/other.go).
 func openRegular(p string, max int64) (*os.File, error) {
 	f, err := openFn(p)
 	if err != nil {
