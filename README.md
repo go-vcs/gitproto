@@ -488,13 +488,32 @@ an empty, unreadable, oversized or non-regular `commondir` (a FIFO, which git
 would block on) is refused; a relative `commondir` is taken against `Dir` and
 resolved through symbolic links, as git's realpath does.
 
-Every `git` the package starts gets `GIT_NO_LAZY_FETCH=1`, which git 2.45 and
-later honour (`git(1)`, Environment Variables), and `GIT_ALLOW_PROTOCOL=none`,
-which git has long honoured (the test runs on the CI's git, not on an old
-one): a promisor remote named in the configuration cannot
-make a listing run the command it configures, even on a git older than 2.45
-that ignores the first variable. On such a git, a command that needs an absent
-object fails instead of fetching it.
+Before it starts any `git`, the package reads the repository's configuration
+(`config` of the common directory, `config.worktree` of the git directory and
+of the common directory) and refuses, with a `*ConfigError` matching
+`ErrConfigRefused`, one that has `remote.<name>.vcs`, `remote.<name>.promisor`,
+`remote.<name>.partialclonefilter` (git makes a promisor remote from this key
+alone), `core.partialclonefilter`, or `extensions.partialclone` (section and
+key case-insensitive, the subsection exact), an `include` or `includeIf`
+directive (not followed), or a file it cannot read, parse or hold under
+16 MiB. From v0.12.0, repositories that use include/includeIf, a promisor
+remote or a partial clone are therefore refused with `ErrConfigRefused`. This
+is the layer that holds on every git: before git 2.45 a config that names a
+helper through `remote.<name>.vcs` makes git start that helper as a
+sub-command, and nothing in the environment prevents it.
+
+The check reads the configuration before git does, so a repository changed
+between the two reads is outside the guarantee; the window is inherent to
+checking first. `GIT_NO_LAZY_FETCH` and `GIT_ALLOW_PROTOCOL`, below, remain as
+defence in depth.
+
+Every `git` the package starts also gets, as defence in depth,
+`GIT_NO_LAZY_FETCH=1`, which git 2.45 and later honour (`git(1)`, Environment
+Variables), and `GIT_ALLOW_PROTOCOL=-`. The second covers the `<scheme>::` URL
+route only: git matches each allow-list entry against a transport name, so the
+value is `-`, not `none` (`none::x` would run `git-remote-none`) and not empty
+(`::x` selects the empty name). It does not constrain a helper that
+`remote.<name>.vcs` names, which is why the configuration check comes first.
 
 ## Benchmark
 

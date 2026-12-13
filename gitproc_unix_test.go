@@ -4,12 +4,15 @@ package gitproto_test
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
+
+	"golang.org/x/sys/unix"
 	"testing"
 	"time"
 
@@ -36,7 +39,7 @@ func within(t *testing.T, d time.Duration, what string, f func() error) error {
 func TestPeelProcessIsBoundedByGitTimeout(t *testing.T) {
 	f := newFixture(t)
 	git(t, f.Bare, "update-ref", "refs/tags/loosetag", f.Tag) // an annotated tag, loose
-	if err := syscall.Mkfifo(filepath.Join(f.Bare, "objects", "info", "alternates"), 0o644); err != nil {
+	if err := unix.Mkfifo(filepath.Join(f.Bare, "objects", "info", "alternates"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	r, err := repo.Open(f.Bare, repo.Options{})
@@ -130,7 +133,14 @@ func TestNoLazyFetchDuringListing(t *testing.T) {
 	}
 
 	g := &gitproto.GitRepo{Dir: f.Bare, NoNativeRefs: true, GitTimeout: 20 * time.Second}
-	_, _ = g.Refs(context.Background())
+	// The configuration check refuses this repository before git starts; CommonCommits
+	// reaches it without the goroutine Refs uses, so a missing refusal fails here
+	// by assertion rather than by crashing the test binary.
+	var err error
+	noPanic(t, "CommonCommits", func() { _, err = g.CommonCommits(context.Background(), []string{oneID}) })
+	if !errors.Is(err, gitproto.ErrConfigRefused) {
+		t.Errorf("CommonCommits: %v, want ErrConfigRefused", err)
+	}
 	if _, err := os.Stat(marker); err == nil {
 		t.Error("the listing ran the command the config names")
 	}
@@ -143,7 +153,7 @@ func TestSharedFIFODoesNotHideWorktreeDirectory(t *testing.T) {
 	wtPath := filepath.Join(t.TempDir(), "wt")
 	git(t, f.Work, "worktree", "add", "-q", "-b", "wtbranch", wtPath, "topic")
 	git(t, wtPath, "update-ref", "refs/bisect/bad", f.Main)
-	if err := syscall.Mkfifo(filepath.Join(f.Work, ".git", "refs", "bisect"), 0o644); err != nil {
+	if err := unix.Mkfifo(filepath.Join(f.Work, ".git", "refs", "bisect"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	r, err := repo.Open(git(t, wtPath, "rev-parse", "--absolute-git-dir"), repo.Options{})

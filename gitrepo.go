@@ -73,7 +73,13 @@ func NewGitRepo(r *repo.Repository) *GitRepo {
 	return &GitRepo{Dir: r.GitDir, Repo: r}
 }
 
-func (g *GitRepo) cmd(ctx context.Context, args ...string) *exec.Cmd {
+// cmd builds a git command, or refuses: no git process is prepared for a
+// repository whose configuration names a promisor remote, a partial clone or a
+// remote helper (see checkConfig), whatever the git's version.
+func (g *GitRepo) cmd(ctx context.Context, args ...string) (*exec.Cmd, error) {
+	if err := g.checkConfig(); err != nil {
+		return nil, err
+	}
 	bin := g.Git
 	if bin == "" {
 		bin = "git"
@@ -85,15 +91,17 @@ func (g *GitRepo) cmd(ctx context.Context, args ...string) *exec.Cmd {
 		"GIT_CONFIG_GLOBAL=" + os.DevNull,
 		"GIT_TERMINAL_PROMPT=0",
 		"GIT_NO_REPLACE_OBJECTS=1",
-		// A config naming a promisor remote must not make a listing run the
-		// command it configures to fetch an absent object.
+		// Defence in depth only; the primary layer is checkConfig, which refuses
+		// a repository whose config names a promisor remote, a partial clone or a
+		// remote helper before git starts, on any git version.
+		// GIT_NO_LAZY_FETCH is read by git 2.45 and later only.
 		"GIT_NO_LAZY_FETCH=1",
-		// GIT_NO_LAZY_FETCH is read by git 2.45 and later only; an older git
-		// ignores it. No transport is allowed either, so a lazy fetch on such a
-		// git has nothing to connect through and the command a promisor remote
-		// names is never run. (Git never starts a transport for the commands
-		// used here.)
-		"GIT_ALLOW_PROTOCOL=none",
+		// GIT_ALLOW_PROTOCOL restricts the "<scheme>::" URL route only. It does
+		// NOT cover a helper named by remote.<name>.vcs: git takes that name
+		// verbatim from the config and the allow list is an exact match on a
+		// transport name. "-" is used rather than "none" (a helper named none
+		// would be allowed) or "" (one empty name, which "::x" selects).
+		"GIT_ALLOW_PROTOCOL=" + allowNoTransport,
 		"LC_ALL=C",
 	}
 	for _, k := range []string{"PATH", "SYSTEMROOT", "TMPDIR", "TEMP", "TMP"} {
@@ -107,7 +115,7 @@ func (g *GitRepo) cmd(ctx context.Context, args ...string) *exec.Cmd {
 	}
 	c.Env = env
 	ownProcessGroup(c)
-	return c
+	return c, nil
 }
 
 // run executes a git command with stdin and returns stdout; a non-zero exit
@@ -123,7 +131,10 @@ func (g *GitRepo) run(ctx context.Context, stdin string, args ...string) ([]byte
 		ctx, cancel = context.WithTimeout(ctx, d)
 		defer cancel()
 	}
-	c := g.cmd(ctx, args...)
+	c, err := g.cmd(ctx, args...)
+	if err != nil {
+		return nil, err
+	}
 	// Only these short calls give up on pipes a surviving child holds. WritePack
 	// has none: Wait there returns only after every byte reached its writer, so
 	// no write to w happens after WritePack returns.
@@ -407,6 +418,44 @@ func (g *GitRepo) objectsDir() (string, error) {
 	return filepath.Join(common, "objects"), nil
 }
 
+// allowNoTransport is the GIT_ALLOW_PROTOCOL value that allows no transport
+// among those named by a "<scheme>::" URL. It does not constrain a helper
+// named by remote.<name>.vcs (see checkConfig).
+const allowNoTransport = "-"
+
+var (
+	errNotRegular = errors.New("not a regular file")
+	errTooLarge   = errors.New("file too large")
+)
+
+// openFn opens without blocking (openNonblock on unix): opening a FIFO with no
+// writer would otherwise hang on the open itself.
+var openFn = openNonblock
+
+// openRegular opens p and checks the HANDLE (fstat), not the path: a path
+// checked by Stat and swapped for a FIFO before the open cannot hang us, since
+// the open does not block, and what was opened is what is judged.
+func openRegular(p string, max int64) (*os.File, error) {
+	f, err := openFn(p)
+	if err != nil {
+		return nil, err
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		f.Close()
+		return nil, errNotRegular
+	}
+	if fi.Size() > max {
+		f.Close()
+		return nil, errTooLarge
+	}
+	return f, nil
+}
+
 // Seams for the I/O errors that a stat-checked regular file cannot be made to
 // raise in a test.
 var (
@@ -418,8 +467,8 @@ var (
 // readCommonDir is get_common_dir_noenv for a gitdir whose commondir file exists.
 func readCommonDir(gitdir string) (string, error) {
 	p := filepath.Join(gitdir, "commondir")
-	// Stat before Open: opening a FIFO with no writer blocks. A file swapped for
-	// a FIFO after this check is not caught.
+	// Stat first for the precise message; openRegular then re-checks the handle
+	// it opened, so a file swapped for a FIFO after this check cannot block.
 	fi, err := os.Stat(p)
 	if err != nil {
 		return "", fmt.Errorf("gitproto: failed to read %s: %w", p, err)
@@ -430,7 +479,7 @@ func readCommonDir(gitdir string) (string, error) {
 	if fi.Size() > 4096 {
 		return "", fmt.Errorf("gitproto: %s is larger than 4096 bytes", p)
 	}
-	f, err := os.Open(p)
+	f, err := openRegular(p, 4096)
 	if err != nil {
 		return "", fmt.Errorf("gitproto: failed to read %s: %w", p, err)
 	}
@@ -474,7 +523,7 @@ func validateHeadRef(path string) error {
 	if !fi.Mode().IsRegular() {
 		return errors.New("HEAD is not a regular file")
 	}
-	f, err := os.Open(path)
+	f, err := openRegular(path, 1<<62)
 	if err != nil {
 		return err
 	}
@@ -707,7 +756,10 @@ func checkAlternatesAt(objects string, depth int, seen map[string]bool) error {
 	case fi.Size() > maxAlternatesBytes:
 		return fmt.Errorf("gitproto: %s is larger than %d bytes", p, maxAlternatesBytes)
 	}
-	f, err := os.Open(p)
+	f, err := openRegular(p, maxAlternatesBytes)
+	if errors.Is(err, errNotRegular) || errors.Is(err, errTooLarge) {
+		return fmt.Errorf("gitproto: %s: %w", p, err) // swapped after the stat
+	}
 	if err != nil {
 		return nil // unreadable: git warns and continues (read_alternates)
 	}
@@ -767,7 +819,10 @@ func (g *GitRepo) WritePack(ctx context.Context, req PackRequest, w io.Writer) e
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	c := g.cmd(ctx, args...) // killed (whole group, unix) when the caller's ctx ends
+	c, err := g.cmd(ctx, args...) // killed (whole group, unix) when the caller's ctx ends
+	if err != nil {
+		return err
+	}
 	c.Stdin = strings.NewReader(in.String())
 	errb := &boundedBuffer{max: 4096}
 	c.Stderr = errb

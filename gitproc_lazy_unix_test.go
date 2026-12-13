@@ -46,8 +46,36 @@ func TestAllowProtocolNoneStopsLazyFetchWithoutNoLazyFetch(t *testing.T) {
 	if !run() {
 		t.Skip("this git does not lazy-fetch for the listing; nothing to guard")
 	}
-	if run("GIT_ALLOW_PROTOCOL=none") {
-		t.Error("GIT_ALLOW_PROTOCOL=none did not stop the lazy fetch")
+	if run("GIT_ALLOW_PROTOCOL=-") {
+		t.Error("GIT_ALLOW_PROTOCOL=- did not stop the lazy fetch")
+	}
+}
+
+// "none" is itself a helper name: with GIT_ALLOW_PROTOCOL=none, the URL none::x
+// runs git-remote-none. The value GitRepo uses ("-") does not. Both runs use a
+// fake helper on PATH that touches a marker; the first proves the hole exists
+// on this git, the second proves the chosen value closes it.
+func TestAllowProtocolValueNamesNoHelper(t *testing.T) {
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "marker")
+	helper := filepath.Join(dir, "git-remote-none")
+	if err := os.WriteFile(helper, []byte("#!/bin/sh\ntouch "+marker+"\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	run := func(allow string) bool {
+		_ = os.Remove(marker)
+		c := exec.Command("git", "ls-remote", "none::x")
+		c.Env = append(os.Environ(), "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"),
+			"GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_ALLOW_PROTOCOL="+allow)
+		_ = c.Run()
+		_, err := os.Stat(marker)
+		return err == nil
+	}
+	if !run("none") {
+		t.Skip("this git does not run a helper named none under GIT_ALLOW_PROTOCOL=none")
+	}
+	if run("-") {
+		t.Error("GIT_ALLOW_PROTOCOL=- still ran git-remote-none")
 	}
 }
 
@@ -67,7 +95,7 @@ func TestCmdEnvironmentCarriesTheLazyFetchGuards(t *testing.T) {
 		t.Fatal(err)
 	}
 	env := "\n" + string(b)
-	for _, want := range []string{"\nGIT_NO_LAZY_FETCH=1\n", "\nGIT_ALLOW_PROTOCOL=none\n"} {
+	for _, want := range []string{"\nGIT_NO_LAZY_FETCH=1\n", "\nGIT_ALLOW_PROTOCOL=-\n"} {
 		if !strings.Contains(env, want) {
 			t.Errorf("git's environment lacks %q", strings.TrimSpace(want))
 		}

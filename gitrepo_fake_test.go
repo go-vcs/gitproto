@@ -3,7 +3,9 @@ package gitproto_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -212,9 +214,18 @@ func TestGitRepoNeverRunsGitForNothing(t *testing.T) {
 		t.Fatalf("CommonCommits(nil) ran git: %v %v", got, err)
 	}
 	// And a missing binary is the start error itself, not a git failure.
+	// The directory must look like a git directory, or WritePack stops before it
+	// ever starts git and the start error is never reached.
+	missing = fakeGit(t, nil)
+	missing.Git = filepath.Join(t.TempDir(), "no-such-git")
 	err = missing.WritePack(context.Background(), gitproto.PackRequest{Wants: []string{idA}}, &bytes.Buffer{})
 	if err == nil || strings.Contains(err.Error(), "pack-objects") {
 		t.Fatalf("missing git binary: %v", err)
+	}
+	// The start failure itself, not the "not started" error a Wait would give.
+	// (Windows reports it as exec.ErrNotFound, unix as ErrNotExist.)
+	if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, exec.ErrNotFound) {
+		t.Fatalf("missing git binary: %v, want the start error (not found)", err)
 	}
 }
 
