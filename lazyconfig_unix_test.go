@@ -40,6 +40,19 @@ func appendTo(t *testing.T, p, s string) {
 	}
 }
 
+// noPanic runs f and turns a panic into a test failure: a refusal that were
+// missing would hand a nil command on, and that must read as a failed
+// assertion, not as luck.
+func noPanic(t *testing.T, what string, f func()) {
+	t.Helper()
+	defer func() {
+		if r := recover(); r != nil {
+			t.Errorf("%s panicked: %v", what, r)
+		}
+	}()
+	f()
+}
+
 func started(marker string) bool {
 	_, err := os.Stat(marker)
 	return err == nil
@@ -69,7 +82,8 @@ func TestConfigNamingAHelperOrPromisorIsRefusedBeforeGitStarts(t *testing.T) {
 			fake, marker := sentinelGit(t)
 			appendTo(t, filepath.Join(f.Bare, "config"), c.text)
 			g := &gitproto.GitRepo{Dir: f.Bare, Git: fake, NoNativeRefs: true, GitTimeout: 20 * time.Second}
-			_, err := g.Refs(context.Background())
+			var err error
+			noPanic(t, "Refs", func() { _, err = g.Refs(context.Background()) })
 			var ce *gitproto.ConfigError
 			if !errors.Is(err, gitproto.ErrConfigRefused) || !errors.As(err, &ce) {
 				t.Fatalf("Refs: %v, want a *ConfigError matching ErrConfigRefused", err)
@@ -80,9 +94,11 @@ func TestConfigNamingAHelperOrPromisorIsRefusedBeforeGitStarts(t *testing.T) {
 			if started(marker) {
 				t.Error("git was started for a refused repository")
 			}
-			if err := g.WritePack(context.Background(), gitproto.PackRequest{}, io.Discard); !errors.Is(err, gitproto.ErrConfigRefused) {
-				t.Errorf("WritePack: %v, want the same refusal", err)
-			}
+			noPanic(t, "WritePack", func() {
+				if err := g.WritePack(context.Background(), gitproto.PackRequest{}, io.Discard); !errors.Is(err, gitproto.ErrConfigRefused) {
+					t.Errorf("WritePack: %v, want the same refusal", err)
+				}
+			})
 			if started(marker) {
 				t.Error("git was started by WritePack for a refused repository")
 			}
