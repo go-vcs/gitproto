@@ -4,6 +4,7 @@ package gitproto_test
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -132,7 +133,14 @@ func TestNoLazyFetchDuringListing(t *testing.T) {
 	}
 
 	g := &gitproto.GitRepo{Dir: f.Bare, NoNativeRefs: true, GitTimeout: 20 * time.Second}
-	_, _ = g.Refs(context.Background())
+	// The configuration check refuses this repository before git starts; CommonCommits
+	// reaches it without the goroutine Refs uses, so a missing refusal fails here
+	// by assertion rather than by crashing the test binary.
+	var err error
+	noPanic(t, "CommonCommits", func() { _, err = g.CommonCommits(context.Background(), []string{oneID}) })
+	if !errors.Is(err, gitproto.ErrConfigRefused) {
+		t.Errorf("CommonCommits: %v, want ErrConfigRefused", err)
+	}
 	if _, err := os.Stat(marker); err == nil {
 		t.Error("the listing ran the command the config names")
 	}
