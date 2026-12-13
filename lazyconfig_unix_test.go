@@ -53,6 +53,11 @@ func noPanic(t *testing.T, what string, f func()) {
 	f()
 }
 
+// oneID is a well-formed object id; the refusal comes before git could say
+// whether it exists. Refs is not used to reach the refusal: it runs git in a
+// goroutine, where a missing refusal would crash the binary beyond recover.
+const oneID = "0123456789abcdef0123456789abcdef01234567"
+
 func started(marker string) bool {
 	_, err := os.Stat(marker)
 	return err == nil
@@ -83,10 +88,10 @@ func TestConfigNamingAHelperOrPromisorIsRefusedBeforeGitStarts(t *testing.T) {
 			appendTo(t, filepath.Join(f.Bare, "config"), c.text)
 			g := &gitproto.GitRepo{Dir: f.Bare, Git: fake, NoNativeRefs: true, GitTimeout: 20 * time.Second}
 			var err error
-			noPanic(t, "Refs", func() { _, err = g.Refs(context.Background()) })
+			noPanic(t, "CommonCommits", func() { _, err = g.CommonCommits(context.Background(), []string{oneID}) })
 			var ce *gitproto.ConfigError
 			if !errors.Is(err, gitproto.ErrConfigRefused) || !errors.As(err, &ce) {
-				t.Fatalf("Refs: %v, want a *ConfigError matching ErrConfigRefused", err)
+				t.Fatalf("CommonCommits: %v, want a *ConfigError matching ErrConfigRefused", err)
 			}
 			if !strings.EqualFold(ce.Name, c.want) || ce.Line == 0 || filepath.Base(ce.File) != "config" {
 				t.Errorf("ConfigError = %+v, want name %s on a line of config", ce, c.want)
@@ -135,9 +140,9 @@ func TestConfigRefusalCoversWorktreeAndCommonDir(t *testing.T) {
 			write(t, filepath.Join(root, c.file), poison)
 			g := &gitproto.GitRepo{Dir: gitdir, Git: fake, NoNativeRefs: true}
 			var err error
-			noPanic(t, "Refs", func() { _, err = g.Refs(context.Background()) })
+			noPanic(t, "CommonCommits", func() { _, err = g.CommonCommits(context.Background(), []string{oneID}) })
 			if !errors.Is(err, gitproto.ErrConfigRefused) {
-				t.Fatalf("Refs: %v, want ErrConfigRefused", err)
+				t.Fatalf("CommonCommits: %v, want ErrConfigRefused", err)
 			}
 			if started(marker) {
 				t.Error("git was started")
@@ -160,7 +165,7 @@ func TestBenignConfigRunsAndUnreadableIsRefused(t *testing.T) {
 	_ = os.Remove(marker)
 	appendTo(t, filepath.Join(f.Bare, "config"), "[broken\n")
 	var err error
-	noPanic(t, "Refs", func() { _, err = g.Refs(context.Background()) })
+	noPanic(t, "CommonCommits", func() { _, err = g.CommonCommits(context.Background(), []string{oneID}) })
 	if !errors.Is(err, gitproto.ErrConfigRefused) {
 		t.Fatalf("unparseable config: %v, want ErrConfigRefused", err)
 	}
