@@ -38,7 +38,7 @@ func serveFrom(ctx context.Context, dir, tenantDir string) (*gitproto.Server, er
 		return nil, err
 	}
 	defer st.Close()
-	fmt.Println(len(refs), "refs")
+	_ = refs // a real server would log or cache them
 	return &gitproto.Server{Repo: gr}, nil
 }
 
@@ -96,9 +96,19 @@ func Example() {
 		fmt.Println(err)
 		return
 	}
+	// The example has no *testing.T to set the environment through, so it
+	// empties PATH itself, as TestNoGitBinary does: a git process cannot start.
+	oldPath, hadPath := os.LookupEnv("PATH")
+	os.Setenv("PATH", "")
+	defer func() {
+		if hadPath {
+			os.Setenv("PATH", oldPath)
+		} else {
+			os.Unsetenv("PATH")
+		}
+	}()
 	srv, err := serveFrom(context.Background(), filepath.Join(tmp, "sub"), tmp)
 	fmt.Println(srv != nil, err)
 	// Output:
-	// 1 refs
 	// true <nil>
 }

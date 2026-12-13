@@ -400,7 +400,7 @@ func serveFrom(ctx context.Context, dir, tenantDir string) (*gitproto.Server, er
 		return nil, err
 	}
 	defer st.Close()
-	fmt.Println(len(refs), "refs")
+	_ = refs // a real server would log or cache them
 	return &gitproto.Server{Repo: gr}, nil
 }
 ```
@@ -467,7 +467,15 @@ worktree is read without `git` and a ref swapped for a FIFO is refused at once
 opens `Dir`. When a repository must fall back to `git` (reftable, an unparsed
 config, see above), the short processes are bounded by `GitRepo.GitTimeout`
 (`DefaultGitTimeout`, 30 s; negative means no bound; the process group is
-killed on the deadline on unix); `pack-objects` is not. `ConfigBeyondReader(err)`
+killed on the deadline on unix); `pack-objects` is not, but `WritePack` checks
+the alternates chain before spawning it, as git's `parse_alternates` reads it
+(`odb/source-files.c`): it refuses an `info/alternates` that exists and is not
+a regular file at any level (a symlink to a regular file is fine), one over
+64 KiB, a read error, and a chain of more than 1024 object directories. Each
+entry is realpath'd and unquoted like `unquote_c_style` and cut at the first
+NUL; an entry that does not resolve to a directory, or an unopenable file, is
+skipped; entries nested deeper than 5 levels are ignored.
+`ConfigBeyondReader(err)`
 tells a config the reader cannot take from any other `Open` failure.
 `gitproto-upload-pack` opens the repository once and takes `--git-timeout`
 (0: 30 s, negative: none).
@@ -530,8 +538,11 @@ oddly named ref: all go to `git for-each-ref`, never guessed at. Loose refs
 outside `refs/heads/` are peeled with one `cat-file --batch-check` (a loose
 file does not say whether it names a tag); git refuses to write a non-commit
 under `refs/heads/`, so those are taken as commits. Bounds, refused with an
-error: packed-refs 256 MiB, 8 KiB per line or loose file, a million refs, 64
-directory levels under `refs/`. `FuzzParsePackedRefs` covers the parser.
+error: packed-refs 256 MiB, 8 KiB per line or loose file, 64 directory levels
+under `refs/`, a million (2^20) refs, loose and packed together, and a separate
+budget of 2^20 for the whole loose-ref walk, spent by every entry that does not
+become a ref (directory, lock file, FIFO, socket, device, symlink).
+`FuzzParsePackedRefs` covers the parser.
 
 Opened and used for the pack reader (git-scm.com, read 2026-11-28):
 `gitformat-pack` — entry header, OFS/REF delta encodings, delta instructions

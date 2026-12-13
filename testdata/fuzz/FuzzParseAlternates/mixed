@@ -1,0 +1,2 @@
+go test fuzz v1
+string("# c\n../other\n\"\\x41\"\n/abs/dir\n")
