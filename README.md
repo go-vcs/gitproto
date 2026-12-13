@@ -491,13 +491,21 @@ resolved through symbolic links, as git's realpath does.
 Before it starts any `git`, the package reads the repository's configuration
 (`config` of the common directory, `config.worktree` of the git directory and
 of the common directory) and refuses, with a `*ConfigError` matching
-`ErrConfigRefused`, one that has `remote.<name>.vcs`, `remote.<name>.promisor`
-or `extensions.partialClone` (section and key case-insensitive, the
-subsection exact), an `include` or `includeIf` directive (not followed), or a
-file it cannot read, parse or hold under 16 MiB. This is the layer that holds
-on every git: before git 2.45 a config that names a helper through
-`remote.<name>.vcs` makes git start that helper as a sub-command, and nothing
-in the environment prevents it.
+`ErrConfigRefused`, one that has `remote.<name>.vcs`, `remote.<name>.promisor`,
+`remote.<name>.partialclonefilter` (git makes a promisor remote from this key
+alone), `core.partialclonefilter`, or `extensions.partialclone` (section and
+key case-insensitive, the subsection exact), an `include` or `includeIf`
+directive (not followed), or a file it cannot read, parse or hold under
+16 MiB. From v0.12.0, repositories that use include/includeIf, a promisor
+remote or a partial clone are therefore refused with `ErrConfigRefused`. This
+is the layer that holds on every git: before git 2.45 a config that names a
+helper through `remote.<name>.vcs` makes git start that helper as a
+sub-command, and nothing in the environment prevents it.
+
+The check reads the configuration before git does, so a repository changed
+between the two reads is outside the guarantee; the window is inherent to
+checking first. `GIT_NO_LAZY_FETCH` and `GIT_ALLOW_PROTOCOL`, below, remain as
+defence in depth.
 
 Every `git` the package starts also gets, as defence in depth,
 `GIT_NO_LAZY_FETCH=1`, which git 2.45 and later honour (`git(1)`, Environment

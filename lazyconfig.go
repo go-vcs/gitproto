@@ -52,8 +52,9 @@ func (e *ConfigError) Unwrap() []error {
 var maxScanConfigBytes int64 = 16 << 20
 
 // checkConfig refuses, before any git process is started, a repository whose
-// configuration names a promisor remote (remote.<name>.promisor), a partial
-// clone (extensions.partialClone) or a remote helper (remote.<name>.vcs).
+// configuration names a promisor remote (remote.<name>.promisor or
+// remote.<name>.partialclonefilter), a partial clone (extensions.partialclone,
+// core.partialclonefilter) or a remote helper (remote.<name>.vcs).
 //
 // This is the primary layer, and it holds on every git version. Before git 2.45
 // GIT_NO_LAZY_FETCH is not read, and GIT_ALLOW_PROTOCOL does not constrain a
@@ -67,7 +68,12 @@ var maxScanConfigBytes int64 = 16 << 20
 // subsection exactly, as git does. An include or includeIf directive is not
 // followed, so a file holding one is refused rather than trusted. A file that
 // is missing is skipped; one that cannot be read, is not a regular file, is
-// over 1 MiB or does not parse is refused.
+// over maxScanConfigBytes (16 MiB) or does not parse is refused.
+//
+// The check reads the configuration before git does: a repository rewritten
+// between the two reads is outside what it guarantees (the window is one
+// process start); GIT_NO_LAZY_FETCH and GIT_ALLOW_PROTOCOL stay as defence in
+// depth.
 func (g *GitRepo) checkConfig() error {
 	gitdir, common := g.Dir, g.Dir
 	if g.Repo != nil {
@@ -125,12 +131,35 @@ func scanConfig(p string) error {
 		in := cfg.Includes[0]
 		return &ConfigError{File: p, Line: in.Line, Name: in.Name(), Reason: "include directives are not followed"}
 	}
+	// Every key below is one git reads to make a repository a promisor or a
+	// partial clone (read at the tags named, in the git source tree):
+	//
+	//	extensions.partialclone         v2.20.0 setup.c:436, v2.44.0 setup.c:560
+	//	                                (names the promisor remote; sha1-file.c:1312 at
+	//	                                v2.20.0 fetches a missing object from it)
+	//	remote.<name>.promisor          v2.24.0 promisor-remote.c:117, v2.44.0 :115
+	//	remote.<name>.partialclonefilter v2.24.0 promisor-remote.c:131, v2.27.0 :128,
+	//	                                v2.36.0 :123, v2.44.0 :129 (creates the
+	//	                                promisor remote by itself, without promisor)
+	//	core.partialclonefilter         v2.20.0 config.c:1347, v2.24.0
+	//	                                promisor-remote.c:110, v2.27.0 :107; no longer
+	//	                                read at v2.36.0
+	//
+	// core.partialclonefilter only sets a default filter and does not by itself
+	// make a promisor remote; it is refused all the same, as one of the keys that
+	// mark a partial clone. remote.<name>.vcs is the other route, a helper git
+	// starts by name. The v2.20.0 messages that say "core.partialClone"
+	// (builtin/fetch.c:1481) are text: the key git reads is extensions.partialclone.
 	for _, e := range cfg.Entries {
 		switch {
 		case e.Section == "remote" && e.HasSubsection && e.Key == "vcs":
 			return &ConfigError{File: p, Line: e.Line, Name: e.Name(), Reason: "a remote helper is named"}
 		case e.Section == "remote" && e.HasSubsection && e.Key == "promisor":
 			return &ConfigError{File: p, Line: e.Line, Name: e.Name(), Reason: "a promisor remote is named"}
+		case e.Section == "remote" && e.HasSubsection && e.Key == "partialclonefilter":
+			return &ConfigError{File: p, Line: e.Line, Name: e.Name(), Reason: "a partial clone filter names a promisor remote"}
+		case e.Section == "core" && !e.HasSubsection && e.Key == "partialclonefilter":
+			return &ConfigError{File: p, Line: e.Line, Name: e.Name(), Reason: "a partial clone filter is configured"}
 		case e.Section == "extensions" && !e.HasSubsection && e.Key == "partialclone":
 			return &ConfigError{File: p, Line: e.Line, Name: e.Name(), Reason: "a partial clone is configured"}
 		}
