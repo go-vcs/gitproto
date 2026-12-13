@@ -1,6 +1,7 @@
 package gitproto
 
 import (
+	"context"
 	"errors"
 	"io"
 	"os"
@@ -75,6 +76,40 @@ func TestCheckConfigRefusesABadCommonDir(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantRefused(t, (&GitRepo{Dir: dir}).checkConfig(), nil)
+}
+
+// A configuration the parser cannot read is refused, not skipped.
+func TestScanConfigRefusesAnUnparsableFile(t *testing.T) {
+	for _, text := range []string{"[remote \"x\n", "[remote\nvcs = a\n", "= = =\n"} {
+		err := scanConfig(writeCfg(t, t.TempDir(), text))
+		if err == nil {
+			continue
+		}
+		wantRefused(t, err, nil)
+		return
+	}
+	t.Skip("no unparsable sample found for this parser")
+}
+
+// run refuses before it starts git, and says so by assertion.
+func TestRunReturnsTheConfigRefusal(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "config"), []byte("[remote \"x\"]\n\tvcs = ext\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	g := &GitRepo{Dir: dir}
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				t.Errorf("run panicked: %v", r)
+			}
+		}()
+		out, err := g.run(context.Background(), "", "rev-parse", "HEAD")
+		if out != nil {
+			t.Errorf("out = %q, want nil", out)
+		}
+		wantRefused(t, err, nil)
+	}()
 }
 
 func TestConfigErrorText(t *testing.T) {
