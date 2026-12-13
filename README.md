@@ -489,9 +489,12 @@ would block on) is refused; a relative `commondir` is taken against `Dir` and
 resolved through symbolic links, as git's realpath does.
 
 Every `git` the package starts gets `GIT_NO_LAZY_FETCH=1`, which git 2.45 and
-later honour (`git(1)`, Environment Variables), and `GIT_ALLOW_PROTOCOL=none`,
+later honour (`git(1)`, Environment Variables), and `GIT_ALLOW_PROTOCOL=-`,
 which git has long honoured (the test runs on the CI's git, not on an old
-one): a promisor remote named in the configuration cannot
+one). The value is `-`, not `none`: git matches each entry against the
+transport name, so `none` would allow a helper named `none` (`none::x` runs
+`git-remote-none`), and an empty value would allow the empty name (`::x`);
+a URL scheme starts with a letter, so `-` names nothing. A promisor remote named in the configuration cannot
 make a listing run the command it configures, even on a git older than 2.45
 that ignores the first variable. On such a git, a command that needs an absent
 object fails instead of fetching it.

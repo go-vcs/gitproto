@@ -93,7 +93,12 @@ func (g *GitRepo) cmd(ctx context.Context, args ...string) *exec.Cmd {
 		// git has nothing to connect through and the command a promisor remote
 		// names is never run. (Git never starts a transport for the commands
 		// used here.)
-		"GIT_ALLOW_PROTOCOL=none",
+		// The list is "-", not "none": git compares each entry with the
+		// transport name (transport.c is_transport_allowed), so "none" would
+		// allow a helper named none, git-remote-none, for a URL "none::x". A
+		// URL scheme starts with a letter, so "-" names no helper. An empty
+		// value is NOT safe: it splits to one empty name, which "::x" selects.
+		"GIT_ALLOW_PROTOCOL=" + allowNoTransport,
 		"LC_ALL=C",
 	}
 	for _, k := range []string{"PATH", "SYSTEMROOT", "TMPDIR", "TEMP", "TMP"} {
@@ -407,6 +412,42 @@ func (g *GitRepo) objectsDir() (string, error) {
 	return filepath.Join(common, "objects"), nil
 }
 
+// allowNoTransport is the GIT_ALLOW_PROTOCOL value that allows no transport.
+const allowNoTransport = "-"
+
+var (
+	errNotRegular = errors.New("not a regular file")
+	errTooLarge   = errors.New("file too large")
+)
+
+// openFn opens without blocking (openNonblock on unix): opening a FIFO with no
+// writer would otherwise hang on the open itself.
+var openFn = openNonblock
+
+// openRegular opens p and checks the HANDLE (fstat), not the path: a path
+// checked by Stat and swapped for a FIFO before the open cannot hang us, since
+// the open does not block, and what was opened is what is judged.
+func openRegular(p string, max int64) (*os.File, error) {
+	f, err := openFn(p)
+	if err != nil {
+		return nil, err
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		f.Close()
+		return nil, errNotRegular
+	}
+	if fi.Size() > max {
+		f.Close()
+		return nil, errTooLarge
+	}
+	return f, nil
+}
+
 // Seams for the I/O errors that a stat-checked regular file cannot be made to
 // raise in a test.
 var (
@@ -418,8 +459,8 @@ var (
 // readCommonDir is get_common_dir_noenv for a gitdir whose commondir file exists.
 func readCommonDir(gitdir string) (string, error) {
 	p := filepath.Join(gitdir, "commondir")
-	// Stat before Open: opening a FIFO with no writer blocks. A file swapped for
-	// a FIFO after this check is not caught.
+	// Stat first for the precise message; openRegular then re-checks the handle
+	// it opened, so a file swapped for a FIFO after this check cannot block.
 	fi, err := os.Stat(p)
 	if err != nil {
 		return "", fmt.Errorf("gitproto: failed to read %s: %w", p, err)
@@ -430,7 +471,7 @@ func readCommonDir(gitdir string) (string, error) {
 	if fi.Size() > 4096 {
 		return "", fmt.Errorf("gitproto: %s is larger than 4096 bytes", p)
 	}
-	f, err := os.Open(p)
+	f, err := openRegular(p, 4096)
 	if err != nil {
 		return "", fmt.Errorf("gitproto: failed to read %s: %w", p, err)
 	}
@@ -474,7 +515,7 @@ func validateHeadRef(path string) error {
 	if !fi.Mode().IsRegular() {
 		return errors.New("HEAD is not a regular file")
 	}
-	f, err := os.Open(path)
+	f, err := openRegular(path, 1<<62)
 	if err != nil {
 		return err
 	}
@@ -707,7 +748,10 @@ func checkAlternatesAt(objects string, depth int, seen map[string]bool) error {
 	case fi.Size() > maxAlternatesBytes:
 		return fmt.Errorf("gitproto: %s is larger than %d bytes", p, maxAlternatesBytes)
 	}
-	f, err := os.Open(p)
+	f, err := openRegular(p, maxAlternatesBytes)
+	if errors.Is(err, errNotRegular) || errors.Is(err, errTooLarge) {
+		return fmt.Errorf("gitproto: %s: %w", p, err) // swapped after the stat
+	}
 	if err != nil {
 		return nil // unreadable: git warns and continues (read_alternates)
 	}
