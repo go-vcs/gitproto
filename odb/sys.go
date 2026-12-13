@@ -4,7 +4,8 @@ import (
 	"io"
 	"io/fs"
 	"os"
-	"syscall"
+
+	"github.com/go-vcs/gitproto/internal/nonblock"
 )
 
 // sys holds the file-system calls whose failure a test cannot provoke by
@@ -32,7 +33,7 @@ var sys = struct {
 	// O_NONBLOCK: opening a FIFO for reading returns at once instead of
 	// waiting for a writer; the caller's fstat then refuses it.
 	open: func(root *os.Root, name string) (*os.File, error) {
-		return root.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+		return root.OpenFile(name, os.O_RDONLY|nonblock.Flag, 0)
 	},
 	stat:   func(f *os.File) (fs.FileInfo, error) { return f.Stat() },
 	readAt: func(f *os.File, b []byte, off int64) (int, error) { return f.ReadAt(b, off) },

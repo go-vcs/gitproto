@@ -6,9 +6,10 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/go-vcs/gitproto/packfile"
 )
@@ -45,7 +46,7 @@ func openIn(t *testing.T, d string, o Options) error {
 func TestHostileFiles(t *testing.T) {
 	mkfifo := func(p string) {
 		os.Remove(p)
-		if err := syscall.Mkfifo(p, 0o644); err != nil {
+		if err := unix.Mkfifo(p, 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}

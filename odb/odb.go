@@ -57,9 +57,9 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
+	"github.com/go-vcs/gitproto/internal/nonblock"
 	"github.com/go-vcs/gitproto/packfile"
 )
 
@@ -340,7 +340,7 @@ func readSmall(f *os.File, name string) ([]byte, error) {
 // directory. A symlink is followed, as git does, but the file must be regular
 // and is opened without waiting on a FIFO.
 func readConfig(path string) ([]byte, error) {
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	f, err := os.OpenFile(path, os.O_RDONLY|nonblock.Flag, 0)
 	if err != nil {
 		return nil, err
 	}

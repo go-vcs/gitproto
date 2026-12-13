@@ -177,6 +177,41 @@ func TestNativeRefsCountBounds(t *testing.T) {
 	if _, err := native(t, layout(t, mixed)); err != nil {
 		t.Errorf("merge count at the bound: %v", err)
 	}
+
+	// Loose walk across directories: no directory lists more than two
+	// entries and the walk charges two directories (refs/heads, refs/heads/x),
+	// so neither ReadDir's limit nor the walk budget refuses; only the count
+	// of loose refs does. All under refs/heads/, so no ref needs git to peel.
+	spread := map[string]string{
+		"refs/heads/a":   oidA + "\n",
+		"refs/heads/x/b": oidA + "\n",
+		"refs/heads/x/c": oidA + "\n",
+	}
+	maxRefCount = 2
+	if _, err := native(t, layout(t, spread)); !errors.As(err, &eb) {
+		t.Errorf("loose count across directories: %v", err)
+	}
+	maxRefCount = 3
+	if _, err := native(t, layout(t, spread)); err != nil {
+		t.Errorf("loose count across directories at the bound: %v", err)
+	}
+}
+
+func TestParseRefContentRefusesTargetsOutsideRefs(t *testing.T) {
+	for _, in := range []string{
+		"ref: HEAD\n",
+		"ref: heads/main\n",
+		"ref: refs/heads/a..b\n",
+		"ref: refs/heads/a.lock\n",
+		"ref: \n",
+	} {
+		if target, id, err := parseRefContent([]byte(in)); !errors.Is(err, errUnsupported) {
+			t.Errorf("parseRefContent(%q) = %q, %q, %v; want errUnsupported", in, target, id, err)
+		}
+	}
+	if target, _, err := parseRefContent([]byte("ref: refs/heads/main\n")); err != nil || target != "refs/heads/main" {
+		t.Errorf("valid symref: %q, %v", target, err)
+	}
 }
 
 func TestHeadBound(t *testing.T) {

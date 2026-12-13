@@ -59,14 +59,23 @@ jobs:
   # selects them; vet type-checks them and the tests. The tests tagged unix run
   # on ubuntu and macos only: they need fork, process groups, mkfifo and mode-000
   # files, which Windows and plan9 do not have, so there is nothing to run
-  # there. (js and wasip1 are not listed: odb uses syscall.O_NONBLOCK, which
-  # neither defines.)
+  # there. O_NONBLOCK comes from internal/nonblock (zero where undefined), so
+  # wasip1 compiles too; aix and solaris are `unix` targets without
+  # syscall.Mkfifo, which the tests take from x/sys/unix.
   cross:
-    name: vet (plan9/amd64)
+    name: vet (${{ matrix.goos }}/${{ matrix.goarch }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { goos: plan9, goarch: amd64 }
+          - { goos: wasip1, goarch: wasm }
+          - { goos: aix, goarch: ppc64 }
+          - { goos: solaris, goarch: amd64 }
     env:
-      GOOS: plan9
-      GOARCH: amd64
+      GOOS: ${{ matrix.goos }}
+      GOARCH: ${{ matrix.goarch }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
