@@ -428,8 +428,9 @@ var (
 	errTooLarge   = errors.New("file too large")
 )
 
-// openFn opens without blocking (openNonblock on unix): opening a FIFO with no
-// writer would otherwise hang on the open itself.
+// openFn opens without blocking (openNonblock, with internal/nonblock.Flag,
+// on every platform that has O_NONBLOCK): opening a FIFO with no writer would
+// otherwise hang on the open itself.
 var openFn = openNonblock
 
 // openRegular opens p and checks the HANDLE (fstat), not the path: a path
