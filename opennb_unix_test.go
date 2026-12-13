@@ -80,6 +80,25 @@ func TestOpenRegularRefusesLargeFile(t *testing.T) {
 	f.Close()
 }
 
+// A handle whose fstat fails is refused with that error, not judged regular.
+func TestOpenRegularFstatFailure(t *testing.T) {
+	openFn = func(p string) (*os.File, error) {
+		f, err := openNonblock(p)
+		if err == nil {
+			f.Close()
+		}
+		return f, err
+	}
+	t.Cleanup(func() { openFn = openNonblock })
+	f, err := openRegular(bigFile(t, 1), 4096)
+	if f != nil {
+		t.Fatal("a handle that cannot be stat'ed was returned")
+	}
+	if !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("got %v, want the fstat error", err)
+	}
+}
+
 func TestOpenRegularMissingFile(t *testing.T) {
 	if _, err := openRegular(filepath.Join(t.TempDir(), "nope"), 10); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("got %v", err)
