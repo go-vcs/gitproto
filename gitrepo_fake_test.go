@@ -213,6 +213,10 @@ func TestGitRepoNeverRunsGitForNothing(t *testing.T) {
 		t.Fatalf("CommonCommits(nil) ran git: %v %v", got, err)
 	}
 	// And a missing binary is the start error itself, not a git failure.
+	// The directory must look like a git directory, or WritePack stops before it
+	// ever starts git and the start error is never reached.
+	missing = fakeGit(t, nil)
+	missing.Git = filepath.Join(t.TempDir(), "no-such-git")
 	err = missing.WritePack(context.Background(), gitproto.PackRequest{Wants: []string{idA}}, &bytes.Buffer{})
 	if err == nil || strings.Contains(err.Error(), "pack-objects") {
 		t.Fatalf("missing git binary: %v", err)
