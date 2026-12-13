@@ -134,7 +134,9 @@ func TestConfigRefusalCoversWorktreeAndCommonDir(t *testing.T) {
 			_ = common
 			write(t, filepath.Join(root, c.file), poison)
 			g := &gitproto.GitRepo{Dir: gitdir, Git: fake, NoNativeRefs: true}
-			if _, err := g.Refs(context.Background()); !errors.Is(err, gitproto.ErrConfigRefused) {
+			var err error
+			noPanic(t, "Refs", func() { _, err = g.Refs(context.Background()) })
+			if !errors.Is(err, gitproto.ErrConfigRefused) {
 				t.Fatalf("Refs: %v, want ErrConfigRefused", err)
 			}
 			if started(marker) {
@@ -157,7 +159,9 @@ func TestBenignConfigRunsAndUnreadableIsRefused(t *testing.T) {
 	}
 	_ = os.Remove(marker)
 	appendTo(t, filepath.Join(f.Bare, "config"), "[broken\n")
-	if _, err := g.Refs(context.Background()); !errors.Is(err, gitproto.ErrConfigRefused) {
+	var err error
+	noPanic(t, "Refs", func() { _, err = g.Refs(context.Background()) })
+	if !errors.Is(err, gitproto.ErrConfigRefused) {
 		t.Fatalf("unparseable config: %v, want ErrConfigRefused", err)
 	}
 	if started(marker) {

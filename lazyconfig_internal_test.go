@@ -80,15 +80,13 @@ func TestCheckConfigRefusesABadCommonDir(t *testing.T) {
 
 // A configuration the parser cannot read is refused, not skipped.
 func TestScanConfigRefusesAnUnparsableFile(t *testing.T) {
-	for _, text := range []string{"[remote \"x\n", "[remote\nvcs = a\n", "= = =\n"} {
-		err := scanConfig(writeCfg(t, t.TempDir(), text))
-		if err == nil {
-			continue
+	p := writeCfg(t, t.TempDir(), "[broken\n")
+	defer func() {
+		if r := recover(); r != nil {
+			t.Errorf("scanConfig panicked: %v", r)
 		}
-		wantRefused(t, err, nil)
-		return
-	}
-	t.Skip("no unparsable sample found for this parser")
+	}()
+	wantRefused(t, scanConfig(p), nil)
 }
 
 // run refuses before it starts git, and says so by assertion.
