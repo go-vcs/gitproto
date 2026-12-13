@@ -3,6 +3,7 @@ package gitproto_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -215,6 +216,10 @@ func TestGitRepoNeverRunsGitForNothing(t *testing.T) {
 	err = missing.WritePack(context.Background(), gitproto.PackRequest{Wants: []string{idA}}, &bytes.Buffer{})
 	if err == nil || strings.Contains(err.Error(), "pack-objects") {
 		t.Fatalf("missing git binary: %v", err)
+	}
+	// The start failure itself, not the "not started" error a Wait would give.
+	if !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing git binary: %v, want the start error (ErrNotExist)", err)
 	}
 }
 

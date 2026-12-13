@@ -152,6 +152,15 @@ func TestHeadSwappedForFifoAfterLstatDoesNotBlock(t *testing.T) {
 	}
 }
 
+// A HEAD that is a FIFO from the start is refused by the precise check, with
+// its own message, before any open (the swapped case above reaches openRegular).
+func TestHeadThatIsAFifoIsRefusedByTheStatCheck(t *testing.T) {
+	err := within(t, func() error { return validateHeadRef(mkfifo(t)) })
+	if err == nil || err.Error() != "HEAD is not a regular file" {
+		t.Fatalf("got %v, want \"HEAD is not a regular file\"", err)
+	}
+}
+
 func TestAlternatesSwappedAfterStatIsRefused(t *testing.T) {
 	for name, target := range map[string]func(*testing.T) string{
 		"fifo": mkfifo,

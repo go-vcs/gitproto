@@ -621,8 +621,8 @@ func TestObjectsDirRefusesWhatGitRefuses(t *testing.T) {
 			if err := unix.Mkfifo(cd(d), 0o644); err != nil {
 				t.Fatal(err)
 			}
-		}, "not a regular file"},
-		{"directory commondir", func(t *testing.T, d string) { _ = os.Mkdir(cd(d), 0o755) }, "not a regular file"},
+		}, " is not a regular file"},
+		{"directory commondir", func(t *testing.T, d string) { _ = os.Mkdir(cd(d), 0o755) }, " is not a regular file"},
 		{"huge commondir", func(t *testing.T, d string) { _ = os.WriteFile(cd(d), []byte(strings.Repeat("a", 5000)), 0o644) }, "larger than"},
 		{"commondir to nowhere", func(t *testing.T, d string) { _ = os.WriteFile(cd(d), []byte("nowhere\n"), 0o644) }, "names"},
 		{"commondir without objects", func(t *testing.T, d string) {
