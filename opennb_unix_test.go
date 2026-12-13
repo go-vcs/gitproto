@@ -90,7 +90,18 @@ func TestOpenRegularFstatFailure(t *testing.T) {
 		return f, err
 	}
 	t.Cleanup(func() { openFn = openNonblock })
-	f, err := openRegular(bigFile(t, 1), 4096)
+	var f *os.File
+	var err error
+	func() {
+		// Without the guard the nil FileInfo is dereferenced: report it as a
+		// failed assertion, not a crash that hides the other results.
+		defer func() {
+			if r := recover(); r != nil {
+				t.Errorf("openRegular went on after a failed fstat: %v", r)
+			}
+		}()
+		f, err = openRegular(bigFile(t, 1), 4096)
+	}()
 	if f != nil {
 		t.Fatal("a handle that cannot be stat'ed was returned")
 	}
