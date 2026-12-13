@@ -15,7 +15,7 @@ import (
 // TestFlagIsONonblock fails if a build tag ever selects other.go on a unix
 // platform: Flag would then be zero and every open of a FIFO would block.
 func TestFlagIsONonblock(t *testing.T) {
-	if Flag == 0 || Flag != syscall.O_NONBLOCK {
+	if Flag != syscall.O_NONBLOCK {
 		t.Fatalf("Flag = %#x, want syscall.O_NONBLOCK = %#x", Flag, syscall.O_NONBLOCK)
 	}
 }
@@ -25,7 +25,7 @@ func TestFlagIsONonblock(t *testing.T) {
 func TestFlagOpensAFIFOWithoutWaiting(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "fifo")
 	if err := unix.Mkfifo(p, 0o600); err != nil {
-		t.Skipf("mkfifo: %v", err)
+		t.Fatalf("mkfifo: %v", err)
 	}
 	done := make(chan error, 1)
 	go func() {

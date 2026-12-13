@@ -413,6 +413,9 @@ carries `GitDir`, `CommonDir`, `WorkTree`, `ObjectsDir`, `Bare`, `Linked` and
 the format; `Path` is `git rev-parse --git-path`, and `ReadFile`, `ReadDir` and
 `Lstat` read through the validated handles (open, fstat the handle, bounded
 read), so a FIFO swapped in for a file is refused at once, never waited on.
+That holds wherever the open can pass `O_NONBLOCK` (every unix). On wasip1 Go's
+open cannot ask for a non-blocking open, so a FIFO left in a repository can
+block a read: there the host's filesystem is trusted not to hold one.
 `OptionsFromEnv(os.LookupEnv)` maps `GIT_DIR`, `GIT_WORK_TREE`,
 `GIT_COMMON_DIR`, `GIT_OBJECT_DIRECTORY`, `GIT_CEILING_DIRECTORIES` and
 `GIT_DISCOVERY_ACROSS_FILESYSTEM` onto `Options`; `ParseCeilings` parses a

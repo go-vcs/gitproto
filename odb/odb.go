@@ -338,7 +338,8 @@ func readSmall(f *os.File, name string) ([]byte, error) {
 
 // readConfig reads the repository config, which lies outside the objects
 // directory. A symlink is followed, as git does, but the file must be regular
-// and is opened without waiting on a FIFO.
+// and is opened without waiting on a FIFO wherever internal/nonblock.Flag is
+// O_NONBLOCK (not on wasip1: see internal/nonblock/other.go).
 func readConfig(path string) ([]byte, error) {
 	f, err := os.OpenFile(path, os.O_RDONLY|nonblock.Flag, 0)
 	if err != nil {
