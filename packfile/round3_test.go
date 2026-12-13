@@ -35,16 +35,22 @@ func minTime(n int, f func()) time.Duration {
 func TestBackslashNameIsLinear(t *testing.T) {
 	parse := func(n int) time.Duration {
 		d := dgTree("120000", strings.Repeat("\\", n))
-		return minTime(3, func() { ParseObject(Tree, d) })
+		return minTime(5, func() { ParseObject(Tree, d) })
 	}
-	t100, t400 := parse(100_000), parse(400_000)
-	t.Logf("100k backslashes %v, 400k %v", t100, t400)
-	if t400 > 8*t100+10*time.Millisecond {
-		t.Fatalf("400k took %v against %v for 100k: not linear", t400, t100)
+	// A quadratic scan makes 400k cost 16 times 100k, every round. A scheduler
+	// pause or a GC in one sample (34 ms against 2.8 ms on a loaded macOS
+	// runner) can fake that ratio once, so the pair is measured again, up to
+	// five rounds, and one linear-looking round is enough; the quadratic scan
+	// fails all of them.
+	var t100, t400 time.Duration
+	for round := 0; round < 5; round++ {
+		t100, t400 = parse(100_000), parse(400_000)
+		t.Logf("round %d: 100k backslashes %v, 400k %v", round, t100, t400)
+		if t400 <= 8*t100+10*time.Millisecond && t400 <= time.Second {
+			return
+		}
 	}
-	if t400 > time.Second {
-		t.Fatalf("400k backslashes took %v", t400)
-	}
+	t.Fatalf("400k took %v against %v for 100k in every round: not linear", t400, t100)
 }
 
 type lateReader struct {
