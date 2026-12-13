@@ -3,6 +3,7 @@ package gitproto_test
 import (
 	"bytes"
 	"context"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -31,6 +32,13 @@ func fakeGit(t *testing.T, replies map[string]reply) *gitproto.GitRepo {
 		write(t, filepath.Join(dir, k+".out"), r.out)
 		write(t, filepath.Join(dir, k+".rc"), strconv.Itoa(r.rc))
 	}
+	// A Repo-less GitRepo.Dir must look like a git directory (is_git_directory).
+	for _, d := range []string{"objects", "refs"} {
+		if err := os.MkdirAll(filepath.Join(dir, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(t, filepath.Join(dir, "HEAD"), "ref: refs/heads/main\n")
 	return &gitproto.GitRepo{Dir: dir, Git: bin}
 }
 

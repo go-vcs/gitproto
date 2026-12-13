@@ -14,6 +14,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	grepo "github.com/go-vcs/gitproto/repo"
 )
 
 // A permission error on a loose ref keeps its errno: it is reported as unreadable,
@@ -85,6 +87,21 @@ func TestWritePackRefusesNonRegularAlternates(t *testing.T) {
 	}
 }
 
+// gitDirAt is a Repo-less GitRepo on dir with the shape git requires of a git
+// directory (HEAD, objects/, refs/).
+func gitDirAt(t *testing.T, dir string) *GitRepo {
+	t.Helper()
+	for _, d := range []string{"objects", "refs"} {
+		if err := os.MkdirAll(filepath.Join(dir, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, "HEAD"), []byte("ref: refs/heads/main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return &GitRepo{Dir: dir}
+}
+
 // writeAlt makes dir/info/alternates with the given content.
 func writeAlt(t *testing.T, dir, content string) {
 	t.Helper()
@@ -98,7 +115,7 @@ func writeAlt(t *testing.T, dir, content string) {
 
 func TestCheckAlternatesChain(t *testing.T) {
 	root := t.TempDir()
-	g := &GitRepo{Dir: filepath.Join(root, "main")}
+	g := gitDirAt(t, filepath.Join(root, "main"))
 	top := filepath.Join(g.Dir, "objects")
 	mid := filepath.Join(root, "mid")
 	bad := filepath.Join(root, "bad")
@@ -185,7 +202,7 @@ func TestCheckAlternatesChain(t *testing.T) {
 // followed; within it, it is refused.
 func TestCheckAlternatesDepth(t *testing.T) {
 	root := t.TempDir()
-	g := &GitRepo{Dir: filepath.Join(root, "main")}
+	g := gitDirAt(t, filepath.Join(root, "main"))
 	dirs := []string{filepath.Join(g.Dir, "objects")}
 	for i := 1; i <= maxAlternatesDepth+3; i++ {
 		dirs = append(dirs, filepath.Join(root, "l"+strconv.Itoa(i)))
@@ -225,7 +242,7 @@ func TestCmdPassesObjectsDir(t *testing.T) {
 	for _, e := range g.cmd(context.Background(), "version").Env {
 		found = found || e == "GIT_OBJECT_DIRECTORY=/somewhere/objects"
 	}
-	if !found || g.objectsDir() != "/somewhere/objects" {
+	if od, err := g.objectsDir(); !found || err != nil || od != "/somewhere/objects" {
 		t.Fatal("GIT_OBJECT_DIRECTORY not passed")
 	}
 }
@@ -256,7 +273,7 @@ func TestCheckAlternatesUnreadableFile(t *testing.T) {
 		t.Skip("root reads everything")
 	}
 	root := t.TempDir()
-	g := &GitRepo{Dir: filepath.Join(root, "main")}
+	g := gitDirAt(t, filepath.Join(root, "main"))
 	top := filepath.Join(g.Dir, "objects")
 	writeAlt(t, top, "")
 	p := filepath.Join(top, "info", "alternates")
@@ -274,7 +291,7 @@ func TestCheckAlternatesUnreadableFile(t *testing.T) {
 // target's parent, not the text-cleaned path: the guard must open what git opens.
 func TestCheckAlternatesResolvesSymlinksBeforeDotDot(t *testing.T) {
 	root := t.TempDir()
-	g := &GitRepo{Dir: filepath.Join(root, "main")}
+	g := gitDirAt(t, filepath.Join(root, "main"))
 	top := filepath.Join(g.Dir, "objects")
 	deep := filepath.Join(root, "x", "y")    // link -> y, so link/.. is x
 	trap := filepath.Join(root, "x", "trap") // x/trap holds the FIFO
@@ -298,7 +315,7 @@ func TestCheckAlternatesResolvesSymlinksBeforeDotDot(t *testing.T) {
 
 func TestCheckAlternatesQuotedNULEndsEntry(t *testing.T) {
 	root := t.TempDir()
-	g := &GitRepo{Dir: filepath.Join(root, "main")}
+	g := gitDirAt(t, filepath.Join(root, "main"))
 	top := filepath.Join(g.Dir, "objects")
 	bad := filepath.Join(root, "bad")
 	for _, d := range []string{top, filepath.Join(bad, "info")} {
@@ -318,7 +335,7 @@ func TestCheckAlternatesQuotedNULEndsEntry(t *testing.T) {
 
 func TestCheckAlternatesSkipsUnusableEntries(t *testing.T) {
 	root := t.TempDir()
-	g := &GitRepo{Dir: filepath.Join(root, "main")}
+	g := gitDirAt(t, filepath.Join(root, "main"))
 	top := filepath.Join(g.Dir, "objects")
 	plain := filepath.Join(root, "plainfile")
 	if err := os.WriteFile(plain, []byte("x"), 0o644); err != nil {
@@ -429,27 +446,256 @@ func TestParseAlternatesLikeGit(t *testing.T) {
 // Without a Repo, a linked worktree's git directory names the shared directory
 // in "commondir"; its objects are the ones git uses.
 func TestObjectsDirFollowsCommondir(t *testing.T) {
-	root := t.TempDir()
+	root, err := filepath.EvalSymlinks(t.TempDir()) // git realpaths commondir
+	if err != nil {
+		t.Fatal(err)
+	}
 	common := filepath.Join(root, "common")
 	wt := filepath.Join(common, "worktrees", "w")
-	if err := os.MkdirAll(wt, 0o755); err != nil {
+	for _, d := range []string{wt, filepath.Join(wt, "objects"), filepath.Join(wt, "refs"), filepath.Join(common, "objects"), filepath.Join(common, "refs")} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(wt, "HEAD"), []byte("ref: refs/heads/w\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	g := &GitRepo{Dir: wt}
-	if got, want := g.objectsDir(), filepath.Join(wt, "objects"); got != want {
-		t.Fatalf("no commondir: %s, want %s", got, want)
+	mustDir := func(label, want string) {
+		t.Helper()
+		got, err := g.objectsDir()
+		if err != nil || got != want {
+			t.Fatalf("%s: %q, %v; want %s", label, got, err, want)
+		}
 	}
+	mustDir("no commondir", filepath.Join(wt, "objects"))
 	if err := os.WriteFile(filepath.Join(wt, "commondir"), []byte("../..\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if got, want := g.objectsDir(), filepath.Join(common, "objects"); got != want {
-		t.Fatalf("relative commondir: %s, want %s", got, want)
-	}
-	if err := os.WriteFile(filepath.Join(wt, "commondir"), []byte(common+"\n"), 0o644); err != nil {
+	mustDir("relative commondir", filepath.Join(common, "objects"))
+	if err := os.WriteFile(filepath.Join(wt, "commondir"), []byte(common+"\r\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if got, want := g.objectsDir(), filepath.Join(common, "objects"); got != want {
-		t.Fatalf("absolute commondir: %s, want %s", got, want)
+	mustDir("absolute commondir", filepath.Join(common, "objects"))
+}
+
+// A commondir reached through a symlink is resolved the way git's realpath does,
+// so "link/.." names the parent of the link's target, not the textual parent.
+// commondir is read up to 4096 bytes (setup.c strbuf_read hint, git's limit):
+// exactly 4096 is accepted, one more is refused.
+func TestReadCommonDirSizeBoundary(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "c"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gd := filepath.Join(root, "g")
+	if err := os.MkdirAll(gd, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		n  int
+		ok bool
+	}{{4096, true}, {4097, false}} {
+		body := "../c" + strings.Repeat("\n", tc.n-len("../c"))
+		if err := os.WriteFile(filepath.Join(gd, "commondir"), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		got, err := readCommonDir(gd)
+		if tc.ok && (err != nil || got != filepath.Join(root, "c")) {
+			t.Errorf("%d bytes: %q, %v", tc.n, got, err)
+		}
+		if !tc.ok && err == nil {
+			t.Errorf("%d bytes accepted", tc.n)
+		}
+	}
+}
+
+// validate_headref's object-name forms hold at their edges: exactly 40 or 64
+// hex digits with nothing after them, and every digit class up to its limits.
+func TestValidateHeadRefHexEdges(t *testing.T) {
+	d := t.TempDir()
+	try := func(content string) error {
+		p := filepath.Join(d, "HEAD")
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return validateHeadRef(p)
+	}
+	for _, ok := range []string{"09afAF" + strings.Repeat("0", 34), strings.Repeat("9", 40), strings.Repeat("f", 64), strings.Repeat("A", 40)} {
+		if err := try(ok); err != nil {
+			t.Errorf("%q refused: %v", ok, err)
+		}
+	}
+	for _, c := range []string{"/", ":", "`", "g", "@", "G"} {
+		if err := try(c + strings.Repeat("0", 39)); err == nil {
+			t.Errorf("%q first accepted", c)
+		}
+		if err := try(strings.Repeat("0", 39) + c); err == nil {
+			t.Errorf("%q last accepted", c)
+		}
+	}
+}
+
+func TestObjectsDirRealpathsCommondir(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	real := filepath.Join(root, "deep", "real")
+	common := filepath.Join(root, "deep", "common")
+	wt := filepath.Join(root, "wt")
+	for _, d := range []string{real, filepath.Join(common, "objects"), filepath.Join(common, "refs"), wt} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(real, filepath.Join(root, "link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wt, "HEAD"), []byte("ref: refs/heads/w\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Textually ../link/../common is root/common (absent); through the link it is deep/common.
+	if err := os.WriteFile(filepath.Join(wt, "commondir"), []byte("../link/../common\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, err := (&GitRepo{Dir: wt}).objectsDir()
+	if want := filepath.Join(common, "objects"); err != nil || got != want {
+		t.Fatalf("%q, %v; want %s", got, err, want)
+	}
+}
+
+// With a Repo that sets no ObjectsDir, Dir/objects is used as it always was: Dir
+// is not required to look like a git directory.
+func TestObjectsDirWithRepoNeedsNoGitDirectory(t *testing.T) {
+	d := t.TempDir()
+	got, err := (&GitRepo{Dir: d, Repo: &grepo.Repository{}}).objectsDir()
+	if err != nil || got != filepath.Join(d, "objects") {
+		t.Fatalf("%q, %v", got, err)
+	}
+}
+
+// What git would die on or block on is refused, not ignored: an empty or
+// unreadable commondir, one that is not a regular file (a FIFO), one naming a
+// directory that does not exist; and a Dir that is not a git directory at all.
+func TestObjectsDirRefusesWhatGitRefuses(t *testing.T) {
+	mk := func(t *testing.T) string {
+		t.Helper()
+		d := t.TempDir()
+		for _, s := range []string{"objects", "refs"} {
+			if err := os.MkdirAll(filepath.Join(d, s), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(d, "HEAD"), []byte("ref: refs/heads/main\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return d
+	}
+	cd := func(d string) string { return filepath.Join(d, "commondir") }
+	for _, c := range []struct {
+		name  string
+		setup func(t *testing.T, d string)
+		want  string
+	}{
+		{"empty commondir", func(t *testing.T, d string) { _ = os.WriteFile(cd(d), nil, 0o644) }, "failed to read"},
+		{"dangling commondir symlink", func(t *testing.T, d string) {
+			if err := os.Symlink(filepath.Join(d, "nowhere"), cd(d)); err != nil {
+				t.Fatal(err)
+			}
+		}, "failed to read"},
+		{"FIFO commondir", func(t *testing.T, d string) {
+			if err := syscall.Mkfifo(cd(d), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}, "not a regular file"},
+		{"directory commondir", func(t *testing.T, d string) { _ = os.Mkdir(cd(d), 0o755) }, "not a regular file"},
+		{"huge commondir", func(t *testing.T, d string) { _ = os.WriteFile(cd(d), []byte(strings.Repeat("a", 5000)), 0o644) }, "larger than"},
+		{"commondir to nowhere", func(t *testing.T, d string) { _ = os.WriteFile(cd(d), []byte("nowhere\n"), 0o644) }, "names"},
+		{"commondir without objects", func(t *testing.T, d string) {
+			o := t.TempDir()
+			_ = os.WriteFile(cd(d), []byte(o+"\n"), 0o644)
+		}, "no objects/"},
+		{"no HEAD", func(t *testing.T, d string) { _ = os.Remove(filepath.Join(d, "HEAD")) }, "not a git directory"},
+		{"HEAD of nonsense", func(t *testing.T, d string) {
+			_ = os.WriteFile(filepath.Join(d, "HEAD"), []byte("hello\n"), 0o644)
+		}, "neither a ref"},
+		{"HEAD a FIFO", func(t *testing.T, d string) {
+			_ = os.Remove(filepath.Join(d, "HEAD"))
+			if err := syscall.Mkfifo(filepath.Join(d, "HEAD"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}, "not a regular file"},
+		{"no refs", func(t *testing.T, d string) { _ = os.Remove(filepath.Join(d, "refs")) }, "no refs/"},
+		{"no objects", func(t *testing.T, d string) { _ = os.Remove(filepath.Join(d, "objects")) }, "no objects/"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			d := mk(t)
+			c.setup(t, d)
+			done := make(chan error, 1)
+			go func() { _, err := (&GitRepo{Dir: d}).objectsDir(); done <- err }()
+			select {
+			case err := <-done:
+				if err == nil || !strings.Contains(err.Error(), c.want) {
+					t.Fatalf("want an error containing %q, got %v", c.want, err)
+				}
+			case <-time.After(20 * time.Second):
+				t.Fatal("objectsDir blocked")
+			}
+		})
+	}
+}
+
+// HEAD forms git accepts (validate_headref): a symlink to refs/..., "ref:" with
+// any spaces, and a detached hex object name of either width.
+func TestValidateHeadRefAcceptsGitsForms(t *testing.T) {
+	d := t.TempDir()
+	hex40 := strings.Repeat("ab", 20)
+	hex64 := strings.Repeat("cd", 32)
+	for name, content := range map[string]string{"a": "ref: refs/heads/x\n", "b": "ref:refs/heads/x", "c": "ref:   \trefs/heads/x", "d": hex40 + "\n", "e": hex64, "f": hex40 + " trailing"} {
+		p := filepath.Join(d, name)
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := validateHeadRef(p); err != nil {
+			t.Errorf("%q refused: %v", content, err)
+		}
+	}
+	if err := os.Symlink("refs/heads/x", filepath.Join(d, "sym")); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateHeadRef(filepath.Join(d, "sym")); err != nil {
+		t.Errorf("symlink to refs/: %v", err)
+	}
+	if err := os.Symlink("elsewhere", filepath.Join(d, "bad")); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{"bad", "missing"} {
+		if err := validateHeadRef(filepath.Join(d, p)); err == nil {
+			t.Errorf("%s accepted", p)
+		}
+	}
+	for name, content := range map[string]string{"g": "ref: heads/x", "h": strings.Repeat("a", 39), "i": "refs/heads/x", "j": strings.Repeat("g", 40)} {
+		p := filepath.Join(d, name)
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := validateHeadRef(p); err == nil {
+			t.Errorf("%q accepted", content)
+		}
+	}
+}
+
+// WritePack, which runs the check first, refuses a Repo-less Dir that is not a
+// git directory instead of handing it to git.
+func TestWritePackRefusesAPlainDirectory(t *testing.T) {
+	g := &GitRepo{Dir: t.TempDir(), GitTimeout: 20 * time.Second}
+	err := g.WritePack(context.Background(), PackRequest{Wants: []string{oidA}}, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "not a git directory") {
+		t.Fatalf("got %v", err)
 	}
 }
 
@@ -472,7 +718,7 @@ func TestReadAlternatesBounds(t *testing.T) {
 
 func TestCheckAlternatesExaminesEachDirOnce(t *testing.T) {
 	root := t.TempDir()
-	g := &GitRepo{Dir: filepath.Join(root, "main")}
+	g := gitDirAt(t, filepath.Join(root, "main"))
 	top := filepath.Join(g.Dir, "objects")
 	a, b, c := filepath.Join(root, "a"), filepath.Join(root, "b"), filepath.Join(root, "c")
 	// Diamond top -> a,b ; a -> c ; b -> c ; c listed twice by b.
@@ -498,7 +744,7 @@ func TestCheckAlternatesExaminesEachDirOnce(t *testing.T) {
 
 func TestCheckAlternatesReadFailureRefuses(t *testing.T) {
 	root := t.TempDir()
-	g := &GitRepo{Dir: filepath.Join(root, "main")}
+	g := gitDirAt(t, filepath.Join(root, "main"))
 	writeAlt(t, filepath.Join(g.Dir, "objects"), "")
 	readAlternatesFn = func(io.Reader) ([]byte, error) { return nil, syscall.EIO }
 	t.Cleanup(func() { readAlternatesFn = readAlternates })
