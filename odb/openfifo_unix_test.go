@@ -6,9 +6,10 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // A directory swapped for a FIFO between Open's Stat and its open must not hang
@@ -29,7 +30,7 @@ func TestOpenFIFOSwappedAfterStat(t *testing.T) {
 			if err := os.RemoveAll(p); err != nil {
 				t.Fatal(err)
 			}
-			if err := syscall.Mkfifo(p, 0o600); err != nil {
+			if err := unix.Mkfifo(p, 0o600); err != nil {
 				t.Fatal(err)
 			}
 		}

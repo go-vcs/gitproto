@@ -7,8 +7,9 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
-	"syscall"
 	"testing"
+
+	"golang.org/x/sys/unix"
 )
 
 // A last component that is not a directory (regular file, FIFO) ends the walk
@@ -16,7 +17,7 @@ import (
 func TestNoHopsWalkRefusesNonDirectory(t *testing.T) {
 	root := twoTenants(t)
 	write(t, filepath.Join(root, "a", "file"), "x")
-	if err := syscall.Mkfifo(filepath.Join(root, "a", "fifo"), 0o600); err != nil {
+	if err := unix.Mkfifo(filepath.Join(root, "a", "fifo"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	for _, name := range []string{"file", "fifo"} {
@@ -56,7 +57,7 @@ func TestNoHopsLastComponentNotDirectory(t *testing.T) {
 						return
 					}
 					if kind == "fifo" {
-						if err := syscall.Mkfifo(gd, 0o600); err != nil {
+						if err := unix.Mkfifo(gd, 0o600); err != nil {
 							t.Error(err)
 						}
 					} else {

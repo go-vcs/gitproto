@@ -6,8 +6,9 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"syscall"
 	"testing"
+
+	"golang.org/x/sys/unix"
 )
 
 // swapForFIFO replaces the directory p by a FIFO.
@@ -16,7 +17,7 @@ func swapForFIFO(t *testing.T, p string) {
 	if err := os.RemoveAll(p); err != nil {
 		t.Fatal(err)
 	}
-	if err := syscall.Mkfifo(p, 0o644); err != nil {
+	if err := unix.Mkfifo(p, 0o644); err != nil {
 		t.Fatal(err)
 	}
 }

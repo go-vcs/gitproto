@@ -8,8 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 
+	"github.com/go-vcs/gitproto/internal/nonblock"
 	"github.com/go-vcs/gitproto/packfile"
 )
 
@@ -56,7 +56,7 @@ var sys = sysOps{
 	// O_NONBLOCK: opening a FIFO for reading returns at once instead of
 	// waiting for a writer; the fstat that follows refuses it.
 	open: func(root *os.Root, name string) (*os.File, error) {
-		return root.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+		return root.OpenFile(name, os.O_RDONLY|nonblock.Flag, 0)
 	},
 	stat:     func(root *os.Root, name string) (fs.FileInfo, error) { return root.Stat(name) },
 	lstat:    func(root *os.Root, name string) (fs.FileInfo, error) { return root.Lstat(name) },
