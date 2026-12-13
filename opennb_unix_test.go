@@ -5,9 +5,9 @@ package gitproto
 import (
 	"bytes"
 	"errors"
+	"golang.org/x/sys/unix"
 	"os"
 	"path/filepath"
-	"syscall"
 	"testing"
 	"time"
 )
@@ -23,7 +23,7 @@ func swapTo(t *testing.T, target string) {
 func mkfifo(t *testing.T) string {
 	t.Helper()
 	p := filepath.Join(t.TempDir(), "fifo")
-	if err := syscall.Mkfifo(p, 0o600); err != nil {
+	if err := unix.Mkfifo(p, 0o600); err != nil {
 		t.Skipf("no mkfifo: %v", err)
 	}
 	return p

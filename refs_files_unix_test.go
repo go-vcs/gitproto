@@ -5,10 +5,10 @@ package gitproto
 import (
 	"context"
 	"errors"
+	"golang.org/x/sys/unix"
 	"io/fs"
 	"os"
 	"path/filepath"
-	"syscall"
 	"testing"
 	"time"
 )
@@ -18,7 +18,7 @@ import (
 // not an error.
 func TestFIFORefUnderRefsIsSkipped(t *testing.T) {
 	g := layout(t, map[string]string{"refs/heads/main": oidA + "\n"})
-	if err := syscall.Mkfifo(filepath.Join(g.Dir, "refs", "heads", "f"), 0o644); err != nil {
+	if err := unix.Mkfifo(filepath.Join(g.Dir, "refs", "heads", "f"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	got, err := native(t, NewGitRepo(openRepo(t, g.Dir)))
@@ -40,7 +40,7 @@ func TestGitFallbackIsBoundedByItsDeadline(t *testing.T) {
 	if err := os.Remove(head); err != nil {
 		t.Fatal(err)
 	}
-	if err := syscall.Mkfifo(head, 0o644); err != nil {
+	if err := unix.Mkfifo(head, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	ng := NewGitRepo(r) // the real git: Git is empty
@@ -88,7 +88,7 @@ func TestFIFORefIsRefusedNotAwaited(t *testing.T) {
 		if err := os.Remove(p); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			t.Fatal(err)
 		}
-		if err := syscall.Mkfifo(p, 0o644); err != nil {
+		if err := unix.Mkfifo(p, 0o644); err != nil {
 			t.Fatal(err)
 		}
 		ng := NewGitRepo(r)

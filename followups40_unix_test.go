@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+
+	"golang.org/x/sys/unix"
 	"testing"
 	"time"
 
@@ -70,7 +72,7 @@ func TestWritePackRefusesNonRegularAlternates(t *testing.T) {
 	if err := os.MkdirAll(info, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := syscall.Mkfifo(filepath.Join(info, "alternates"), 0o644); err != nil {
+	if err := unix.Mkfifo(filepath.Join(info, "alternates"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	done := make(chan error, 1)
@@ -143,7 +145,7 @@ func TestCheckAlternatesChain(t *testing.T) {
 
 	// A symlink to a FIFO is not.
 	fifo := filepath.Join(root, "fifo")
-	if err := syscall.Mkfifo(fifo, 0o644); err != nil {
+	if err := unix.Mkfifo(fifo, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	os.Remove(link)
@@ -158,7 +160,7 @@ func TestCheckAlternatesChain(t *testing.T) {
 	// Top level regular, relative entry (resolved against the holding objects
 	// dir), whose own info/alternates is a FIFO: refused.
 	writeAlt(t, top, "../../bad\n")
-	if err := syscall.Mkfifo(filepath.Join(bad, "info", "alternates"), 0o644); err != nil {
+	if err := unix.Mkfifo(filepath.Join(bad, "info", "alternates"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := g.checkAlternates(); err == nil || !strings.Contains(err.Error(), "not a regular file") {
@@ -214,7 +216,7 @@ func TestCheckAlternatesDepth(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(last, "info"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := syscall.Mkfifo(filepath.Join(last, "info", "alternates"), 0o644); err != nil {
+	if err := unix.Mkfifo(filepath.Join(last, "info", "alternates"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := g.checkAlternates(); err != nil {
@@ -230,7 +232,11 @@ func TestCheckAlternatesDepth(t *testing.T) {
 // git is given the object directory the check walked.
 func TestCmdPassesObjectsDir(t *testing.T) {
 	g := &GitRepo{Dir: t.TempDir()}
-	for _, e := range g.cmd(context.Background(), "version").Env {
+	c0, err := g.cmd(context.Background(), "version")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range c0.Env {
 		if strings.HasPrefix(e, "GIT_OBJECT_DIRECTORY=") {
 			t.Fatalf("no Repo, yet %s", e)
 		}
@@ -239,7 +245,11 @@ func TestCmdPassesObjectsDir(t *testing.T) {
 	r.ObjectsDir = "/somewhere/objects"
 	g = &GitRepo{Dir: r.GitDir, Repo: r}
 	found := false
-	for _, e := range g.cmd(context.Background(), "version").Env {
+	c1, err := g.cmd(context.Background(), "version")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range c1.Env {
 		found = found || e == "GIT_OBJECT_DIRECTORY=/somewhere/objects"
 	}
 	if od, err := g.objectsDir(); !found || err != nil || od != "/somewhere/objects" {
@@ -253,7 +263,7 @@ func TestLooseWalkChargesNonRegularEntries(t *testing.T) {
 	defer func() { maxRefCount = old }()
 	g := layout(t, map[string]string{"refs/heads/main": oidA + "\n"})
 	for i := range 5 {
-		if err := syscall.Mkfifo(filepath.Join(g.Dir, "refs", "heads", "f"+strconv.Itoa(i)), 0o644); err != nil {
+		if err := unix.Mkfifo(filepath.Join(g.Dir, "refs", "heads", "f"+strconv.Itoa(i)), 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -300,7 +310,7 @@ func TestCheckAlternatesResolvesSymlinksBeforeDotDot(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := syscall.Mkfifo(filepath.Join(trap, "info", "alternates"), 0o644); err != nil {
+	if err := unix.Mkfifo(filepath.Join(trap, "info", "alternates"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Symlink(deep, filepath.Join(top, "link")); err != nil {
@@ -323,7 +333,7 @@ func TestCheckAlternatesQuotedNULEndsEntry(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := syscall.Mkfifo(filepath.Join(bad, "info", "alternates"), 0o644); err != nil {
+	if err := unix.Mkfifo(filepath.Join(bad, "info", "alternates"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	// git sees the C string "<bad>", whatever follows the escaped NUL.
@@ -345,7 +355,7 @@ func TestCheckAlternatesSkipsUnusableEntries(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(bad, "info"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := syscall.Mkfifo(filepath.Join(bad, "info", "alternates"), 0o644); err != nil {
+	if err := unix.Mkfifo(filepath.Join(bad, "info", "alternates"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	// A regular file as an entry is skipped; the next entry is still read.
@@ -608,7 +618,7 @@ func TestObjectsDirRefusesWhatGitRefuses(t *testing.T) {
 			}
 		}, "failed to read"},
 		{"FIFO commondir", func(t *testing.T, d string) {
-			if err := syscall.Mkfifo(cd(d), 0o644); err != nil {
+			if err := unix.Mkfifo(cd(d), 0o644); err != nil {
 				t.Fatal(err)
 			}
 		}, "not a regular file"},
@@ -625,7 +635,7 @@ func TestObjectsDirRefusesWhatGitRefuses(t *testing.T) {
 		}, "neither a ref"},
 		{"HEAD a FIFO", func(t *testing.T, d string) {
 			_ = os.Remove(filepath.Join(d, "HEAD"))
-			if err := syscall.Mkfifo(filepath.Join(d, "HEAD"), 0o644); err != nil {
+			if err := unix.Mkfifo(filepath.Join(d, "HEAD"), 0o644); err != nil {
 				t.Fatal(err)
 			}
 		}, "not a regular file"},
