@@ -88,11 +88,11 @@ var errPathNotDir = errors.New("not a directory")
 // still refuses it at once.
 func openDirPath(dir string) (*os.Root, error) {
 	fi, err := os.Stat(dir)
+	if err == nil && !fi.IsDir() {
+		err = &fs.PathError{Op: "openroot", Path: dir, Err: errPathNotDir}
+	}
 	if err != nil {
 		return nil, err
-	}
-	if !fi.IsDir() {
-		return nil, &fs.PathError{Op: "openroot", Path: dir, Err: errPathNotDir}
 	}
 	return os.OpenRoot(dotted(dir))
 }
