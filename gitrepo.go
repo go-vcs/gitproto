@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/go-vcs/gitproto/internal/nonblock"
 	"github.com/go-vcs/gitproto/packfile"
 	"github.com/go-vcs/gitproto/repo"
 )
@@ -436,9 +437,14 @@ var openFn = openNonblock
 // openRegular opens p and checks the HANDLE (fstat), not the path: a path
 // checked by Stat and swapped for a FIFO before the open cannot hang us, since
 // the open does not block, and what was opened is what is judged. On wasip1,
-// where internal/nonblock.Flag is zero, a FIFO at p blocks the open (see
+// where internal/nonblock.Flag is zero, the open can block, so p is stat'ed
+// first and a non-regular file is refused without opening it: only a swap
+// between that stat and the open can then block (see
 // internal/nonblock/other.go).
 func openRegular(p string, max int64) (*os.File, error) {
+	if _, bad := nonblock.NotRegular(p); bad {
+		return nil, errNotRegular
+	}
 	f, err := openFn(p)
 	if err != nil {
 		return nil, err

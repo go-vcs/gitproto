@@ -21,8 +21,13 @@ var sys = struct {
 	// directory for a FIFO between the two.
 	statPath func(path string) (fs.FileInfo, error)
 	openBase func(path string) (*os.Root, error)
+	// openPath is readConfig's open of a path outside the objects directory.
+	openPath func(path string) (*os.File, error)
 }{
 	statPath: os.Stat,
+	openPath: func(path string) (*os.File, error) {
+		return os.OpenFile(path, os.O_RDONLY|nonblock.Flag, 0)
+	},
 	// The trailing "/." makes the kernel resolve the last component as a
 	// directory: without it a directory swapped for a FIFO between the Stat and
 	// this open blocks until a writer appears (os.OpenRoot opens with no

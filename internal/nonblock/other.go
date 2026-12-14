@@ -12,8 +12,10 @@ package nonblock
 // the host's filesystem may hold a FIFO, and Go's wasip1 open never asks for
 // FDFLAG_NONBLOCK (syscall/fs_wasip1.go derives fdflags from O_APPEND and
 // O_SYNC only), so an open of a FIFO with no writer can block before the
-// fstat that would refuse it. Callers that stat the name first (odb's
-// openBelow, repo's read) narrow that to a swap between the stat and the
-// open; the others (gitproto's openRegular, odb's readConfig) would block on
-// a FIFO left in place. On wasip1 the repository is trusted not to hold FIFOs.
+// fstat that would refuse it. Every caller therefore stats the name first
+// (odb's openBelow, repo's read, and NotRegular for gitproto's openRegular and
+// odb's readConfig), which narrows the risk to a swap between the stat and the
+// open: a FIFO left in place is refused without being opened. A host that
+// swaps a regular file for a FIFO in that window can still block the open; on
+// wasip1 the host's filesystem is trusted not to do that.
 const Flag = 0
