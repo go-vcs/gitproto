@@ -414,8 +414,15 @@ the format; `Path` is `git rev-parse --git-path`, and `ReadFile`, `ReadDir` and
 `Lstat` read through the validated handles (open, fstat the handle, bounded
 read), so a FIFO swapped in for a file is refused at once, never waited on.
 That holds wherever the open can pass `O_NONBLOCK` (every unix). On wasip1 Go's
-open cannot ask for a non-blocking open, so a FIFO left in a repository can
-block a read: there the host's filesystem is trusted not to hold one.
+open cannot ask for a non-blocking open, so the file reads of `Open` (the
+config, `HEAD`, a gitfile, the alternates file) and of `ReadFile` stat the path
+first and open it only when its WASI file type is a regular file (a FIFO is
+reported as an unknown type there, with no mode bit). That is measured under
+wazero only, in CI; another WASI runtime is not measured. A regular file swapped
+for a FIFO between that stat and the open can still block, `ReadDir` opens a
+directory without that stat, and the host's filesystem is trusted not to hold a
+FIFO there (see
+[Repo refs](https://go-vcs.github.io/docs/main/gitproto/#repo-refs)).
 `OptionsFromEnv(os.LookupEnv)` maps `GIT_DIR`, `GIT_WORK_TREE`,
 `GIT_COMMON_DIR`, `GIT_OBJECT_DIRECTORY`, `GIT_CEILING_DIRECTORIES` and
 `GIT_DISCOVERY_ACROSS_FILESYSTEM` onto `Options`; `ParseCeilings` parses a

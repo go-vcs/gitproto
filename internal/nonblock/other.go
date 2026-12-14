@@ -12,8 +12,15 @@ package nonblock
 // the host's filesystem may hold a FIFO, and Go's wasip1 open never asks for
 // FDFLAG_NONBLOCK (syscall/fs_wasip1.go derives fdflags from O_APPEND and
 // O_SYNC only), so an open of a FIFO with no writer can block before the
-// fstat that would refuse it. Callers that stat the name first (odb's
-// openBelow, repo's read) narrow that to a swap between the stat and the
-// open; the others (gitproto's openRegular, odb's readConfig) would block on
-// a FIFO left in place. On wasip1 the repository is trusted not to hold FIFOs.
+// fstat that would refuse it. The opens of a file therefore stat the name
+// first (odb's openBelow, repo's readSmallOwn, and NotRegular for gitproto's
+// openRegular and odb's readConfig) and decide with IsRegular, which on wasip1
+// reads the WASI file type because a FIFO is FILETYPE_UNKNOWN there and carries
+// no mode type bit. The opens of a directory by path (repo's openDirPath,
+// odb.Open) stat first too and refuse what is not a directory: on wasip1 the
+// "name/." suffix does not stop os.OpenRoot from waiting on a FIFO. Measured
+// under wazero v1.12.0 only: a FIFO is refused before the open.
+// Other WASI runtimes are not measured. A host that swaps a regular file for a
+// FIFO between the stat and the open can still block the open; on wasip1 the
+// host's filesystem is trusted not to do that.
 const Flag = 0

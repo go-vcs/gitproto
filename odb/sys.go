@@ -21,12 +21,20 @@ var sys = struct {
 	// directory for a FIFO between the two.
 	statPath func(path string) (fs.FileInfo, error)
 	openBase func(path string) (*os.Root, error)
+	// openPath is readConfig's open of a path outside the objects directory.
+	openPath func(path string) (*os.File, error)
 }{
 	statPath: os.Stat,
+	openPath: func(path string) (*os.File, error) {
+		return os.OpenFile(path, os.O_RDONLY|nonblock.Flag, 0)
+	},
 	// The trailing "/." makes the kernel resolve the last component as a
 	// directory: without it a directory swapped for a FIFO between the Stat and
 	// this open blocks until a writer appears (os.OpenRoot opens with no
-	// O_DIRECTORY and no O_NONBLOCK).
+	// O_DIRECTORY and no O_NONBLOCK). On unix only: on wasip1 os.OpenRoot of
+	// "fifo/." still blocks (measured under wazero v1.12.0), so there Open's
+	// Stat, which refuses a FIFO as not a directory, is the check, and a swap
+	// after it is not covered.
 	openBase: func(path string) (*os.Root, error) {
 		return os.OpenRoot(path + string(os.PathSeparator) + ".")
 	},
@@ -95,7 +103,7 @@ func openBelow(root *os.Root, name, what string, dir bool) (*os.File, fs.FileInf
 	if err != nil {
 		return nil, nil, err
 	}
-	if li.IsDir() != dir || (!dir && !li.Mode().IsRegular()) {
+	if li.IsDir() != dir || (!dir && !nonblock.IsRegular(li)) {
 		return nil, nil, corrupt("%s is not a %s (%v)", what, kind, li.Mode().Type())
 	}
 	f, err := sys.open(root, name)
@@ -107,7 +115,7 @@ func openBelow(root *os.Root, name, what string, dir bool) (*os.File, fs.FileInf
 		f.Close()
 		return nil, nil, err
 	}
-	if fi.IsDir() != dir || (!dir && !fi.Mode().IsRegular()) {
+	if fi.IsDir() != dir || (!dir && !nonblock.IsRegular(fi)) {
 		f.Close()
 		return nil, nil, corrupt("%s is not a %s (%v)", what, kind, fi.Mode().Type())
 	}

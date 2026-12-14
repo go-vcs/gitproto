@@ -44,7 +44,9 @@ type sysOps struct {
 // component as a directory ("name/."): os.Root opens the last component with no
 // O_DIRECTORY and no O_NONBLOCK, so a directory swapped for a FIFO between a
 // Stat and the open would block until a writer appears. With the suffix a FIFO
-// is refused at once.
+// is refused at once beneath an os.Root on every platform, and by path on unix.
+// By path on wasip1 it is not: os.OpenRoot("fifo/.") blocks there (measured
+// under wazero v1.12.0), which is why openDirPath stats first.
 func dotted(name string) string {
 	if name == "." || name == "" {
 		return "."
@@ -61,7 +63,7 @@ var sys = sysOps{
 	stat:     func(root *os.Root, name string) (fs.FileInfo, error) { return root.Stat(name) },
 	lstat:    func(root *os.Root, name string) (fs.FileInfo, error) { return root.Lstat(name) },
 	openRoot: func(root *os.Root, name string) (*os.Root, error) { return root.OpenRoot(name) },
-	openBase: func(dir string) (*os.Root, error) { return os.OpenRoot(dotted(dir)) },
+	openBase: openDirPath,
 	fstat:    func(f *os.File) (fs.FileInfo, error) { return f.Stat() },
 	readAll:  io.ReadAll,
 	abs:      filepath.Abs,
@@ -71,6 +73,28 @@ var sys = sysOps{
 	lstatPath: os.Lstat,
 	statPath:  os.Stat,
 	devOf:     hostDev,
+}
+
+// errPathNotDir is openDirPath's refusal of a path whose stat is not a
+// directory.
+var errPathNotDir = errors.New("not a directory")
+
+// openDirPath opens the directory dir by path. It stats dir first (following
+// symlinks, as the open does) and refuses anything that is not a directory
+// without opening it: on wasip1 the open cannot be non-blocking and "name/."
+// does not stop os.OpenRoot from waiting on a FIFO, whose WASI file type
+// carries no directory bit. A stat that fails is returned as is. A swap
+// between the stat and the open is not covered there; on unix the "/." suffix
+// still refuses it at once.
+func openDirPath(dir string) (*os.Root, error) {
+	fi, err := os.Stat(dir)
+	if err == nil && !fi.IsDir() {
+		err = &fs.PathError{Op: "openroot", Path: dir, Err: errPathNotDir}
+	}
+	if err != nil {
+		return nil, err
+	}
+	return os.OpenRoot(dotted(dir))
 }
 
 // isEscape reports an os.Root refusal to leave the root (a ".." or a symlink
@@ -116,7 +140,7 @@ func readSmallOwn(root *os.Root, name, shown string, max int64, own func(*os.Fil
 		}
 		return nil, nil, classify(err, shown)
 	}
-	if !li.Mode().IsRegular() {
+	if !nonblock.IsRegular(li) {
 		return nil, nil, fail(ErrNotRepository, shown, "not a regular file (%v)", li.Mode().Type())
 	}
 	if li.Size() > max {
@@ -134,7 +158,7 @@ func readSmallOwn(root *os.Root, name, shown string, max int64, own func(*os.Fil
 	if err != nil {
 		return nil, nil, classify(err, shown)
 	}
-	if !fi.Mode().IsRegular() {
+	if !nonblock.IsRegular(fi) {
 		return nil, nil, fail(ErrNotRepository, shown, "not a regular file (%v)", fi.Mode().Type())
 	}
 	if !os.SameFile(li, fi) {
@@ -374,10 +398,11 @@ func (c *opener) physical(abs string) (string, error) {
 }
 
 // dir opens the directory abs (already physical) and returns its handle,
-// tracked for closing. The open is the first act, as a directory ("name/."), so
-// nothing is looked at before the object that is then used: a FIFO or a file
-// swapped in is refused at once, and the handle is what ownership and every
-// later read go through.
+// tracked for closing. Beneath the base the open is the first act, as a
+// directory ("name/."), so nothing is looked at before the object that is then
+// used: a FIFO or a file swapped in is refused at once, and the handle is what
+// ownership and every later read go through. With no base the open is by path
+// (openDirPath), which stats first so that a FIFO cannot block it on wasip1.
 func (c *opener) dir(abs string) (*os.Root, error) {
 	var r *os.Root
 	var err error

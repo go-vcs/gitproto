@@ -337,11 +337,16 @@ func readSmall(f *os.File, name string) ([]byte, error) {
 }
 
 // readConfig reads the repository config, which lies outside the objects
-// directory. A symlink is followed, as git does, but the file must be regular
-// and is opened without waiting on a FIFO wherever internal/nonblock.Flag is
-// O_NONBLOCK (not on wasip1: see internal/nonblock/other.go).
+// directory. A symlink is followed, as git does, but the file must be regular,
+// and it is opened without waiting on a FIFO wherever internal/nonblock.Flag is
+// O_NONBLOCK. On wasip1 (Flag is zero) the path is stat'ed first and refused
+// unless its WASI file type is a regular file (see internal/nonblock.IsRegular
+// and internal/nonblock/other.go).
 func readConfig(path string) ([]byte, error) {
-	f, err := os.OpenFile(path, os.O_RDONLY|nonblock.Flag, 0)
+	if mode, bad := nonblock.NotRegular(path); bad {
+		return nil, corrupt("repository config is not a regular file (%v)", mode.Type())
+	}
+	f, err := sys.openPath(path)
 	if err != nil {
 		return nil, err
 	}
@@ -350,7 +355,7 @@ func readConfig(path string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !fi.Mode().IsRegular() {
+	if !nonblock.IsRegular(fi) {
 		return nil, corrupt("repository config is not a regular file (%v)", fi.Mode().Type())
 	}
 	return readSmall(f, path)

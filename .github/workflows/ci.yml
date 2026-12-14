@@ -83,6 +83,26 @@ jobs:
       - run: go vet ./...
       - run: go build ./...
 
+  wasip1-fifo:
+    name: wasip1 FIFO refusal (wazero)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with: { go-version-file: go.mod, check-latest: true, cache: true }
+      - run: GOBIN="$RUNNER_TEMP/bin" go install github.com/tetratelabs/wazero/cmd/wazero@v1.12.0
+      - name: run the FIFO tests under wazero against a host-made FIFO
+        run: |
+          mkdir "$RUNNER_TEMP/fifo"
+          mkfifo "$RUNNER_TEMP/fifo/f"
+          export PATH="$RUNNER_TEMP/bin:$PATH:$(go env GOROOT)/lib/wasm"
+          export GOOS=wasip1 GOARCH=wasm GOWASIRUNTIME=wazero
+          export GITPROTO_WASI_FIFO="$RUNNER_TEMP/fifo/f"
+          go test -count=1 -v -exec go_wasip1_wasm_exec -run 'TestNotRegularHostFIFO' ./internal/nonblock | tee out.txt
+          go test -count=1 -v -exec go_wasip1_wasm_exec -run 'TestOpenRegularHostFIFO' . | tee -a out.txt
+          go test -count=1 -v -exec go_wasip1_wasm_exec -run 'TestOpenDirPathHostFIFO' ./repo | tee -a out.txt
+          test "$(grep -c -- '--- PASS' out.txt)" = 3
+
   race:
     name: race detector
     runs-on: ubuntu-latest

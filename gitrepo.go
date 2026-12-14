@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/go-vcs/gitproto/internal/nonblock"
 	"github.com/go-vcs/gitproto/packfile"
 	"github.com/go-vcs/gitproto/repo"
 )
@@ -436,9 +437,15 @@ var openFn = openNonblock
 // openRegular opens p and checks the HANDLE (fstat), not the path: a path
 // checked by Stat and swapped for a FIFO before the open cannot hang us, since
 // the open does not block, and what was opened is what is judged. On wasip1,
-// where internal/nonblock.Flag is zero, a FIFO at p blocks the open (see
-// internal/nonblock/other.go).
+// where internal/nonblock.Flag is zero, the open can block, so p is stat'ed
+// first and refused unless its WASI file type is a regular file (a FIFO is
+// FILETYPE_UNKNOWN there, which the mode alone cannot tell from a regular
+// file; see internal/nonblock.IsRegular). A swap between that stat and the
+// open is not covered (see internal/nonblock/other.go).
 func openRegular(p string, max int64) (*os.File, error) {
+	if _, bad := nonblock.NotRegular(p); bad {
+		return nil, errNotRegular
+	}
 	f, err := openFn(p)
 	if err != nil {
 		return nil, err
@@ -448,7 +455,7 @@ func openRegular(p string, max int64) (*os.File, error) {
 		f.Close()
 		return nil, err
 	}
-	if !fi.Mode().IsRegular() {
+	if !nonblock.IsRegular(fi) {
 		f.Close()
 		return nil, errNotRegular
 	}
@@ -471,12 +478,13 @@ var (
 func readCommonDir(gitdir string) (string, error) {
 	p := filepath.Join(gitdir, "commondir")
 	// Stat first for the precise message; openRegular then re-checks the handle
-	// it opened, so a file swapped for a FIFO after this check cannot block.
+	// it opened, so a file swapped for a FIFO after this check cannot block
+	// where the open is non-blocking (not on wasip1: see openRegular).
 	fi, err := os.Stat(p)
 	if err != nil {
 		return "", fmt.Errorf("gitproto: failed to read %s: %w", p, err)
 	}
-	if !fi.Mode().IsRegular() {
+	if !nonblock.IsRegular(fi) {
 		return "", fmt.Errorf("gitproto: %s is not a regular file", p)
 	}
 	if fi.Size() > 4096 {
@@ -523,7 +531,7 @@ func validateHeadRef(path string) error {
 		}
 		return errors.New("HEAD is a symlink outside refs/")
 	}
-	if !fi.Mode().IsRegular() {
+	if !nonblock.IsRegular(fi) {
 		return errors.New("HEAD is not a regular file")
 	}
 	f, err := openRegular(path, 1<<62)
@@ -754,7 +762,7 @@ func checkAlternatesAt(objects string, depth int, seen map[string]bool) error {
 		// Missing is the normal case; any other failure to reach the file is
 		// what git's open() meets too, and git warns and goes on without it.
 		return nil
-	case !fi.Mode().IsRegular():
+	case !nonblock.IsRegular(fi):
 		return fmt.Errorf("gitproto: %s is not a regular file (%v)", p, fi.Mode().Type())
 	case fi.Size() > maxAlternatesBytes:
 		return fmt.Errorf("gitproto: %s is larger than %d bytes", p, maxAlternatesBytes)
