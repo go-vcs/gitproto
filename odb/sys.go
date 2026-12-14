@@ -31,7 +31,10 @@ var sys = struct {
 	// The trailing "/." makes the kernel resolve the last component as a
 	// directory: without it a directory swapped for a FIFO between the Stat and
 	// this open blocks until a writer appears (os.OpenRoot opens with no
-	// O_DIRECTORY and no O_NONBLOCK).
+	// O_DIRECTORY and no O_NONBLOCK). On unix only: on wasip1 os.OpenRoot of
+	// "fifo/." still blocks (measured under wazero v1.12.0), so there Open's
+	// Stat, which refuses a FIFO as not a directory, is the check, and a swap
+	// after it is not covered.
 	openBase: func(path string) (*os.Root, error) {
 		return os.OpenRoot(path + string(os.PathSeparator) + ".")
 	},

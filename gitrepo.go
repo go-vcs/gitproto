@@ -478,7 +478,8 @@ var (
 func readCommonDir(gitdir string) (string, error) {
 	p := filepath.Join(gitdir, "commondir")
 	// Stat first for the precise message; openRegular then re-checks the handle
-	// it opened, so a file swapped for a FIFO after this check cannot block.
+	// it opened, so a file swapped for a FIFO after this check cannot block
+	// where the open is non-blocking (not on wasip1: see openRegular).
 	fi, err := os.Stat(p)
 	if err != nil {
 		return "", fmt.Errorf("gitproto: failed to read %s: %w", p, err)

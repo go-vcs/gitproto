@@ -100,7 +100,8 @@ jobs:
           export GITPROTO_WASI_FIFO="$RUNNER_TEMP/fifo/f"
           go test -count=1 -v -exec go_wasip1_wasm_exec -run 'TestNotRegularHostFIFO' ./internal/nonblock | tee out.txt
           go test -count=1 -v -exec go_wasip1_wasm_exec -run 'TestOpenRegularHostFIFO' . | tee -a out.txt
-          test "$(grep -c -- '--- PASS' out.txt)" = 2
+          go test -count=1 -v -exec go_wasip1_wasm_exec -run 'TestOpenDirPathHostFIFO' ./repo | tee -a out.txt
+          test "$(grep -c -- '--- PASS' out.txt)" = 3
 
   race:
     name: race detector
