@@ -116,7 +116,7 @@ func readSmallOwn(root *os.Root, name, shown string, max int64, own func(*os.Fil
 		}
 		return nil, nil, classify(err, shown)
 	}
-	if !li.Mode().IsRegular() {
+	if !nonblock.IsRegular(li) {
 		return nil, nil, fail(ErrNotRepository, shown, "not a regular file (%v)", li.Mode().Type())
 	}
 	if li.Size() > max {
@@ -134,7 +134,7 @@ func readSmallOwn(root *os.Root, name, shown string, max int64, own func(*os.Fil
 	if err != nil {
 		return nil, nil, classify(err, shown)
 	}
-	if !fi.Mode().IsRegular() {
+	if !nonblock.IsRegular(fi) {
 		return nil, nil, fail(ErrNotRepository, shown, "not a regular file (%v)", fi.Mode().Type())
 	}
 	if !os.SameFile(li, fi) {

@@ -14,8 +14,10 @@ package nonblock
 // O_SYNC only), so an open of a FIFO with no writer can block before the
 // fstat that would refuse it. Every caller therefore stats the name first
 // (odb's openBelow, repo's read, and NotRegular for gitproto's openRegular and
-// odb's readConfig), which narrows the risk to a swap between the stat and the
-// open: a FIFO left in place is refused without being opened. A host that
-// swaps a regular file for a FIFO in that window can still block the open; on
-// wasip1 the host's filesystem is trusted not to do that.
+// odb's readConfig) and decides with IsRegular, which on wasip1 reads the WASI
+// file type because a FIFO is FILETYPE_UNKNOWN there and carries no mode type
+// bit. Measured under wazero v1.12.0 only: a FIFO is refused before the open.
+// Other WASI runtimes are not measured. A host that swaps a regular file for a
+// FIFO between the stat and the open can still block the open; on wasip1 the
+// host's filesystem is trusted not to do that.
 const Flag = 0

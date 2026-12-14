@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -34,8 +35,8 @@ func TestReadConfigStatsBeforeOpening(t *testing.T) {
 	}()
 	select {
 	case err := <-done:
-		if err == nil {
-			t.Fatal("readConfig(FIFO) succeeded")
+		if err == nil || !strings.Contains(err.Error(), "not a regular file") {
+			t.Fatalf("readConfig(FIFO) = %v, want the not-a-regular-file refusal", err)
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("readConfig blocked on a FIFO")

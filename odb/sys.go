@@ -100,7 +100,7 @@ func openBelow(root *os.Root, name, what string, dir bool) (*os.File, fs.FileInf
 	if err != nil {
 		return nil, nil, err
 	}
-	if li.IsDir() != dir || (!dir && !li.Mode().IsRegular()) {
+	if li.IsDir() != dir || (!dir && !nonblock.IsRegular(li)) {
 		return nil, nil, corrupt("%s is not a %s (%v)", what, kind, li.Mode().Type())
 	}
 	f, err := sys.open(root, name)
@@ -112,7 +112,7 @@ func openBelow(root *os.Root, name, what string, dir bool) (*os.File, fs.FileInf
 		f.Close()
 		return nil, nil, err
 	}
-	if fi.IsDir() != dir || (!dir && !fi.Mode().IsRegular()) {
+	if fi.IsDir() != dir || (!dir && !nonblock.IsRegular(fi)) {
 		f.Close()
 		return nil, nil, corrupt("%s is not a %s (%v)", what, kind, fi.Mode().Type())
 	}
