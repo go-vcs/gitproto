@@ -19,9 +19,8 @@ import (
 // A path that cannot be stat'ed (missing, unreadable) reports false: the open
 // that follows returns the error callers already handle.
 func NotRegular(path string) (fs.FileMode, bool) {
-	fi, err := os.Stat(path)
-	if err != nil {
-		return 0, false
+	if fi, err := os.Stat(path); err == nil {
+		return fi.Mode(), !fi.Mode().IsRegular()
 	}
-	return fi.Mode(), !fi.Mode().IsRegular()
+	return 0, false
 }
