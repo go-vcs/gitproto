@@ -1,6 +1,8 @@
 package nonblock
 
 import (
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"testing"
@@ -19,15 +21,28 @@ func TestNotRegular(t *testing.T) {
 	}{
 		{"regular file", reg, false},
 		{"directory", dir, true},
-		// A path that cannot be stat'ed is left to the open to report.
-		{"missing", filepath.Join(dir, "missing"), false},
 	} {
-		mode, bad := NotRegular(c.path)
+		mode, bad, err := NotRegular(c.path)
+		if err != nil {
+			t.Errorf("%s: unexpected error %v", c.name, err)
+		}
 		if bad != c.want {
 			t.Errorf("%s: NotRegular = (%v, %v), want bad=%v", c.name, mode, bad, c.want)
 		}
 	}
-	if _, bad := NotRegular(filepath.Join(dir, "missing")); bad {
-		t.Error("a missing path must not be reported as non-regular")
+}
+
+// TestNotRegularMissing: a path that cannot be stat'ed fails closed with the
+// stat error, which still matches fs.ErrNotExist.
+func TestNotRegularMissing(t *testing.T) {
+	mode, bad, err := NotRegular(filepath.Join(t.TempDir(), "missing"))
+	if err == nil {
+		t.Fatal("NotRegular(missing) returned no error: the caller would open it")
+	}
+	if !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("err = %v, want fs.ErrNotExist", err)
+	}
+	if mode != 0 || bad {
+		t.Errorf("NotRegular(missing) = (%v, %v), want (0, false)", mode, bad)
 	}
 }

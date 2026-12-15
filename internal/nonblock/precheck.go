@@ -17,11 +17,14 @@ import (
 // open that is itself rare (a config, a gitfile), so there is a single code
 // path and a unix test can exercise it.
 //
-// A path that cannot be stat'ed (missing, unreadable) reports false: the open
-// that follows returns the error callers already handle.
-func NotRegular(path string) (fs.FileMode, bool) {
-	if fi, err := os.Stat(path); err == nil {
-		return fi.Mode(), !IsRegular(fi)
+// It fails closed: a path that cannot be stat'ed (missing, unreadable parent)
+// returns the os.Stat error as is, so errors.Is(err, fs.ErrNotExist) still
+// matches a missing file, and the caller returns it without opening a path
+// that was never checked. The mode and the bool are zero then.
+func NotRegular(path string) (fs.FileMode, bool, error) {
+	fi, err := os.Stat(path)
+	if err == nil {
+		return fi.Mode(), !IsRegular(fi), nil
 	}
-	return 0, false
+	return 0, false, err
 }

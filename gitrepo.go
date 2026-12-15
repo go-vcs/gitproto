@@ -443,7 +443,11 @@ var openFn = openNonblock
 // file; see internal/nonblock.IsRegular). A swap between that stat and the
 // open is not covered (see internal/nonblock/other.go).
 func openRegular(p string, max int64) (*os.File, error) {
-	if _, bad := nonblock.NotRegular(p); bad {
+	_, bad, serr := nonblock.NotRegular(p)
+	if serr != nil {
+		return nil, serr
+	}
+	if bad {
 		return nil, errNotRegular
 	}
 	f, err := openFn(p)

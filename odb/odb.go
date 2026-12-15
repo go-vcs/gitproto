@@ -343,7 +343,11 @@ func readSmall(f *os.File, name string) ([]byte, error) {
 // unless its WASI file type is a regular file (see internal/nonblock.IsRegular
 // and internal/nonblock/other.go).
 func readConfig(path string) ([]byte, error) {
-	if mode, bad := nonblock.NotRegular(path); bad {
+	mode, bad, serr := nonblock.NotRegular(path)
+	if serr != nil {
+		return nil, serr
+	}
+	if bad {
 		return nil, corrupt("repository config is not a regular file (%v)", mode.Type())
 	}
 	f, err := sys.openPath(path)
