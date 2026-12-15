@@ -25,13 +25,13 @@ func TestNotRegularHostFIFO(t *testing.T) {
 	if err := os.WriteFile(reg, []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if mode, bad := NotRegular(reg); bad {
-		t.Errorf("regular file refused (%v)", mode)
+	if mode, bad, err := NotRegular(reg); err != nil || bad {
+		t.Errorf("regular file refused (%v, %v)", mode, err)
 	}
 	done := make(chan bool, 1)
 	go func() {
-		_, bad := NotRegular(fifo)
-		done <- bad
+		_, bad, err := NotRegular(fifo)
+		done <- bad && err == nil
 	}()
 	select {
 	case bad := <-done:
