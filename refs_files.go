@@ -175,8 +175,7 @@ func (g *GitRepo) refsOf(ctx context.Context, r *repo.Repository, wantPeel bool)
 	}
 
 	refs := make([]Ref, 0, len(names)+1)
-	var peel []int // refs[i] needs git to peel it
-	var in strings.Builder
+	var peel []int // refs[i] needs its tag chain peeled
 	for _, n := range names {
 		fin, finName, err := resolve(n)
 		if err != nil {
@@ -191,12 +190,17 @@ func (g *GitRepo) refsOf(ctx context.Context, r *repo.Repository, wantPeel bool)
 		// refs/heads/, so those are commits.)
 		if fin.loose && !strings.HasPrefix(finName, "refs/heads/") {
 			peel = append(peel, len(refs))
-			in.WriteString(fin.id + "^{}\n")
 		}
 		refs = append(refs, ref)
 	}
 	if wantPeel && len(peel) > 0 {
-		lines, err := g.catFileLines(ctx, in.String(), len(peel))
+		ids := make([]string, len(peel))
+		for k, i := range peel {
+			ids[k] = refs[i].ID
+		}
+		store := &storeHolder{g: g, r: r}
+		defer store.close()
+		lines, err := g.peelBatch(ctx, store, ids)
 		if err != nil {
 			return nil, err
 		}

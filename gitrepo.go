@@ -36,6 +36,11 @@ type GitRepo struct {
 	PackThreads int
 	// NoNativeRefs makes Refs always ask git, never read the ref files.
 	NoNativeRefs bool
+	// NoNativeObjects makes the peel of tags (Refs) and CommonCommits always ask
+	// git cat-file, never read the object store (peel.go). Without it they read
+	// the objects in Go and ask git only when the store cannot answer: alternates,
+	// a non-SHA-1 format, an oversized or corrupt tag.
+	NoNativeObjects bool
 	// Repo is the opened repository the ref files are read through (HEAD and
 	// per-worktree refs from its GitDir, shared refs and packed-refs from its
 	// CommonDir, all on the handles Open validated). Nil means Refs opens Dir
@@ -251,7 +256,6 @@ func (g *GitRepo) refsViaGit(ctx context.Context) ([]Ref, error) {
 	}
 	var refs []Ref
 	var peel []int
-	var in strings.Builder
 	byName := map[string]int{}
 	for line := range strings.SplitSeq(strings.TrimSuffix(string(out), "\n"), "\n") {
 		if line == "" {
@@ -273,18 +277,19 @@ func (g *GitRepo) refsViaGit(ctx context.Context) ([]Ref, error) {
 		// those need git cat-file, in one process for all of them.
 		if f[2] != "" && f[4] == "tag" {
 			peel = append(peel, len(refs))
-			in.WriteString(r.ID + "^{}\n")
 		}
 		refs = append(refs, r)
 	}
+	store := &storeHolder{g: g, r: g.Repo}
+	defer store.close()
 	if len(peel) > 0 {
-		out, err := g.run(ctx, in.String(), "cat-file", "--batch-check=%(objectname)")
+		ids := make([]string, len(peel))
+		for k, i := range peel {
+			ids[k] = refs[i].ID
+		}
+		lines, err := g.peelBatch(ctx, store, ids)
 		if err != nil {
 			return nil, err
-		}
-		lines := strings.Split(strings.TrimSuffix(string(out), "\n"), "\n")
-		if len(lines) != len(peel) {
-			return nil, fmt.Errorf("gitproto: cat-file answered %d lines for %d refs", len(lines), len(peel))
 		}
 		for k, i := range peel {
 			switch {
@@ -316,9 +321,11 @@ func (g *GitRepo) refsViaGit(ctx context.Context) ([]Ref, error) {
 	switch {
 	case ok:
 		head.ID = id
-		if p, ok, err := g.revParse(ctx, "HEAD^{}"); err != nil {
+		p, found, err := g.peelHead(ctx, store, id)
+		if err != nil {
 			return nil, err
-		} else if ok && p != id {
+		}
+		if found && p != id {
 			head.Peeled = p
 		}
 		refs = slices.Insert(refs, 0, head)
@@ -345,7 +352,25 @@ func (g *GitRepo) revParse(ctx context.Context, spec string) (id string, ok bool
 	return id, true, nil
 }
 
-// CommonCommits implements Repository.
+// peelHead is `rev-parse HEAD^{}` of a HEAD that resolved to id: the object
+// store answers when it can, else git does. ok is false when it does not
+// resolve (a missing object).
+func (g *GitRepo) peelHead(ctx context.Context, h *storeHolder, id string) (string, bool, error) {
+	if s := h.get(); s != nil {
+		p, found, err := peelTag(ctx, s, id)
+		if err == nil {
+			return p, found, nil
+		}
+		if ctx.Err() != nil {
+			return "", false, ctx.Err()
+		}
+	}
+	return g.revParse(ctx, "HEAD^{}")
+}
+
+// CommonCommits implements Repository. The object store answers when it can
+// (the id exists and is a commit); git cat-file --batch-check answers when it
+// cannot.
 func (g *GitRepo) CommonCommits(ctx context.Context, ids []string) ([]string, error) {
 	if len(ids) == 0 {
 		return nil, nil
@@ -356,6 +381,16 @@ func (g *GitRepo) CommonCommits(ctx context.Context, ids []string) ([]string, er
 			return nil, fmt.Errorf("gitproto: invalid object id %q", id)
 		}
 		in.WriteString(id + "\n")
+	}
+	h := &storeHolder{g: g, r: g.Repo}
+	defer h.close()
+	if s := h.get(); s != nil {
+		if common, ok := commitsNative(ctx, s, ids); ok {
+			return common, nil
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 	}
 	out, err := g.run(ctx, in.String(), "cat-file", "--batch-check=%(objectname) %(objecttype)")
 	if err != nil {
