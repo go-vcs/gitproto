@@ -101,7 +101,9 @@ jobs:
           go test -count=1 -v -exec go_wasip1_wasm_exec -run 'TestNotRegularHostFIFO' ./internal/nonblock | tee out.txt
           go test -count=1 -v -exec go_wasip1_wasm_exec -run 'TestOpenRegularHostFIFO' . | tee -a out.txt
           go test -count=1 -v -exec go_wasip1_wasm_exec -run 'TestOpenDirPathHostFIFO' ./repo | tee -a out.txt
-          test "$(grep -c -- '--- PASS' out.txt)" = 3
+          go test -count=1 -v -exec go_wasip1_wasm_exec -run 'TestOpenRegularStatFailureNeverOpens' . | tee -a out.txt
+          go test -count=1 -v -exec go_wasip1_wasm_exec -run 'TestReadConfigStatFailureNeverOpens' ./odb | tee -a out.txt
+          test "$(grep -c -- '^--- PASS' out.txt)" = 5
 
   race:
     name: race detector

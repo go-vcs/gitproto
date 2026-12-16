@@ -20,14 +20,6 @@ func TestOpenRegularStatErrorFailsClosed(t *testing.T) {
 	openFn = func(p string) (*os.File, error) { opened++; return old(p) }
 	t.Cleanup(func() { openFn = old })
 
-	_, err := openRegular(filepath.Join(dir, "missing"), 10)
-	if !errors.Is(err, fs.ErrNotExist) {
-		t.Fatalf("missing: err = %v, want fs.ErrNotExist", err)
-	}
-	if opened != 0 {
-		t.Fatal("missing: openFn was called after a failed stat")
-	}
-
 	if os.Geteuid() == 0 {
 		t.Skip("root ignores directory permissions")
 	}
@@ -43,7 +35,7 @@ func TestOpenRegularStatErrorFailsClosed(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { os.Chmod(parent, 0o700) })
-	_, err = openRegular(p, 10)
+	_, err := openRegular(p, 10)
 	if !errors.Is(err, fs.ErrPermission) {
 		t.Fatalf("unreadable parent: err = %v, want fs.ErrPermission", err)
 	}
