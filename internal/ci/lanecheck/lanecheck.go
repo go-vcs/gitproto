@@ -16,6 +16,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -150,18 +151,14 @@ func run(args []string, stdout, stderr io.Writer) int {
 		argv = append(argv, "-run", runPattern(s.want), s.pkg)
 		cmd := exec.Command("go", argv...)
 		cmd.Stderr = stderr
-		pipe, err := cmd.StdoutPipe()
-		if err != nil {
-			fmt.Fprintln(stderr, "lanecheck:", err)
-			return 2
-		}
-		if err := cmd.Start(); err != nil {
-			fmt.Fprintln(stderr, "lanecheck:", err)
-			return 2
-		}
-		bad := verdict(pipe, stdout, s.want)
-		if err := cmd.Wait(); err != nil {
-			bad = append(bad, "go test exited with an error: "+err.Error())
+		var events bytes.Buffer
+		cmd.Stdout = &events
+		// A go that cannot start is reported like any other go test error,
+		// and every expected test is then "missing": red either way.
+		runErr := cmd.Run()
+		bad := verdict(&events, stdout, s.want)
+		if runErr != nil {
+			bad = append(bad, "go test exited with an error: "+runErr.Error())
 		}
 		for _, b := range bad {
 			fmt.Fprintf(stderr, "lanecheck: RED %s: %s\n", s.pkg, b)

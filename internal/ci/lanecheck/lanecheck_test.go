@@ -70,4 +70,8 @@ func TestRunEndToEnd(t *testing.T) {
 	if run([]string{"x=T"}, io.Discard, io.Discard) != 2 {
 		t.Fatal("missing -- accepted")
 	}
+	errb.Reset()
+	if code := run([]string{"--", "no-equals"}, io.Discard, &errb); code != 2 || !strings.Contains(errb.String(), "bad spec") {
+		t.Fatalf("bad spec: code %d, stderr %q", code, errb.String())
+	}
 }
