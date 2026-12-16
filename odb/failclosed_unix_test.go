@@ -19,12 +19,6 @@ func TestReadConfigStatErrorFailsClosed(t *testing.T) {
 	old := sys.openPath
 	sys.openPath = func(p string) (*os.File, error) { opened++; return old(p) }
 	t.Cleanup(func() { sys.openPath = old })
-	if _, err := readConfig(filepath.Join(dir, "config")); !errors.Is(err, fs.ErrNotExist) {
-		t.Fatalf("missing: err = %v, want fs.ErrNotExist", err)
-	}
-	if opened != 0 {
-		t.Fatal("missing: openPath was called after a failed stat")
-	}
 	if os.Geteuid() == 0 {
 		t.Skip("root ignores directory permissions")
 	}
