@@ -95,15 +95,19 @@ jobs:
         run: |
           mkdir "$RUNNER_TEMP/fifo"
           mkfifo "$RUNNER_TEMP/fifo/f"
+          # Build the checker for the host before GOOS=wasip1 is exported.
+          go build -o "$RUNNER_TEMP/lanecheck" ./internal/ci/lanecheck
           export PATH="$RUNNER_TEMP/bin:$PATH:$(go env GOROOT)/lib/wasm"
           export GOOS=wasip1 GOARCH=wasm GOWASIRUNTIME=wazero
           export GITPROTO_WASI_FIFO="$RUNNER_TEMP/fifo/f"
-          go test -count=1 -v -exec go_wasip1_wasm_exec -run 'TestNotRegularHostFIFO' ./internal/nonblock | tee out.txt
-          go test -count=1 -v -exec go_wasip1_wasm_exec -run 'TestOpenRegularHostFIFO' . | tee -a out.txt
-          go test -count=1 -v -exec go_wasip1_wasm_exec -run 'TestOpenDirPathHostFIFO' ./repo | tee -a out.txt
-          go test -count=1 -v -exec go_wasip1_wasm_exec -run 'TestOpenRegularStatFailureNeverOpens' . | tee -a out.txt
-          go test -count=1 -v -exec go_wasip1_wasm_exec -run 'TestReadConfigStatFailureNeverOpens' ./odb | tee -a out.txt
-          test "$(grep -c -- '^--- PASS' out.txt)" = 5
+          # lanecheck anchors each -run, requires every expected test and
+          # subtest to report "pass" (a skip, a miss or a failure is red and
+          # named) and fails when go test does; no pipe masks its status.
+          "$RUNNER_TEMP/lanecheck" -exec go_wasip1_wasm_exec -- \
+            ./internal/nonblock=TestNotRegularHostFIFO \
+            .=TestOpenRegularHostFIFO,TestOpenRegularStatFailureNeverOpens,TestOpenRegularStatFailureNeverOpens/missing,TestOpenRegularStatFailureNeverOpens/file_as_parent \
+            ./repo=TestOpenDirPathHostFIFO \
+            ./odb=TestReadConfigStatFailureNeverOpens,TestReadConfigStatFailureNeverOpens/missing,TestReadConfigStatFailureNeverOpens/file_as_parent
 
   race:
     name: race detector
