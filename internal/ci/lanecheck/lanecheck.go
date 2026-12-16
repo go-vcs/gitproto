@@ -16,7 +16,6 @@ package main
 
 import (
 	"bufio"
-	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -39,8 +38,21 @@ type event struct {
 // that did not pass, plus one per unexpected test that skipped or failed.
 // Non-JSON lines (build output) are echoed to out and otherwise ignored:
 // go test's exit status covers a build failure.
+//
+// Results are keyed by (package, test). A test must report exactly one
+// terminal event: a second one (a later "pass" after a "skip") is red, and a
+// non-pass is never overridden. A wanted test is required in EVERY package
+// the stream carries. Limit: a forged framework line for a test that never ran
+// is indistinguishable from a real event in the stream, so it cannot be caught
+// here.
 func verdict(r io.Reader, out io.Writer, want []string) []string {
-	got := map[string]string{} // test name -> last terminal action
+	type key struct{ pkg, test string }
+	type result struct {
+		action string // first non-pass action, else "pass"
+		n      int    // terminal events seen
+	}
+	got := map[key]*result{}
+	pkgs := map[string]bool{}
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 1<<20), 1<<20)
 	for sc.Scan() {
@@ -53,32 +65,63 @@ func verdict(r io.Reader, out io.Writer, want []string) []string {
 			fmt.Fprint(out, e.Output)
 			continue
 		}
+		if e.Package != "" {
+			pkgs[e.Package] = true
+		}
 		if e.Test == "" {
 			continue
 		}
 		switch e.Action {
 		case "pass", "fail", "skip":
-			got[e.Test] = e.Action
+			k := key{e.Package, e.Test}
+			if r := got[k]; r == nil {
+				got[k] = &result{e.Action, 1}
+			} else {
+				r.n++
+				if r.action == "pass" {
+					r.action = e.Action
+				}
+			}
 		}
 	}
 	var bad []string
 	if err := sc.Err(); err != nil {
 		bad = append(bad, "reading go test output: "+err.Error())
+		// Keep draining: a reader that stops would block go test's writer.
+		_, _ = io.Copy(io.Discard, r)
 	}
+	if len(pkgs) == 0 {
+		pkgs[""] = true // nothing was reported: every wanted test is missing
+	}
+	label := func(pkg, name string) string {
+		if len(pkgs) > 1 {
+			return pkg + " " + name
+		}
+		return name
+	}
+	pkgList := make([]string, 0, len(pkgs))
+	for p := range pkgs {
+		pkgList = append(pkgList, p)
+	}
+	sort.Strings(pkgList)
 	wanted := map[string]bool{}
 	for _, w := range want {
 		wanted[w] = true
-		switch a, ok := got[w]; {
-		case !ok:
-			bad = append(bad, w+": missing (did not run)")
-		case a != "pass":
-			bad = append(bad, w+": "+a+", want pass")
+		for _, p := range pkgList {
+			switch r := got[key{p, w}]; {
+			case r == nil:
+				bad = append(bad, label(p, w)+": missing (did not run)")
+			case r.n > 1:
+				bad = append(bad, fmt.Sprintf("%s: %d terminal events, want 1", label(p, w), r.n))
+			case r.action != "pass":
+				bad = append(bad, label(p, w)+": "+r.action+", want pass")
+			}
 		}
 	}
 	var extra []string
-	for name, a := range got {
-		if !wanted[name] && a != "pass" {
-			extra = append(extra, name+": "+a+" (not in the expected list)")
+	for k, r := range got {
+		if !wanted[k.test] && (r.action != "pass" || r.n > 1) {
+			extra = append(extra, label(k.pkg, k.test)+": "+r.action+" (not in the expected list)")
 		}
 	}
 	sort.Strings(extra)
@@ -96,7 +139,7 @@ func parseSpecs(args []string) ([]spec, error) {
 	var specs []spec
 	for _, a := range args {
 		pkg, list, ok := strings.Cut(a, "=")
-		if !ok || pkg == "" || list == "" {
+		if !ok || pkg == "" || list == "" || strings.HasPrefix(pkg, "-") {
 			return nil, fmt.Errorf("bad spec %q, want import/path=Test[,Test/sub...]", a)
 		}
 		s := spec{pkg: pkg}
@@ -151,12 +194,19 @@ func run(args []string, stdout, stderr io.Writer) int {
 		argv = append(argv, "-run", runPattern(s.want), s.pkg)
 		cmd := exec.Command("go", argv...)
 		cmd.Stderr = stderr
-		var events bytes.Buffer
-		cmd.Stdout = &events
+		// Streamed through an in-process io.Pipe, so output is printed live
+		// (a step cancelled during a hang still shows it) and nothing is
+		// buffered: memory is bounded by the 1 MiB line cap and the set of
+		// test names.
+		pr, pw := io.Pipe()
+		cmd.Stdout = pw
+		done := make(chan []string, 1)
+		go func() { done <- verdict(pr, stdout, s.want) }()
 		// A go that cannot start is reported like any other go test error,
 		// and every expected test is then "missing": red either way.
 		runErr := cmd.Run()
-		bad := verdict(&events, stdout, s.want)
+		_ = pw.Close()
+		bad := <-done
 		if runErr != nil {
 			bad = append(bad, "go test exited with an error: "+runErr.Error())
 		}
