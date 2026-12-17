@@ -93,9 +93,10 @@ func TestPeelTag(t *testing.T) {
 			t.Errorf("%s: %q %v %v", c.name, got, found, err)
 		}
 	}
-	// A commit costs no Read at all: only a tag's headers are read.
+	// A commit costs ONE bounded Read: git parses (and so reads) the object it
+	// lists, so a truncated one fails the way it fails there.
 	s.reads = 0
-	if _, _, err := peelTag(ctx, s, commit); err != nil || s.reads != 0 {
+	if _, _, err := peelTag(ctx, s, commit); err != nil || s.reads != 1 {
 		t.Errorf("reading a commit: %d reads, %v", s.reads, err)
 	}
 }
@@ -263,7 +264,7 @@ func TestStoreHolderOpensOnce(t *testing.T) {
 	dir, _, _ := realRepo(t)
 	g := &GitRepo{Dir: filepath.Join(dir, ".git")}
 	h := &storeHolder{g: g}
-	defer h.close()
+	defer g.Close()
 	first := h.get()
 	if first == nil {
 		t.Fatal("store did not open")
@@ -278,7 +279,7 @@ func TestPeelHeadIsNativeAndHonoursCancel(t *testing.T) {
 	noGit := filepath.Join(t.TempDir(), "no-such-git")
 	g := &GitRepo{Dir: filepath.Join(dir, ".git"), Git: noGit}
 	h := &storeHolder{g: g}
-	defer h.close()
+	defer g.Close()
 	got, ok, err := g.peelHead(context.Background(), h, tag)
 	if err != nil || !ok || got != commit {
 		t.Fatalf("peelHead native: %q %v %v", got, ok, err)

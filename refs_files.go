@@ -199,7 +199,6 @@ func (g *GitRepo) refsOf(ctx context.Context, r *repo.Repository, wantPeel bool)
 			ids[k] = refs[i].ID
 		}
 		store := &storeHolder{g: g, r: r}
-		defer store.close()
 		lines, err := g.peelBatch(ctx, store, ids)
 		if err != nil {
 			return nil, err

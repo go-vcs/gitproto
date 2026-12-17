@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/go-vcs/gitproto/internal/alternates"
 )
 
 // FuzzParseAlternates feeds hostile objects/info/alternates content to the
@@ -42,12 +44,12 @@ func FuzzParseAlternates(f *testing.F) {
 	}
 	base := filepath.Join(root, "base")
 	f.Fuzz(func(t *testing.T, s string) {
-		for _, p := range parseAlternates(s, base) {
+		for _, p := range alternates.Parse(s, base) {
 			if !filepath.IsAbs(p) || strings.IndexByte(p, 0) >= 0 || p != filepath.Clean(p) {
 				t.Fatalf("parseAlternates(%q) kept %q", s, p)
 			}
 		}
-		if u, end, ok := unquoteC(s); ok {
+		if u, end, ok := alternates.UnquoteC(s); ok {
 			if end < 2 || end > len(s) || s[end-1] != '"' {
 				t.Fatalf("unquoteC(%q) = %q, %d", s, u, end)
 			}

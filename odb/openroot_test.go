@@ -136,7 +136,7 @@ func TestOpenRootRefusesAlternates(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(dir, "info"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "info", "alternates"), []byte("# c\n/elsewhere\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "info", "alternates"), []byte("# c\n"+filepath.Join(dir, "info")+"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	root, err := os.OpenRoot(dir)

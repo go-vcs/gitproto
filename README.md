@@ -60,7 +60,11 @@ directly from a "files" repository and through `for-each-ref`,
 `symbolic-ref`, `rev-parse` otherwise; tags are peeled and commits are
 checked by reading the object store through `odb` (no `cat-file` process;
 git decides when `odb` refuses, e.g. alternates; `GitRepo.NoNativeObjects`
-turns it off) (see the
+turns it off). The object store is opened once per `GitRepo` and shared by its
+calls and goroutines (the pack indexes are read once, and rescanned when a
+lookup misses, as git's `reprepare_packed_git` does, so a pack a push adds is
+seen); call `GitRepo.Close` to release it. `GitRepo.GitTimeout` bounds these
+native reads as it bounds the git processes (see the
 bibliography); packs come from `pack-objects --revs --stdout`. Every command line is fixed in
 `gitrepo.go`; no wire input reaches argv (object ids are validated as 40
 lowercase hex digits and written to stdin), no shell is involved, and git runs

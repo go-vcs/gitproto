@@ -59,6 +59,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/go-vcs/gitproto/internal/alternates"
 	"github.com/go-vcs/gitproto/internal/nonblock"
 	"github.com/go-vcs/gitproto/packfile"
 )
@@ -279,7 +280,7 @@ func openRoot(held *os.Root, name string, lim Limits, extra func() error) (*Stor
 	if err != nil {
 		return nil, err
 	}
-	if err := checkAlternates(root); err != nil {
+	if err := checkAlternates(root, name); err != nil {
 		root.Close()
 		return nil, err
 	}
@@ -369,8 +370,13 @@ func configPath(objectsDir string) string {
 	return filepath.Join(filepath.Dir(filepath.Clean(objectsDir)), "config")
 }
 
-// checkAlternates refuses an objects/info/alternates that lists a directory.
-func checkAlternates(root *os.Root) error {
+// checkAlternates refuses an objects/info/alternates that git would read an
+// entry from. What counts as an entry is git's own parse (parse_alternates,
+// ported once in internal/alternates, shared with gitproto's alternates walk):
+// only a "#" in column 0 is a comment, a line of blanks or one with leading
+// blanks is a path, and an entry that does not resolve is skipped as git skips
+// it. name is the objects directory, the base of a relative entry.
+func checkAlternates(root *os.Root, name string) error {
 	f, _, err := openRegular(root, "info/alternates", "objects/info/alternates")
 	switch {
 	case err == nil:
@@ -379,10 +385,8 @@ func checkAlternates(root *os.Root) error {
 		if rerr != nil {
 			return rerr
 		}
-		for _, l := range strings.Split(string(alt), "\n") {
-			if l = strings.TrimSpace(l); l != "" && l[0] != '#' {
-				return wrapf(ErrUnsupported, "objects/info/alternates lists %q: alternates are not read", l)
-			}
+		if l := alternates.Parse(string(alt), name); len(l) > 0 {
+			return wrapf(ErrUnsupported, "objects/info/alternates lists %q: alternates are not read", l[0])
 		}
 	case !errors.Is(err, fs.ErrNotExist):
 		return err
