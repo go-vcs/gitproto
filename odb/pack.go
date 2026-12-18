@@ -17,7 +17,8 @@ type pack struct {
 	fi       fs.FileInfo // the file f was opened from, to tell that it is still there
 	size     int64
 	idx      *idx
-	idxBytes int64 // what the idx holds in memory, counted against MaxIdxTotalBytes
+	idxBytes int64                    // what the idx holds in memory, counted against MaxIdxTotalBytes
+	rev      atomic.Pointer[revIndex] // reverse index, built on first use (rawentry.go)
 
 	// refs counts the holders: the store while it lists the pack, and every
 	// call that found an object in it (a lease). The file is closed when the

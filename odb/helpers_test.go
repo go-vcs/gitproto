@@ -5,8 +5,10 @@ import (
 	"compress/zlib"
 	"crypto/sha1"
 	"encoding/binary"
+	"hash/crc32"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"testing"
 
@@ -128,6 +130,11 @@ func (p *pb) bytes() []byte {
 
 // buildIdx writes an idx v2 for the entries.
 func buildIdx(ids []packfile.ID, offs []int64, packSum []byte) []byte {
+	return buildIdxCRC(ids, offs, nil, packSum)
+}
+
+// buildIdxCRC is buildIdx with the CRC32 of each entry (nil: zeros).
+func buildIdxCRC(ids []packfile.ID, offs []int64, crcs []uint32, packSum []byte) []byte {
 	order := make([]int, len(ids))
 	for i := range order {
 		order[i] = i
@@ -148,8 +155,12 @@ func buildIdx(ids []packfile.ID, offs []int64, packSum []byte) []byte {
 	for _, i := range order {
 		out.Write(ids[i][:])
 	}
-	for range order {
-		out.Write([]byte{0, 0, 0, 0})
+	for _, i := range order {
+		var c uint32
+		if crcs != nil {
+			c = crcs[i]
+		}
+		binary.Write(&out, binary.BigEndian, c)
 	}
 	var large []uint64
 	for _, i := range order {
@@ -173,10 +184,25 @@ func buildIdx(ids []packfile.ID, offs []int64, packSum []byte) []byte {
 func (p *pb) install(t testing.TB, objects string) {
 	t.Helper()
 	pk := p.bytes()
-	installRaw(t, objects, pk, buildIdx(p.ids, p.offs, pk[len(pk)-20:]))
+	installRaw(t, objects, pk, buildIdxCRC(p.ids, p.offs, p.crcs(pk), pk[len(pk)-20:]))
+}
+
+// crcs is the CRC32 of every entry of the pack pk built from p.
+func (p *pb) crcs(pk []byte) []uint32 {
+	ends := append(append([]int64(nil), p.offs...), int64(len(pk)-20))
+	slices.Sort(ends)
+	out := make([]uint32, len(p.offs))
+	for i, o := range p.offs {
+		k, _ := slices.BinarySearch(ends, o)
+		out[i] = crc32.ChecksumIEEE(pk[o:ends[k+1]])
+	}
+	return out
 }
 
 var packSeq int
+
+// lastPack is the base path (no extension) of the pack installRaw wrote last.
+var lastPack string
 
 func installRaw(t testing.TB, objects string, pk, ix []byte) {
 	t.Helper()
@@ -186,6 +212,7 @@ func installRaw(t testing.TB, objects string, pk, ix []byte) {
 		t.Fatal(err)
 	}
 	name := filepath.Join(dir, "pack-"+string(rune('a'+packSeq%26))+itoa(packSeq))
+	lastPack = name
 	if err := os.WriteFile(name+".pack", pk, 0o644); err != nil {
 		t.Fatal(err)
 	}
