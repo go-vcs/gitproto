@@ -376,6 +376,18 @@ bombs under a memory limit; fuzz targets `FuzzParseIdx`, `FuzzEntryHeader`,
 `FuzzLooseDecode`, `FuzzPackEntry` with committed corpora. Bibliography opened:
 `gitformat-pack` and `gitrepository-layout` (git-scm.com/docs, read 2026-12-02).
 
+Raw entries (for a pack writer that reuses stored bytes): `s.Locate(ctx, id)`
+returns an `*odb.Entry` (kind `Kind*`, sizes, pack name, offset, header and data
+length, the delta base offset and id, the idx CRC32 and the pack checksum), and
+`s.ObjectAt(ctx, pack, offset)` finds the object that starts there. `e.Raw()` /
+`e.RawEntry()` read the compressed data / the whole entry in place, and
+`e.VerifyCRC(ctx)` checks the entry against the idx CRC32 (`ErrNoCRC` when the
+idx carries none). An `Entry` holds its pack open: call `e.Close()`. Entry ends
+come from the pack's `.rev` file when present (refused when wrong, never
+silently ignored) or from a reverse index built from the idx (one allocation,
+4 bytes per object); both count against `Limits.MaxIdxTotalBytes`. Loose
+objects are located too (`Entry.Loose`); they have no raw entry.
+
 `odb.OpenRoot(root *os.Root, lim)` opens the store on a handle of the objects
 directory that the caller has already checked, so nothing is resolved by path
 again and a swap of the path after the check cannot redirect the store. The

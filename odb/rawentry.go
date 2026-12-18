@@ -115,18 +115,20 @@ func (e *Entry) VerifyCRC(ctx context.Context) error {
 		return ErrNoCRC
 	}
 	if e.p == nil {
-		return errors.New("odb: entry is closed")
+		return ErrClosed
 	}
 	bp := crcBufs.Get().(*[]byte)
 	defer crcBufs.Put(bp)
 	r := e.RawEntry()
 	var sum uint32
+	var read int64
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		n, err := r.Read(*bp)
 		sum = crc32.Update(sum, crc32.IEEETable, (*bp)[:n])
+		read += int64(n)
 		if err == io.EOF {
 			break
 		}
@@ -134,8 +136,8 @@ func (e *Entry) VerifyCRC(ctx context.Context) error {
 			return err
 		}
 	}
-	if r.Size() != int64(e.HeaderLen)+e.DataLen {
-		return corrupt("pack %s: entry at %d is shorter than recorded", e.Pack, e.Offset)
+	if read != int64(e.HeaderLen)+e.DataLen {
+		return corrupt("pack %s: entry at %d is shorter than recorded (%d of %d bytes)", e.Pack, e.Offset, read, int64(e.HeaderLen)+e.DataLen)
 	}
 	if sum != e.CRC {
 		return corrupt("pack %s: entry %s at %d has CRC32 %08x, the idx records %08x", e.Pack, e.ID, e.Offset, sum, e.CRC)
@@ -396,7 +398,14 @@ func (s *Store) revIndex(ctx context.Context, p *pack) (*revIndex, error) {
 			return nil, wrapf(err, "pack %s", p.name)
 		}
 	}
-	r := &revIndex{order: order}
+	return s.publishRev(p, &revIndex{order: order}, cost)
+}
+
+// publishRev makes r the reverse index of p and charges cost against
+// MaxIdxTotalBytes, unless another call published one first (that one is
+// returned, and nothing is charged twice). The budget is checked again under
+// the lock: two calls on different packs may both have passed the first check.
+func (s *Store) publishRev(p *pack, r *revIndex, cost int64) (*revIndex, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if cur := p.rev.Load(); cur != nil {
@@ -449,10 +458,16 @@ func (s *Store) loadRev(ctx context.Context, p *pack) ([]uint32, error) {
 		return nil, err
 	}
 	defer f.Close()
+	return parseRev(ctx, f, fi.Size(), p)
+}
+
+// parseRev reads the reverse index of p from r, a file of size bytes. A read
+// error is returned wrapped, so the caller can tell it from a bad file.
+func parseRev(ctx context.Context, f io.Reader, size int64, p *pack) ([]uint32, error) {
 	n := p.idx.n
 	want := int64(ridxHeader) + revBytes(n) + 2*20
-	if fi.Size() != want {
-		return nil, corrupt("reverse index of pack %s is %d bytes, %d objects need %d", p.name, fi.Size(), n, want)
+	if size != want {
+		return nil, corrupt("reverse index of pack %s is %d bytes, %d objects need %d", p.name, size, n, want)
 	}
 	h := sha1.New()
 	var hdr [ridxHeader]byte
@@ -477,7 +492,7 @@ func (s *Store) loadRev(ctx context.Context, p *pack) ([]uint32, error) {
 		}
 		c := min(n-done, len(buf)/4)
 		if _, err := io.ReadFull(f, buf[:4*c]); err != nil {
-			return nil, corrupt("reverse index of pack %s: %v", p.name, err)
+			return nil, fmt.Errorf("reverse index of pack %s: %w", p.name, err)
 		}
 		h.Write(buf[:4*c])
 		for j := 0; j < c; j++ {
@@ -487,7 +502,7 @@ func (s *Store) loadRev(ctx context.Context, p *pack) ([]uint32, error) {
 	}
 	var tr [40]byte
 	if _, err := io.ReadFull(f, tr[:]); err != nil {
-		return nil, corrupt("reverse index of pack %s: %v", p.name, err)
+		return nil, fmt.Errorf("reverse index of pack %s: %w", p.name, err)
 	}
 	if [20]byte(tr[:20]) != p.idx.packSum {
 		return nil, corrupt("reverse index of pack %s carries another pack's checksum", p.name)
