@@ -41,7 +41,9 @@ func fakeGit(t *testing.T, replies map[string]reply) *gitproto.GitRepo {
 		}
 	}
 	write(t, filepath.Join(dir, "HEAD"), "ref: refs/heads/main\n")
-	return &gitproto.GitRepo{Dir: dir, Git: bin}
+	// These tests script git's answers; the native object reads have their own
+	// tests (peel_test.go).
+	return &gitproto.GitRepo{Dir: dir, Git: bin, NoNativeObjects: true}
 }
 
 // revKey is the script's key for rev-parse of spec.

@@ -57,7 +57,14 @@ It requires `GIT_PROTOCOL=version=2` and refuses protocol 0 and 1.
 `Repository` is the narrow seam (`Refs`, `CommonCommits`, `WritePack`).
 Milestone 1 implements it with the `git` binary (`GitRepo`): refs are read
 directly from a "files" repository and through `for-each-ref`,
-`symbolic-ref`, `rev-parse`, `cat-file --batch-check` otherwise (see the
+`symbolic-ref`, `rev-parse` otherwise; tags are peeled and commits are
+checked by reading the object store through `odb` (no `cat-file` process;
+git decides when `odb` refuses, e.g. alternates; `GitRepo.NoNativeObjects`
+turns it off). The object store is opened once per `GitRepo` and shared by its
+calls and goroutines (the pack indexes are read once, and rescanned when a
+lookup misses, as git's `reprepare_packed_git` does, so a pack a push adds is
+seen); call `GitRepo.Close` to release it. `GitRepo.GitTimeout` bounds these
+native reads as it bounds the git processes (see the
 bibliography); packs come from `pack-objects --revs --stdout`. Every command line is fixed in
 `gitrepo.go`; no wire input reaches argv (object ids are validated as 40
 lowercase hex digits and written to stdin), no shell is involved, and git runs
@@ -564,7 +571,7 @@ exactly `files`, with no `commondir` and no `reftable/`, is read in Go. A
 reftable or unknown backend, a linked worktree, a detached HEAD, a dangling or
 cyclic symbolic ref, a packed-refs without `fully-peeled`, a malformed or
 oddly named ref: all go to `git for-each-ref`, never guessed at. Loose refs
-outside `refs/heads/` are peeled with one `cat-file --batch-check` (a loose
+outside `refs/heads/` are peeled through `odb` (falling back to one `cat-file --batch-check`) (a loose
 file does not say whether it names a tag); git refuses to write a non-commit
 under `refs/heads/`, so those are taken as commits. Bounds, refused with an
 error: packed-refs 256 MiB, 8 KiB per line or loose file, 64 directory levels

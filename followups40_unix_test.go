@@ -13,6 +13,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/go-vcs/gitproto/internal/alternates"
 	"golang.org/x/sys/unix"
 	"testing"
 	"time"
@@ -399,7 +400,7 @@ func TestUnquoteC(t *testing.T) {
 		{`"\178"`, "", 0, false}, // third digit over 7
 		{`"\377"`, "\xff", 6, true},
 	} {
-		got, end, ok := unquoteC(c.in)
+		got, end, ok := alternates.UnquoteC(c.in)
 		if got != c.want || end != c.end || ok != c.ok {
 			t.Errorf("unquoteC(%q) = %q,%d,%v; want %q,%d,%v", c.in, got, end, ok, c.want, c.end, c.ok)
 		}
@@ -407,13 +408,13 @@ func TestUnquoteC(t *testing.T) {
 }
 
 func TestRealPathGetwdFailure(t *testing.T) {
-	old := getwdFn
-	defer func() { getwdFn = old }()
-	getwdFn = func() (string, error) { return "", errors.New("no cwd") }
-	if p, err := realPath("."); err == nil { // "/." would resolve, so only the error refuses
+	old := alternates.GetwdFn
+	defer func() { alternates.GetwdFn = old }()
+	alternates.GetwdFn = func() (string, error) { return "", errors.New("no cwd") }
+	if p, err := alternates.RealPath("."); err == nil { // "/." would resolve, so only the error refuses
 		t.Fatalf("realPath(.) = %q, nil; want the getwd error", p)
 	}
-	if _, err := realPath("/"); err != nil {
+	if _, err := alternates.RealPath("/"); err != nil {
 		t.Fatalf("absolute path must not need the cwd: %v", err)
 	}
 }
@@ -446,7 +447,7 @@ func TestParseAlternatesLikeGit(t *testing.T) {
 		{"missing entry skipped", p("nope") + "\n" + p("b") + "\n", []string{p("b")}},
 	} {
 		base := p("x/y")
-		got := parseAlternates(c.in, base)
+		got := alternates.Parse(c.in, base)
 		if strings.Join(got, "|") != strings.Join(c.want, "|") {
 			t.Errorf("%s: got %q, want %q", c.name, got, c.want)
 		}

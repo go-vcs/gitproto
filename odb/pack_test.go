@@ -8,6 +8,7 @@ import (
 	"hash"
 	"os"
 	"path/filepath"
+	"runtime"
 	"runtime/debug"
 	"strconv"
 	"strings"
@@ -529,9 +530,31 @@ func TestFormatChecks(t *testing.T) {
 	} else {
 		s.Close()
 	}
-	os.WriteFile(alt, []byte("# c\n/some/other/objects\n"), 0o644)
+	os.WriteFile(alt, []byte("# c\n"+filepath.Join(dir, "info")+"\n"), 0o644)
 	if _, err := Open(dir, Limits{}); !errors.Is(err, ErrUnsupported) {
 		t.Fatalf("alternates: %v", err)
+	}
+	// git skips an entry that is not a directory, so there is nothing to read.
+	os.WriteFile(alt, []byte("# c\n/some/other/objects\n"), 0o644)
+	if s, err := Open(dir, Limits{}); err != nil {
+		t.Fatalf("unresolvable alternate: %v", err)
+	} else {
+		s.Close()
+	}
+	// ...but blanks before a "#" make a path, not a comment (git: only column 0).
+	for _, name := range []string{" #alt", "\t#alt", "  #alt"} {
+		if runtime.GOOS == "windows" && strings.Contains(name, "\t") {
+			// A control character is not valid in an NTFS name: no such
+			// directory can exist there, so no alternate can name it.
+			continue
+		}
+		if err := os.Mkdir(filepath.Join(dir, name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		os.WriteFile(alt, []byte(name+"\n"), 0o644)
+		if _, err := Open(dir, Limits{}); !errors.Is(err, ErrUnsupported) {
+			t.Fatalf("alternate %q: %v", name, err)
+		}
 	}
 	os.Remove(alt)
 	os.Mkdir(alt, 0o755) // unreadable as a file: an error, not "no alternates"

@@ -325,6 +325,7 @@ func TestPeelAnswers(t *testing.T) {
 	run := func(body, code string) ([]Ref, error) {
 		g := layout(t, files)
 		g.Git = fakeGit(t, body, code)
+		g.NoNativeObjects = true // the scripted cat-file is the subject
 		return native(t, g)
 	}
 	peeled := func(refs []Ref, name string) string {

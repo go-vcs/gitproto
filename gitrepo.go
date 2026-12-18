@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/go-vcs/gitproto/internal/alternates"
 	"github.com/go-vcs/gitproto/internal/nonblock"
 	"github.com/go-vcs/gitproto/packfile"
 	"github.com/go-vcs/gitproto/repo"
@@ -36,6 +37,11 @@ type GitRepo struct {
 	PackThreads int
 	// NoNativeRefs makes Refs always ask git, never read the ref files.
 	NoNativeRefs bool
+	// NoNativeObjects makes the peel of tags (Refs) and CommonCommits always ask
+	// git cat-file, never read the object store (peel.go). Without it they read
+	// the objects in Go and ask git only when the store cannot answer: alternates,
+	// a non-SHA-1 format, an oversized or corrupt tag.
+	NoNativeObjects bool
 	// Repo is the opened repository the ref files are read through (HEAD and
 	// per-worktree refs from its GitDir, shared refs and packed-refs from its
 	// CommonDir, all on the handles Open validated). Nil means Refs opens Dir
@@ -46,11 +52,19 @@ type GitRepo struct {
 	// resolve refs (the fallback listing, the peel of a loose ref, rev-parse,
 	// cat-file): such a process can wait forever on a FIFO swapped in for HEAD
 	// or planted at objects/info/alternates. On the deadline the whole process
-	// group is killed (unix). Zero means DefaultGitTimeout. A NEGATIVE value
-	// means NO bound, by design: only an operator's own setting reaches it.
-	// pack-objects is not bounded by it.
+	// group is killed (unix). It bounds the native object reads (peel.go) of one
+	// call the same way, so one setting bounds both paths. Zero means
+	// DefaultGitTimeout. A NEGATIVE value means NO bound, by design: only an
+	// operator's own setting reaches it. pack-objects is not bounded by it.
 	GitTimeout time.Duration
+
+	native *nativeStore // the shared object store, opened on first use (peel.go)
 }
+
+// Close releases the object store the native reads keep open between calls
+// (peel.go). Calls after Close are answered by git. A GitRepo that is never
+// closed holds one store until the process ends.
+func (g *GitRepo) Close() error { return g.nativeStore().close() }
 
 // DefaultGitTimeout is GitRepo.GitTimeout when it is zero.
 const DefaultGitTimeout = 30 * time.Second
@@ -119,19 +133,26 @@ func (g *GitRepo) cmd(ctx context.Context, args ...string) (*exec.Cmd, error) {
 	return c, nil
 }
 
+// bound returns ctx under GitTimeout: the one operator setting that bounds the
+// git processes and the native object reads alike. A negative GitTimeout means
+// no bound (the cancel func is then a no-op).
+func (g *GitRepo) bound(ctx context.Context) (context.Context, context.CancelFunc) {
+	if g.GitTimeout < 0 {
+		return ctx, func() {}
+	}
+	d := g.GitTimeout
+	if d == 0 {
+		d = DefaultGitTimeout
+	}
+	return context.WithTimeout(ctx, d)
+}
+
 // run executes a git command with stdin and returns stdout; a non-zero exit
 // is an *exec.ExitError carrying a bounded stderr. The process runs under
 // GitTimeout (the resource is bounded here, so no caller can forget it).
 func (g *GitRepo) run(ctx context.Context, stdin string, args ...string) ([]byte, error) {
-	if g.GitTimeout >= 0 {
-		d := g.GitTimeout
-		if d == 0 {
-			d = DefaultGitTimeout
-		}
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, d)
-		defer cancel()
-	}
+	ctx, cancel := g.bound(ctx)
+	defer cancel()
 	c, err := g.cmd(ctx, args...)
 	if err != nil {
 		return nil, err
@@ -251,7 +272,6 @@ func (g *GitRepo) refsViaGit(ctx context.Context) ([]Ref, error) {
 	}
 	var refs []Ref
 	var peel []int
-	var in strings.Builder
 	byName := map[string]int{}
 	for line := range strings.SplitSeq(strings.TrimSuffix(string(out), "\n"), "\n") {
 		if line == "" {
@@ -273,18 +293,18 @@ func (g *GitRepo) refsViaGit(ctx context.Context) ([]Ref, error) {
 		// those need git cat-file, in one process for all of them.
 		if f[2] != "" && f[4] == "tag" {
 			peel = append(peel, len(refs))
-			in.WriteString(r.ID + "^{}\n")
 		}
 		refs = append(refs, r)
 	}
+	store := &storeHolder{g: g, r: g.Repo}
 	if len(peel) > 0 {
-		out, err := g.run(ctx, in.String(), "cat-file", "--batch-check=%(objectname)")
+		ids := make([]string, len(peel))
+		for k, i := range peel {
+			ids[k] = refs[i].ID
+		}
+		lines, err := g.peelBatch(ctx, store, ids)
 		if err != nil {
 			return nil, err
-		}
-		lines := strings.Split(strings.TrimSuffix(string(out), "\n"), "\n")
-		if len(lines) != len(peel) {
-			return nil, fmt.Errorf("gitproto: cat-file answered %d lines for %d refs", len(lines), len(peel))
 		}
 		for k, i := range peel {
 			switch {
@@ -316,9 +336,11 @@ func (g *GitRepo) refsViaGit(ctx context.Context) ([]Ref, error) {
 	switch {
 	case ok:
 		head.ID = id
-		if p, ok, err := g.revParse(ctx, "HEAD^{}"); err != nil {
+		p, found, err := g.peelHead(ctx, store, id)
+		if err != nil {
 			return nil, err
-		} else if ok && p != id {
+		}
+		if found && p != id {
 			head.Peeled = p
 		}
 		refs = slices.Insert(refs, 0, head)
@@ -345,7 +367,29 @@ func (g *GitRepo) revParse(ctx context.Context, spec string) (id string, ok bool
 	return id, true, nil
 }
 
-// CommonCommits implements Repository.
+// peelHead is `rev-parse HEAD^{}` of a HEAD that resolved to id: the object
+// store answers when it can, else git does. ok is false when it does not
+// resolve (a missing object).
+func (g *GitRepo) peelHead(ctx context.Context, h *storeHolder, id string) (string, bool, error) {
+	var p string
+	var found bool
+	done, err := g.nativeRun(ctx, h, func(c context.Context, s objectStore) bool {
+		var perr error
+		p, found, perr = peelTag(c, s, id)
+		return perr == nil
+	})
+	if err != nil {
+		return "", false, err
+	}
+	if done {
+		return p, found, nil
+	}
+	return g.revParse(ctx, "HEAD^{}")
+}
+
+// CommonCommits implements Repository. The object store answers when it can
+// (the id exists and is a commit); git cat-file --batch-check answers when it
+// cannot.
 func (g *GitRepo) CommonCommits(ctx context.Context, ids []string) ([]string, error) {
 	if len(ids) == 0 {
 		return nil, nil
@@ -357,11 +401,23 @@ func (g *GitRepo) CommonCommits(ctx context.Context, ids []string) ([]string, er
 		}
 		in.WriteString(id + "\n")
 	}
+	h := &storeHolder{g: g, r: g.Repo}
+	var common []string
+	done, err := g.nativeRun(ctx, h, func(c context.Context, s objectStore) bool {
+		var ok bool
+		common, ok = commitsNative(c, s, ids)
+		return ok
+	})
+	if err != nil {
+		return nil, err
+	}
+	if done {
+		return common, nil
+	}
 	out, err := g.run(ctx, in.String(), "cat-file", "--batch-check=%(objectname) %(objecttype)")
 	if err != nil {
 		return nil, err
 	}
-	var common []string
 	for line := range strings.SplitSeq(strings.TrimSuffix(string(out), "\n"), "\n") {
 		if id, ok := strings.CutSuffix(line, " commit"); ok && ValidOID(id) {
 			common = append(common, id)
@@ -510,7 +566,7 @@ func readCommonDir(gitdir string) (string, error) {
 	if !filepath.IsAbs(c) {
 		c = gitdir + "/" + c
 	}
-	r, err := realPath(c)
+	r, err := alternates.RealPath(c)
 	if err != nil {
 		return "", fmt.Errorf("gitproto: %s names %q: %w", p, c, err)
 	}
@@ -610,143 +666,8 @@ func readAlternates(r io.Reader) ([]byte, error) {
 	return b, nil
 }
 
-// getwdFn is the seam for realPath's working-directory lookup.
-var getwdFn = os.Getwd
-
-// realPath is git's strbuf_realpath: absolute, symbolic links resolved (so a
-// "link/.." entry names what git opens, not the text-cleaned path).
-func realPath(p string) (string, error) {
-	if !filepath.IsAbs(p) {
-		// filepath.Abs would Clean, folding "link/.." textually.
-		wd, err := getwdFn()
-		if err != nil {
-			return "", err
-		}
-		p = wd + "/" + p
-	}
-	return filepath.EvalSymlinks(p)
-}
-
-// unquoteC ports git's unquote_c_style (quote.c, git/git effcdde): s starts at
-// the opening double quote; it returns the unquoted text and the index one past
-// the closing quote. Only the escapes \a \b \f \n \r \t \v \\ \" and three
-// octal digits with a first digit 0-3 are accepted; anything else, or a
-// missing closing quote, is a failure.
-func unquoteC(s string) (string, int, bool) {
-	if s == "" || s[0] != '"' {
-		return "", 0, false
-	}
-	var sb strings.Builder
-	i := 1
-	for {
-		j := strings.IndexAny(s[i:], "\"\\")
-		if j < 0 {
-			return "", 0, false
-		}
-		sb.WriteString(s[i : i+j])
-		i += j
-		c := s[i]
-		i++
-		if c == '"' {
-			return sb.String(), i, true
-		}
-		if i >= len(s) {
-			return "", 0, false
-		}
-		ch := s[i]
-		i++
-		switch ch {
-		case 'a':
-			ch = '\a'
-		case 'b':
-			ch = '\b'
-		case 'f':
-			ch = '\f'
-		case 'n':
-			ch = '\n'
-		case 'r':
-			ch = '\r'
-		case 't':
-			ch = '\t'
-		case 'v':
-			ch = '\v'
-		case '\\', '"':
-		case '0', '1', '2', '3':
-			if i+1 >= len(s) || s[i] < '0' || s[i] > '7' || s[i+1] < '0' || s[i+1] > '7' {
-				return "", 0, false
-			}
-			ch = (ch-'0')<<6 | (s[i]-'0')<<3 | (s[i+1] - '0')
-			i += 2
-		default:
-			return "", 0, false
-		}
-		sb.WriteByte(ch)
-	}
-}
-
-// parseAlternates ports parse_alternates (odb/source-files.c, git/git
-// effcdde) for a "\n"-separated file: a C string (cut at a NUL); "#" consumes
-// to the separator; a quoted entry that unquotes is taken, one that does not
-// is taken raw to the separator; one character after the entry is skipped
-// (so text trailing a closing quote is read on from its second character); a
-// relative entry is joined to the realpath of base; the result is realpath'd,
-// and an entry that does not resolve is skipped.
-func parseAlternates(s, base string) []string {
-	if i := strings.IndexByte(s, 0); i >= 0 {
-		s = s[:i]
-	}
-	var out []string
-	for len(s) > 0 {
-		var entry string
-		end := -1
-		switch {
-		case s[0] == '#':
-			end = len(s)
-			if i := strings.IndexByte(s, '\n'); i >= 0 {
-				end = i
-			}
-		case s[0] == '"':
-			if u, e, ok := unquoteC(s); ok {
-				entry, end = u, e
-			}
-		}
-		if end < 0 {
-			end = len(s)
-			if i := strings.IndexByte(s, '\n'); i >= 0 {
-				end = i
-			}
-			entry = s[:end]
-		}
-		if end < len(s) {
-			end++
-		}
-		s = s[end:]
-		// git keeps the entry as a C string: an escaped \000 ends it.
-		if i := strings.IndexByte(entry, 0); i >= 0 {
-			entry = entry[:i]
-		}
-		if entry == "" {
-			continue
-		}
-		path := entry
-		if !filepath.IsAbs(entry) && base != "" {
-			rb, err := realPath(base)
-			if err != nil {
-				continue
-			}
-			path = rb + "/" + entry
-		}
-		r, err := realPath(path)
-		if err != nil {
-			continue
-		}
-		out = append(out, r)
-	}
-	return out
-}
-
 func checkAlternatesAt(objects string, depth int, seen map[string]bool) error {
-	if r, err := realPath(objects); err == nil {
+	if r, err := alternates.RealPath(objects); err == nil {
 		objects = r
 	}
 	objects = filepath.Clean(objects)
@@ -783,7 +704,7 @@ func checkAlternatesAt(objects string, depth int, seen map[string]bool) error {
 	if err != nil {
 		return fmt.Errorf("gitproto: %s: %w", p, err)
 	}
-	for _, line := range parseAlternates(string(b), objects) {
+	for _, line := range alternates.Parse(string(b), objects) {
 		// git skips an entry that is not a usable directory
 		// (odb_files_dir_is_usable) and reads on.
 		if st, err := os.Stat(line); err != nil || !st.IsDir() {

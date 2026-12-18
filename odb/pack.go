@@ -3,6 +3,7 @@ package odb
 import (
 	"context"
 	"io"
+	"io/fs"
 	"os"
 	"sync/atomic"
 
@@ -13,6 +14,7 @@ import (
 type pack struct {
 	name     string
 	f        *os.File
+	fi       fs.FileInfo // the file f was opened from, to tell that it is still there
 	size     int64
 	idx      *idx
 	idxBytes int64 // what the idx holds in memory, counted against MaxIdxTotalBytes

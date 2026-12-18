@@ -59,6 +59,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/go-vcs/gitproto/internal/alternates"
 	"github.com/go-vcs/gitproto/internal/nonblock"
 	"github.com/go-vcs/gitproto/packfile"
 )
@@ -228,6 +229,13 @@ var _ packfile.Store = (*Store)(nil)
 // outside the objects directory) is read by path. A caller that has already
 // validated the repository holds a directory handle instead: see OpenRoot.
 func Open(objectsDir string, lim Limits) (*Store, error) {
+	return OpenContext(context.Background(), objectsDir, lim)
+}
+
+// OpenContext is Open with a context: the loading of the pack indexes, which
+// reads every one of them, stops with the context's error once ctx is done, and
+// the store is not returned.
+func OpenContext(ctx context.Context, objectsDir string, lim Limits) (*Store, error) {
 	lim, err := lim.withDefaults()
 	if err != nil {
 		return nil, err
@@ -244,7 +252,7 @@ func Open(objectsDir string, lim Limits) (*Store, error) {
 		return nil, err
 	}
 	defer root.Close() // the store holds its own handle on the same directory
-	return openRoot(root, objectsDir, lim, func() error { return checkConfig(objectsDir) })
+	return openRoot(ctx, root, objectsDir, lim, func() error { return checkConfig(objectsDir) })
 }
 
 // OpenRoot opens the objects directory that root is a handle on, so that
@@ -262,6 +270,11 @@ func Open(objectsDir string, lim Limits) (*Store, error) {
 // so they are the caller's to validate (Open does it for its path). A caller
 // that has not checked that objectFormat is sha1 must not use OpenRoot.
 func OpenRoot(root *os.Root, lim Limits) (*Store, error) {
+	return OpenRootContext(context.Background(), root, lim)
+}
+
+// OpenRootContext is OpenRoot with a context, as OpenContext is to Open.
+func OpenRootContext(ctx context.Context, root *os.Root, lim Limits) (*Store, error) {
 	if root == nil {
 		return nil, errors.New("odb: OpenRoot: nil root")
 	}
@@ -269,17 +282,17 @@ func OpenRoot(root *os.Root, lim Limits) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	return openRoot(root, root.Name(), lim, nil)
+	return openRoot(ctx, root, root.Name(), lim, nil)
 }
 
 // openRoot is the one implementation behind Open and OpenRoot. extra, when not
 // nil, runs after the alternates check (Open's by-path config check).
-func openRoot(held *os.Root, name string, lim Limits, extra func() error) (*Store, error) {
+func openRoot(ctx context.Context, held *os.Root, name string, lim Limits, extra func() error) (*Store, error) {
 	root, err := held.OpenRoot(".")
 	if err != nil {
 		return nil, err
 	}
-	if err := checkAlternates(root); err != nil {
+	if err := checkAlternates(root, name); err != nil {
 		root.Close()
 		return nil, err
 	}
@@ -292,7 +305,7 @@ func openRoot(held *os.Root, name string, lim Limits, extra func() error) (*Stor
 	s := &Store{dir: name, root: root, lim: lim, known: map[string]*pack{}, bad: map[string]badPack{}}
 	empty := []*pack{}
 	s.packs.Store(&empty)
-	if err := s.rescan(forceScan); err != nil {
+	if err := s.rescan(ctx, forceScan); err != nil {
 		s.Close()
 		return nil, err
 	}
@@ -369,8 +382,13 @@ func configPath(objectsDir string) string {
 	return filepath.Join(filepath.Dir(filepath.Clean(objectsDir)), "config")
 }
 
-// checkAlternates refuses an objects/info/alternates that lists a directory.
-func checkAlternates(root *os.Root) error {
+// checkAlternates refuses an objects/info/alternates that git would read an
+// entry from. What counts as an entry is git's own parse (parse_alternates,
+// ported once in internal/alternates, shared with gitproto's alternates walk):
+// only a "#" in column 0 is a comment, a line of blanks or one with leading
+// blanks is a path, and an entry that does not resolve is skipped as git skips
+// it. name is the objects directory, the base of a relative entry.
+func checkAlternates(root *os.Root, name string) error {
 	f, _, err := openRegular(root, "info/alternates", "objects/info/alternates")
 	switch {
 	case err == nil:
@@ -379,10 +397,8 @@ func checkAlternates(root *os.Root) error {
 		if rerr != nil {
 			return rerr
 		}
-		for _, l := range strings.Split(string(alt), "\n") {
-			if l = strings.TrimSpace(l); l != "" && l[0] != '#' {
-				return wrapf(ErrUnsupported, "objects/info/alternates lists %q: alternates are not read", l)
-			}
+		if l := alternates.Parse(string(alt), name); len(l) > 0 {
+			return wrapf(ErrUnsupported, "objects/info/alternates lists %q: alternates are not read", l[0])
 		}
 	case !errors.Is(err, fs.ErrNotExist):
 		return err
@@ -458,18 +474,27 @@ const forceScan = ^uint64(0)
 // failure is remembered with the stat of the two files, so an unchanged bad
 // pack is not read again by every miss, and an unchanged settled directory is
 // not listed again (settleWindow).
-func (s *Store) rescan(seq uint64) error {
+//
+// ctx bounds the scan: a scan that ctx stops returns ctx's error and is not
+// shared with the callers that arrive after it (they scan for themselves).
+func (s *Store) rescan(ctx context.Context, seq uint64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed.Load() {
 		return ErrClosed
 	}
-	if seq != forceScan && s.started.Load() != seq {
+	if seq != forceScan && s.started.Load() != seq && !isCtxErr(s.lastErr) {
 		return s.lastErr
 	}
 	s.started.Add(1)
-	s.lastErr = s.scan()
+	s.lastErr = s.scan(ctx)
 	return s.lastErr
+}
+
+// isCtxErr reports a context's own error: what a scan that was stopped
+// returns, and no answer about the directory.
+func isCtxErr(err error) bool {
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
 
 func sameStat(a, b fs.FileInfo) bool {
@@ -477,11 +502,14 @@ func sameStat(a, b fs.FileInfo) bool {
 }
 
 // listPacks returns the base names (pack-xxx) of the idx files in objects/pack.
-func (s *Store) listPacks(d *os.File) ([]string, error) {
+func (s *Store) listPacks(ctx context.Context, d *os.File) ([]string, error) {
 	listed()
 	var names []string
 	total := 0
 	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		ents, err := d.ReadDir(1024)
 		for _, e := range ents {
 			if total++; total > maxPackDirEntries {
@@ -500,7 +528,7 @@ func (s *Store) listPacks(d *os.File) ([]string, error) {
 	}
 }
 
-func (s *Store) scan() error {
+func (s *Store) scan(ctx context.Context) error {
 	d, dfi, err := openDir(s.root, "pack", "objects/pack")
 	var names []string
 	var sig dirSig
@@ -512,7 +540,7 @@ func (s *Store) scan() error {
 		// dfi was read before the listing: a change in between shows as a
 		// later mtime at the next scan, never as a missed one.
 		listedAt := time.Now()
-		if names, err = s.listPacks(d); err == nil {
+		if names, err = s.listPacks(ctx, d); err == nil {
 			sig = dirSig{fi: dfi, settled: listedAt.Sub(dfi.ModTime()) > settleWindow}
 		}
 	}
@@ -526,9 +554,11 @@ func (s *Store) scan() error {
 	}
 	changed := false
 	// A pack whose idx is gone from the directory was deleted (gc, repack):
-	// let it go, its descriptor and idx with it, once no call reads it.
+	// let it go, its descriptor and idx with it, once no call reads it. So is
+	// one whose file is gone or is another file now: its idx may still be
+	// listed, and a repack can install a new pack under the same name.
 	for name, p := range s.known {
-		if !live[name] {
+		if !live[name] || !s.packCurrent(p) {
 			delete(s.known, name)
 			s.idxTotal -= p.idxBytes
 			p.unref()
@@ -541,7 +571,7 @@ func (s *Store) scan() error {
 		}
 	}
 	sort.Strings(names)
-	var first error
+	var first, stopped error
 	onlyBad := true // every error so far is a remembered bad pack, unchanged
 	note := func(err error) {
 		if first == nil {
@@ -550,6 +580,9 @@ func (s *Store) scan() error {
 		onlyBad = false
 	}
 	for _, name := range names {
+		if stopped = ctx.Err(); stopped != nil {
+			break // what was loaded stays and is published below; no signature is kept
+		}
 		if s.known[name] != nil {
 			continue
 		}
@@ -610,6 +643,9 @@ func (s *Store) scan() error {
 		}
 		sort.Slice(next, func(i, j int) bool { return next[i].name < next[j].name })
 		s.packs.Store(&next)
+	}
+	if stopped != nil {
+		return stopped
 	}
 	// A remembered bad pack does not keep the directory from settling: the
 	// signature is kept with its error, and badUnchanged re-stats those packs.
@@ -690,16 +726,32 @@ func (s *Store) openPack(name string) (*pack, error) {
 		return nil, corrupt("idx of pack %s carries another pack's checksum", name)
 	}
 	ok = true
-	p := &pack{name: name, f: pf, size: fi.Size(), idx: x, idxBytes: int64(len(data))}
+	p := &pack{name: name, f: pf, fi: fi, size: fi.Size(), idx: x, idxBytes: int64(len(data))}
 	p.refs.Store(1)
 	return p, nil
 }
 
+// packCurrent reports whether the pack file is still the file the store opened.
+// The open descriptor keeps a deleted file readable, so without this a store
+// that outlives a gc keeps answering from a pack the repository no longer has.
+func (s *Store) packCurrent(p *pack) bool {
+	fi, err := s.root.Lstat("pack/" + p.name + ".pack")
+	return err == nil && os.SameFile(fi, p.fi)
+}
+
 // findPacked finds id in the packs and takes a reference on the pack that
 // holds it, for the lease's lifetime.
+//
+// A pack whose file is gone is skipped, so the lookup misses and missRescan
+// drops it. git does the same check: packfile_fill_entry (packfile.c) says "We
+// better make sure the packfile is still here and can be accessed before
+// supplying that answer, as it may have been deleted since the index was
+// loaded!". Its is_pack_valid takes an already open pack as valid (pack_fd !=
+// -1), which suits a process that lives for one request; this store lives as
+// long as the repository, so it stats on every hit (one lstat).
 func (s *Store) findPacked(l *lease, id packfile.ID) (*pack, int64, bool) {
 	for _, p := range *s.packs.Load() {
-		if i, ok := p.idx.lookup(id); ok && l.take(p) {
+		if i, ok := p.idx.lookup(id); ok && s.packCurrent(p) && l.take(p) {
 			return p, p.idx.offset(i), true
 		}
 	}
@@ -717,7 +769,7 @@ func (s *Store) missRescan(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return s.rescan(s.started.Load())
+	return s.rescan(ctx, s.started.Load())
 }
 
 // retry reports whether a first lookup, ending in err, is worth a rescan and a
