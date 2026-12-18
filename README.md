@@ -58,19 +58,21 @@ It requires `GIT_PROTOCOL=version=2` and refuses protocol 0 and 1.
 Milestone 1 implements it with the `git` binary (`GitRepo`): refs are read
 directly from a "files" repository and through `for-each-ref`,
 `symbolic-ref`, `rev-parse` otherwise; tags are peeled and commits are
-checked by reading the object store through `odb` (no `cat-file` process;
-git decides when `odb` refuses, e.g. alternates; `GitRepo.NoNativeObjects`
-turns it off). The object store is opened once per `GitRepo` and shared by its
+checked by reading the object store through `odb` (no `cat-file` process when
+the native read answers; git decides when `odb` refuses, e.g. alternates;
+`GitRepo.NoNativeObjects` turns it off). The object store is opened once per `GitRepo` and shared by its
 calls and goroutines (the pack indexes are read once, and rescanned when a
 lookup misses, as git's `reprepare_packed_git` does, so a pack a push adds is
 seen); call `GitRepo.Close` to release it. `GitRepo.GitTimeout` bounds these
 native reads as it bounds the git processes (see the
-bibliography). On a files repository `Refs` (with tags) and `CommonCommits`
-therefore start no process (one each before); on a 30 000-object pack the first
-call allocates 865 632 B (the idx load), later calls 4 792 B. Time against git
-is not measured yet (#57). Falls back to `git` for: reftable
-(`for-each-ref`, `symbolic-ref`), a non-SHA-1 object format, a tag chain deeper
-than 64, and a tag git would refuse. Packs come from `pack-objects --revs --stdout`. Every command line is fixed in
+bibliography). When the native read answers, `Refs` (with loose tags to peel) and
+`CommonCommits` start no process (one `cat-file` each before); on a 30 000-object
+pack the first call allocates about 865 632 B (the idx load), later calls about
+4 792 B. Time against git is not measured yet (#57). `git` still answers for:
+reftable (`for-each-ref`, `symbolic-ref`), alternates, a non-SHA-1 object
+format or anything else `odb` refuses, a tag over 1 MiB, a corrupt object, a tag
+chain deeper than 64, and a tag git would refuse (one `cat-file` for the refs
+concerned). Packs come from `pack-objects --revs --stdout`. Every command line is fixed in
 `gitrepo.go`; no wire input reaches argv (object ids are validated as 40
 lowercase hex digits and written to stdin), no shell is involved, and git runs
 with a minimal environment (`GIT_DIR`, no user or system config, no replace
@@ -576,7 +578,7 @@ exactly `files`, with no `commondir` and no `reftable/`, is read in Go. A
 reftable or unknown backend, a linked worktree, a detached HEAD, a dangling or
 cyclic symbolic ref, a packed-refs without `fully-peeled`, a malformed or
 oddly named ref: all go to `git for-each-ref`, never guessed at. Loose refs
-outside `refs/heads/` are peeled through `odb` (a loose
+outside `refs/heads/` are peeled through `odb` (falling back to one `cat-file --batch-check` when `odb` refuses) (a loose
 file does not say whether it names a tag); git refuses to write a non-commit
 under `refs/heads/`, so those are taken as commits. Bounds, refused with an
 error: packed-refs 256 MiB, 8 KiB per line or loose file, 64 directory levels
