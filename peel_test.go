@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -147,6 +148,9 @@ func TestAlternateWithBlanksBeforeHashIsAPath(t *testing.T) {
 	ctx := context.Background()
 	for _, name := range []string{" #alt", "\t#alt", "  #alt"} {
 		t.Run(strings.ReplaceAll(name, "\t", "tab"), func(t *testing.T) {
+			if runtime.GOOS == "windows" && strings.Contains(name, "\t") {
+				t.Skip("a tab is not valid in an NTFS name: no such directory can exist, so no alternate can name it")
+			}
 			other := filepath.Join(t.TempDir(), "other.git")
 			git(t, filepath.Dir(other), "init", "-q", "--bare", other)
 			if err := os.Symlink(filepath.Join(f.Bare, "objects"), filepath.Join(other, "objects", name)); err != nil {

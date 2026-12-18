@@ -190,7 +190,7 @@ func (g *GitRepo) peelBatch(ctx context.Context, h *storeHolder, ids []string) (
 	var lines []string
 	done, err := g.nativeRun(ctx, h, func(c context.Context, s objectStore) bool {
 		var perr error
-		lines, perr = peelAll(c, s, ids)
+		lines, perr = peelStore(c, s, ids)
 		return perr == nil
 	})
 	if err != nil {
@@ -206,6 +206,10 @@ func (g *GitRepo) peelBatch(ctx context.Context, h *storeHolder, ids []string) (
 	}
 	return g.catFileLines(ctx, in.String(), len(ids))
 }
+
+// peelStore is peelAll; a variable so that a test can make the native read block
+// on its context.
+var peelStore = peelAll
 
 func peelAll(ctx context.Context, s objectStore, ids []string) ([]string, error) {
 	lines := make([]string, len(ids))

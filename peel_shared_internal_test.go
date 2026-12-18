@@ -173,15 +173,22 @@ func TestCloseReleasesTheStoreAndGitAnswers(t *testing.T) {
 	}
 }
 
-// GitTimeout bounds the native read too: a deadline that has already passed is
-// an error of the call, not a silent fallback to a git process.
+// GitTimeout bounds the native read too: a native read still running when the
+// deadline passes ends with the deadline as the error of the call, not a silent
+// fallback to a git process. The read blocks on its context, so the test does
+// not depend on the clock's resolution (a read that finishes before the
+// deadline is an answer, and on a coarse clock a tiny timeout may not have
+// expired by then).
 func TestGitTimeoutBoundsTheNativeRead(t *testing.T) {
 	dir, commit, _ := realRepo(t)
-	g := &GitRepo{Dir: filepath.Join(dir, ".git"), Git: filepath.Join(t.TempDir(), "no-such-git"), GitTimeout: time.Nanosecond}
+	g := &GitRepo{Dir: filepath.Join(dir, ".git"), Git: filepath.Join(t.TempDir(), "no-such-git"), GitTimeout: time.Millisecond}
 	defer g.Close()
-	_, err := g.CommonCommits(context.Background(), []string{commit})
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("CommonCommits under a 1 ns GitTimeout: %v", err)
+	done, err := g.nativeRun(context.Background(), &storeHolder{g: g}, func(c context.Context, _ objectStore) bool {
+		<-c.Done()
+		return false
+	})
+	if done || err != context.DeadlineExceeded {
+		t.Fatalf("a native read blocked past GitTimeout: done=%v err=%v", done, err)
 	}
 	g.GitTimeout = -1
 	if got, err := g.CommonCommits(context.Background(), []string{commit}); err != nil || len(got) != 1 {
@@ -189,12 +196,19 @@ func TestGitTimeoutBoundsTheNativeRead(t *testing.T) {
 	}
 }
 
-// The deadline of a native peel is the call's error too: git is not asked.
+// The deadline of a native peel is the call's error too: git is not asked. The
+// store is a seam that blocks on its context, so no clock resolution is needed.
 func TestGitTimeoutBoundsTheNativePeel(t *testing.T) {
 	dir, commit, _ := realRepo(t)
-	g := &GitRepo{Dir: filepath.Join(dir, ".git"), Git: filepath.Join(t.TempDir(), "no-such-git"), GitTimeout: time.Nanosecond}
+	g := &GitRepo{Dir: filepath.Join(dir, ".git"), Git: filepath.Join(t.TempDir(), "no-such-git"), GitTimeout: time.Millisecond}
 	defer g.Close()
+	prev := peelStore
+	peelStore = func(c context.Context, _ objectStore, _ []string) ([]string, error) {
+		<-c.Done()
+		return nil, c.Err()
+	}
 	lines, err := g.peelBatch(context.Background(), &storeHolder{g: g}, []string{commit})
+	peelStore = prev
 	// The deadline itself, not a git error that wraps one: git was not asked.
 	if err != context.DeadlineExceeded || lines != nil {
 		t.Fatalf("peelBatch under a 1 ns GitTimeout: %v %v", lines, err)

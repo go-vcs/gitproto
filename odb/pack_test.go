@@ -8,6 +8,7 @@ import (
 	"hash"
 	"os"
 	"path/filepath"
+	"runtime"
 	"runtime/debug"
 	"strconv"
 	"strings"
@@ -542,6 +543,11 @@ func TestFormatChecks(t *testing.T) {
 	}
 	// ...but blanks before a "#" make a path, not a comment (git: only column 0).
 	for _, name := range []string{" #alt", "\t#alt", "  #alt"} {
+		if runtime.GOOS == "windows" && strings.Contains(name, "\t") {
+			// A control character is not valid in an NTFS name: no such
+			// directory can exist there, so no alternate can name it.
+			continue
+		}
 		if err := os.Mkdir(filepath.Join(dir, name), 0o755); err != nil {
 			t.Fatal(err)
 		}
