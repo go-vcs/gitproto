@@ -13,6 +13,9 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/go-vcs/gitproto/odb"
+	"github.com/go-vcs/gitproto/packfile"
 )
 
 // bigRepo makes a repository whose single pack has n blobs besides one commit,
@@ -203,5 +206,102 @@ func TestTagTargetMatchesGitsMinimumShape(t *testing.T) {
 	}
 	if _, _, err := tagTarget([]byte(tagOf(good, "commit"))); err != nil {
 		t.Errorf("a well-formed tag: %v", err)
+	}
+}
+
+// Each line of a header git requires is required here, with the buffer long
+// enough (64 bytes or more) that the size floor is not what refuses it; and the
+// floor itself is exactly hexsz + 24: 63 bytes refused, 64 accepted.
+func TestTagTargetRefusesEachMalformedHeader(t *testing.T) {
+	good := oidN(1)
+	pad := "xxxxxxxxxxxxxxxxxxxx"
+	for name, data := range map[string]string{
+		"63 bytes":           "object " + good + "\ntype tag\ntag x\n",
+		"id not newline":     "object " + good + "Xtype commit\ntag t\n" + pad,
+		"id not hex":         "object " + strings.Repeat("z", 40) + "\ntype commit\ntag t\n" + pad,
+		"no type keyword":    "object " + good + "\ncommit\ntag t\n" + pad,
+		"no object keyword":  "objekt " + good + "\ntype commit\ntag t\n" + pad,
+		"unterminated type":  "object " + good + "\ntype commit" + pad + pad,
+		"no tag keyword":     "object " + good + "\ntype commit\nt x\n" + pad,
+		"type then no lines": "object " + good + "\ntype commit\n" + pad + pad,
+	} {
+		if id, typ, err := tagTarget([]byte(data)); !errors.Is(err, errNativeRefused) {
+			t.Errorf("%s: %q %v %v", name, id, typ, err)
+		}
+	}
+	id, typ, err := tagTarget([]byte("object " + good + "\ntype blob\ntag x\n"))
+	if err != nil || id.String() != good || typ != packfile.Blob {
+		t.Errorf("the 64-byte tag: %v %v %v", id, typ, err)
+	}
+}
+
+// A holder asks once: a refusal stands for the rest of the call, even if the
+// repository would answer now.
+func TestStoreHolderAsksOnce(t *testing.T) {
+	dir, _, _ := realRepo(t)
+	g := &GitRepo{Dir: filepath.Join(dir, ".git"), NoNativeObjects: true}
+	defer g.Close()
+	h := &storeHolder{g: g}
+	if h.get() != nil {
+		t.Fatal("NoNativeObjects still gave a store")
+	}
+	g.NoNativeObjects = false
+	if h.get() != nil {
+		t.Error("the holder asked a second time")
+	}
+	if (&storeHolder{g: g}).get() == nil {
+		t.Error("a fresh holder of the same repository has no store")
+	}
+}
+
+// With no store, nativeRun says git must answer and does not call f.
+func TestNativeRunWithoutStoreLeavesItToGit(t *testing.T) {
+	g := &GitRepo{Dir: t.TempDir(), NoNativeObjects: true}
+	called := false
+	done, err := g.nativeRun(context.Background(), &storeHolder{g: g}, func(context.Context, objectStore) bool {
+		called = true
+		return true
+	})
+	if done || err != nil || called {
+		t.Errorf("done=%v err=%v called=%v", done, err, called)
+	}
+}
+
+// Close of a GitRepo that never opened a store is a no-op that still shuts it.
+func TestCloseBeforeAnyStore(t *testing.T) {
+	g := &GitRepo{Dir: t.TempDir()}
+	if err := g.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if n := g.nativeStore(); !n.closed || n.s != nil {
+		t.Errorf("closed=%v s=%v", n.closed, n.s)
+	}
+}
+
+// A store that comes with an error is not used, and not kept.
+func TestOpenErrorHoldsNoStore(t *testing.T) {
+	dir, _, _ := realRepo(t)
+	g := &GitRepo{Dir: filepath.Join(dir, ".git")}
+	defer g.Close()
+	old := openStore
+	defer func() { openStore = old }()
+	var leaked *odb.Store
+	openStore = func(d string, l odb.Limits) (*odb.Store, error) {
+		s, err := odb.Open(d, l)
+		leaked = s
+		if err != nil {
+			return nil, err
+		}
+		return s, errors.New("refused after opening")
+	}
+	h := &storeHolder{g: g}
+	if h.get() != nil {
+		t.Error("a store returned with an error was used")
+	}
+	if g.nativeStore().s != nil {
+		t.Error("a store returned with an error was kept")
+	}
+	if leaked != nil {
+		leaked.Close()
 	}
 }

@@ -118,6 +118,10 @@ type storeHolder struct {
 	tried bool
 }
 
+// openStore opens the objects directory; a variable so that a test can make it
+// return a store together with an error.
+var openStore = odb.Open
+
 func (h *storeHolder) get() *odb.Store {
 	if h.tried {
 		return h.s
@@ -149,7 +153,7 @@ func (h *storeHolder) get() *odb.Store {
 	default:
 		var dir string
 		if dir, err = h.g.objectsDir(); err == nil {
-			h.s, err = odb.Open(dir, nativeLimits)
+			h.s, err = openStore(dir, nativeLimits)
 		}
 	}
 	if err != nil {
@@ -174,9 +178,8 @@ func (g *GitRepo) nativeRun(ctx context.Context, h *storeHolder, f func(context.
 	if f(nctx, s) {
 		return true, nil
 	}
-	if err := ctx.Err(); err != nil {
-		return false, err
-	}
+	// nctx is a child of ctx: its error is the caller's cancellation or deadline
+	// when that came first, else the native deadline, else nil (git decides).
 	return false, nctx.Err()
 }
 
@@ -290,10 +293,8 @@ func tagTarget(data []byte) (packfile.ID, packfile.Type, error) {
 	if !ok {
 		return zero, 0, fmt.Errorf("%w: tag without a type header", errNativeRefused)
 	}
-	name, rest, ok := bytes.Cut(rest, []byte("\n"))
-	if !ok {
-		return zero, 0, fmt.Errorf("%w: tag with an unterminated type header", errNativeRefused)
-	}
+	// An unterminated type line leaves no "tag " header after it: refused below.
+	name, rest, _ := bytes.Cut(rest, []byte("\n"))
 	var typ packfile.Type
 	switch string(name) {
 	case "commit":
