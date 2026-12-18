@@ -135,20 +135,20 @@ func TestRescanSharing(t *testing.T) {
 	p, _ := blobPack("rescan sharing")
 	p.install(t, dir)
 	// A scan begun after the miss (started moved on) answers for the caller.
-	if err := s.rescan(s.started.Load() - 1); err != nil {
+	if err := s.rescan(context.Background(), s.started.Load()-1); err != nil {
 		t.Fatal(err)
 	}
 	if n := len(*s.packs.Load()); n != 0 {
 		t.Fatalf("a shared scan listed the directory: %d packs", n)
 	}
-	if err := s.rescan(s.started.Load()); err != nil {
+	if err := s.rescan(context.Background(), s.started.Load()); err != nil {
 		t.Fatal(err)
 	}
 	if n := len(*s.packs.Load()); n != 1 {
 		t.Fatalf("a scan after the miss found %d packs, want 1", n)
 	}
 	s.Close()
-	if err := s.rescan(forceScan); !errors.Is(err, ErrClosed) {
+	if err := s.rescan(context.Background(), forceScan); !errors.Is(err, ErrClosed) {
 		t.Errorf("rescan of a closed store: %v", err)
 	}
 }
@@ -435,7 +435,7 @@ func TestListPacksReadError(t *testing.T) {
 		t.Fatal(err)
 	}
 	d.Close()
-	if names, err := s.listPacks(d); err == nil {
+	if names, err := s.listPacks(context.Background(), d); err == nil {
 		t.Errorf("a closed directory listed as %v with no error", names)
 	}
 }

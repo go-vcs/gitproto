@@ -265,11 +265,11 @@ func TestStoreHolderOpensOnce(t *testing.T) {
 	g := &GitRepo{Dir: filepath.Join(dir, ".git")}
 	h := &storeHolder{g: g}
 	defer g.Close()
-	first := h.get()
+	first := h.get(context.Background())
 	if first == nil {
 		t.Fatal("store did not open")
 	}
-	if h.get() != first {
+	if h.get(context.Background()) != first {
 		t.Error("a second get opened a second store")
 	}
 }

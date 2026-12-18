@@ -229,6 +229,13 @@ var _ packfile.Store = (*Store)(nil)
 // outside the objects directory) is read by path. A caller that has already
 // validated the repository holds a directory handle instead: see OpenRoot.
 func Open(objectsDir string, lim Limits) (*Store, error) {
+	return OpenContext(context.Background(), objectsDir, lim)
+}
+
+// OpenContext is Open with a context: the loading of the pack indexes, which
+// reads every one of them, stops with the context's error once ctx is done, and
+// the store is not returned.
+func OpenContext(ctx context.Context, objectsDir string, lim Limits) (*Store, error) {
 	lim, err := lim.withDefaults()
 	if err != nil {
 		return nil, err
@@ -245,7 +252,7 @@ func Open(objectsDir string, lim Limits) (*Store, error) {
 		return nil, err
 	}
 	defer root.Close() // the store holds its own handle on the same directory
-	return openRoot(root, objectsDir, lim, func() error { return checkConfig(objectsDir) })
+	return openRoot(ctx, root, objectsDir, lim, func() error { return checkConfig(objectsDir) })
 }
 
 // OpenRoot opens the objects directory that root is a handle on, so that
@@ -263,6 +270,11 @@ func Open(objectsDir string, lim Limits) (*Store, error) {
 // so they are the caller's to validate (Open does it for its path). A caller
 // that has not checked that objectFormat is sha1 must not use OpenRoot.
 func OpenRoot(root *os.Root, lim Limits) (*Store, error) {
+	return OpenRootContext(context.Background(), root, lim)
+}
+
+// OpenRootContext is OpenRoot with a context, as OpenContext is to Open.
+func OpenRootContext(ctx context.Context, root *os.Root, lim Limits) (*Store, error) {
 	if root == nil {
 		return nil, errors.New("odb: OpenRoot: nil root")
 	}
@@ -270,12 +282,12 @@ func OpenRoot(root *os.Root, lim Limits) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	return openRoot(root, root.Name(), lim, nil)
+	return openRoot(ctx, root, root.Name(), lim, nil)
 }
 
 // openRoot is the one implementation behind Open and OpenRoot. extra, when not
 // nil, runs after the alternates check (Open's by-path config check).
-func openRoot(held *os.Root, name string, lim Limits, extra func() error) (*Store, error) {
+func openRoot(ctx context.Context, held *os.Root, name string, lim Limits, extra func() error) (*Store, error) {
 	root, err := held.OpenRoot(".")
 	if err != nil {
 		return nil, err
@@ -293,7 +305,7 @@ func openRoot(held *os.Root, name string, lim Limits, extra func() error) (*Stor
 	s := &Store{dir: name, root: root, lim: lim, known: map[string]*pack{}, bad: map[string]badPack{}}
 	empty := []*pack{}
 	s.packs.Store(&empty)
-	if err := s.rescan(forceScan); err != nil {
+	if err := s.rescan(ctx, forceScan); err != nil {
 		s.Close()
 		return nil, err
 	}
@@ -462,18 +474,27 @@ const forceScan = ^uint64(0)
 // failure is remembered with the stat of the two files, so an unchanged bad
 // pack is not read again by every miss, and an unchanged settled directory is
 // not listed again (settleWindow).
-func (s *Store) rescan(seq uint64) error {
+//
+// ctx bounds the scan: a scan that ctx stops returns ctx's error and is not
+// shared with the callers that arrive after it (they scan for themselves).
+func (s *Store) rescan(ctx context.Context, seq uint64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed.Load() {
 		return ErrClosed
 	}
-	if seq != forceScan && s.started.Load() != seq {
+	if seq != forceScan && s.started.Load() != seq && !isCtxErr(s.lastErr) {
 		return s.lastErr
 	}
 	s.started.Add(1)
-	s.lastErr = s.scan()
+	s.lastErr = s.scan(ctx)
 	return s.lastErr
+}
+
+// isCtxErr reports a context's own error: what a scan that was stopped
+// returns, and no answer about the directory.
+func isCtxErr(err error) bool {
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
 
 func sameStat(a, b fs.FileInfo) bool {
@@ -481,11 +502,14 @@ func sameStat(a, b fs.FileInfo) bool {
 }
 
 // listPacks returns the base names (pack-xxx) of the idx files in objects/pack.
-func (s *Store) listPacks(d *os.File) ([]string, error) {
+func (s *Store) listPacks(ctx context.Context, d *os.File) ([]string, error) {
 	listed()
 	var names []string
 	total := 0
 	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		ents, err := d.ReadDir(1024)
 		for _, e := range ents {
 			if total++; total > maxPackDirEntries {
@@ -504,7 +528,7 @@ func (s *Store) listPacks(d *os.File) ([]string, error) {
 	}
 }
 
-func (s *Store) scan() error {
+func (s *Store) scan(ctx context.Context) error {
 	d, dfi, err := openDir(s.root, "pack", "objects/pack")
 	var names []string
 	var sig dirSig
@@ -516,7 +540,7 @@ func (s *Store) scan() error {
 		// dfi was read before the listing: a change in between shows as a
 		// later mtime at the next scan, never as a missed one.
 		listedAt := time.Now()
-		if names, err = s.listPacks(d); err == nil {
+		if names, err = s.listPacks(ctx, d); err == nil {
 			sig = dirSig{fi: dfi, settled: listedAt.Sub(dfi.ModTime()) > settleWindow}
 		}
 	}
@@ -545,7 +569,7 @@ func (s *Store) scan() error {
 		}
 	}
 	sort.Strings(names)
-	var first error
+	var first, stopped error
 	onlyBad := true // every error so far is a remembered bad pack, unchanged
 	note := func(err error) {
 		if first == nil {
@@ -554,6 +578,9 @@ func (s *Store) scan() error {
 		onlyBad = false
 	}
 	for _, name := range names {
+		if stopped = ctx.Err(); stopped != nil {
+			break // what was loaded stays and is published below; no signature is kept
+		}
 		if s.known[name] != nil {
 			continue
 		}
@@ -614,6 +641,9 @@ func (s *Store) scan() error {
 		}
 		sort.Slice(next, func(i, j int) bool { return next[i].name < next[j].name })
 		s.packs.Store(&next)
+	}
+	if stopped != nil {
+		return stopped
 	}
 	// A remembered bad pack does not keep the directory from settling: the
 	// signature is kept with its error, and badUnchanged re-stats those packs.
@@ -721,7 +751,7 @@ func (s *Store) missRescan(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return s.rescan(s.started.Load())
+	return s.rescan(ctx, s.started.Load())
 }
 
 // retry reports whether a first lookup, ending in err, is worth a rescan and a

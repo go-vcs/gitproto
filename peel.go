@@ -5,8 +5,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/go-vcs/gitproto/odb"
 	"github.com/go-vcs/gitproto/packfile"
@@ -80,9 +84,52 @@ var nativeLimits = odb.Limits{
 // miss the same way. An alternates file added to a repository after the store
 // opened is not seen (odb refuses alternates when it opens).
 type nativeStore struct {
-	mu     sync.Mutex
-	s      *odb.Store
-	closed bool
+	mu      sync.Mutex
+	s       *odb.Store
+	closed  bool
+	refused *refusal // why not s: the open was refused, and objects/pack has not changed since
+}
+
+const (
+	// refusalSettle is odb's settleWindow: a directory whose mtime is not older
+	// than this when it was read may change again without its mtime showing it.
+	refusalSettle = 2 * time.Second
+	// refusalTTL bounds how long a refusal is believed. The refusal can have
+	// causes beside objects/pack (an alternates file, the config), so it is
+	// retried now and then whatever the directory says; between two retries
+	// every call goes straight to git.
+	refusalTTL = time.Minute
+)
+
+// now is the clock of the refusal cache; a variable so that a test can move it.
+var now = time.Now
+
+// refusal is a refused open of the native store, remembered so that the next
+// calls do not load every pack index again only to be refused again (the open
+// reads and validates every idx, up to nativeLimits' 512 MiB, before it can
+// refuse): the cost fell on every call, under the store mutex, for any client
+// that can send a request. git, which answers instead, never reads an idx it
+// is not asked about.
+type refusal struct {
+	pack fs.FileInfo // objects/pack as it was read BEFORE the open
+	at   time.Time   // when it was read
+}
+
+// holds reports whether the refusal still stands at time t for objects/pack
+// as cur shows it: the same directory (a pack added or removed changes its
+// mtime), read at t no later than refusalTTL after the refusal, and, when the
+// directory was too recent to be trusted at the time (its mtime within
+// refusalSettle of that reading), only until refusalSettle has passed, so that
+// a change that left no new mtime is not hidden for longer than that.
+func (r *refusal) holds(cur fs.FileInfo, t time.Time) bool {
+	if r == nil || cur == nil || !os.SameFile(r.pack, cur) || r.pack.Size() != cur.Size() || !r.pack.ModTime().Equal(cur.ModTime()) {
+		return false
+	}
+	age := t.Sub(r.at)
+	if age >= refusalTTL {
+		return false
+	}
+	return r.at.Sub(r.pack.ModTime()) > refusalSettle || age < refusalSettle
 }
 
 // nativeInit guards the lazy creation of GitRepo.native, so that a GitRepo
@@ -120,9 +167,25 @@ type storeHolder struct {
 
 // openStore opens the objects directory; a variable so that a test can make it
 // return a store together with an error.
-var openStore = odb.Open
+var openStore = odb.OpenContext
 
-func (h *storeHolder) get() *odb.Store {
+// packInfo is the stat of objects/pack, through the repository's handle when
+// the holder has one.
+func (h *storeHolder) packInfo() (fs.FileInfo, error) {
+	if h.r != nil {
+		return h.r.PackInfo()
+	}
+	dir, err := h.g.objectsDir()
+	if err != nil {
+		return nil, err
+	}
+	return os.Stat(filepath.Join(dir, "pack"))
+}
+
+// get returns the shared store, opening it under ctx on first use; nil when the
+// native read cannot answer (git then does), or when ctx ended first (the
+// caller reads ctx.Err).
+func (h *storeHolder) get(ctx context.Context) *odb.Store {
 	if h.tried {
 		return h.s
 	}
@@ -146,18 +209,30 @@ func (h *storeHolder) get() *odb.Store {
 		h.s = n.s
 		return h.s
 	}
+	// objects/pack is read before the open: a pack installed in between shows as
+	// a later mtime at the next call, never as a missed one.
+	pi, perr := h.packInfo()
+	if perr == nil && n.refused.holds(pi, now()) {
+		return nil // refused before, nothing has changed: git decides, no idx is read
+	}
+	n.refused = nil
+	seen := now()
 	var err error
 	switch {
 	case h.r != nil:
-		h.s, err = h.r.Objects(nativeLimits)
+		h.s, err = h.r.ObjectsContext(ctx, nativeLimits)
 	default:
 		var dir string
 		if dir, err = h.g.objectsDir(); err == nil {
-			h.s, err = openStore(dir, nativeLimits)
+			h.s, err = openStore(ctx, dir, nativeLimits)
 		}
 	}
 	if err != nil {
 		h.s = nil // not one the native reader vouches for: git decides
+		// A refusal is remembered; an open that ctx stopped is no refusal.
+		if perr == nil && ctx.Err() == nil {
+			n.refused = &refusal{pack: pi, at: seen}
+		}
 		return nil
 	}
 	n.s = h.s
@@ -169,12 +244,14 @@ func (h *storeHolder) get() *odb.Store {
 // must; err is the caller's cancellation or the deadline of the native read, in
 // which case git is not asked either.
 func (g *GitRepo) nativeRun(ctx context.Context, h *storeHolder, f func(context.Context, objectStore) bool) (done bool, err error) {
-	s := h.get()
-	if s == nil {
-		return false, nil
-	}
+	// The open of the store is under the same bound as the read: it loads every
+	// pack index, which can take as long as a read of a large repository.
 	nctx, cancel := g.bound(ctx)
 	defer cancel()
+	s := h.get(nctx)
+	if s == nil {
+		return false, nctx.Err()
+	}
 	if f(nctx, s) {
 		return true, nil
 	}

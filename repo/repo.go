@@ -11,6 +11,7 @@
 package repo
 
 import (
+	"context"
 	"errors"
 	"io/fs"
 	"os"
@@ -422,10 +423,26 @@ func lookupString(name string, cfgs ...*gitconfig.Config) (string, bool) {
 // validated; the path is not resolved again. The store has its own handle, so
 // it outlives Close of the Repository.
 func (r *Repository) Objects(lim odb.Limits) (*odb.Store, error) {
+	return r.ObjectsContext(context.Background(), lim)
+}
+
+// ObjectsContext is Objects with a context that bounds the loading of the pack
+// indexes (odb.OpenRootContext).
+func (r *Repository) ObjectsContext(ctx context.Context, lim odb.Limits) (*odb.Store, error) {
 	if r.objRoot == nil {
 		return nil, errors.New("repo: Objects on a closed Repository")
 	}
-	return odb.OpenRoot(r.objRoot, lim)
+	return odb.OpenRootContext(ctx, r.objRoot, lim)
+}
+
+// PackInfo is the stat of objects/pack, read through the objects directory
+// handle: what changes when a pack is added or removed, for a caller that keeps
+// an answer about the packs until it does.
+func (r *Repository) PackInfo() (fs.FileInfo, error) {
+	if r.objRoot == nil {
+		return nil, errors.New("repo: PackInfo on a closed Repository")
+	}
+	return r.objRoot.Stat("pack")
 }
 
 // Close releases the directory handles. It is idempotent.

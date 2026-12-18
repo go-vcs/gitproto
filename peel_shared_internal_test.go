@@ -273,14 +273,14 @@ func TestStoreHolderAsksOnce(t *testing.T) {
 	g := &GitRepo{Dir: filepath.Join(dir, ".git"), NoNativeObjects: true}
 	defer g.Close()
 	h := &storeHolder{g: g}
-	if h.get() != nil {
+	if h.get(context.Background()) != nil {
 		t.Fatal("NoNativeObjects still gave a store")
 	}
 	g.NoNativeObjects = false
-	if h.get() != nil {
+	if h.get(context.Background()) != nil {
 		t.Error("the holder asked a second time")
 	}
-	if (&storeHolder{g: g}).get() == nil {
+	if (&storeHolder{g: g}).get(context.Background()) == nil {
 		t.Error("a fresh holder of the same repository has no store")
 	}
 }
@@ -317,8 +317,8 @@ func TestOpenErrorHoldsNoStore(t *testing.T) {
 	old := openStore
 	defer func() { openStore = old }()
 	var leaked *odb.Store
-	openStore = func(d string, l odb.Limits) (*odb.Store, error) {
-		s, err := odb.Open(d, l)
+	openStore = func(ctx context.Context, d string, l odb.Limits) (*odb.Store, error) {
+		s, err := odb.OpenContext(ctx, d, l)
 		leaked = s
 		if err != nil {
 			return nil, err
@@ -326,7 +326,7 @@ func TestOpenErrorHoldsNoStore(t *testing.T) {
 		return s, errors.New("refused after opening")
 	}
 	h := &storeHolder{g: g}
-	if h.get() != nil {
+	if h.get(context.Background()) != nil {
 		t.Error("a store returned with an error was used")
 	}
 	if g.nativeStore().s != nil {
