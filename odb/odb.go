@@ -554,9 +554,11 @@ func (s *Store) scan(ctx context.Context) error {
 	}
 	changed := false
 	// A pack whose idx is gone from the directory was deleted (gc, repack):
-	// let it go, its descriptor and idx with it, once no call reads it.
+	// let it go, its descriptor and idx with it, once no call reads it. So is
+	// one whose file is gone or is another file now: its idx may still be
+	// listed, and a repack can install a new pack under the same name.
 	for name, p := range s.known {
-		if !live[name] {
+		if !live[name] || !s.packCurrent(p) {
 			delete(s.known, name)
 			s.idxTotal -= p.idxBytes
 			p.unref()
@@ -724,16 +726,32 @@ func (s *Store) openPack(name string) (*pack, error) {
 		return nil, corrupt("idx of pack %s carries another pack's checksum", name)
 	}
 	ok = true
-	p := &pack{name: name, f: pf, size: fi.Size(), idx: x, idxBytes: int64(len(data))}
+	p := &pack{name: name, f: pf, fi: fi, size: fi.Size(), idx: x, idxBytes: int64(len(data))}
 	p.refs.Store(1)
 	return p, nil
 }
 
+// packCurrent reports whether the pack file is still the file the store opened.
+// The open descriptor keeps a deleted file readable, so without this a store
+// that outlives a gc keeps answering from a pack the repository no longer has.
+func (s *Store) packCurrent(p *pack) bool {
+	fi, err := s.root.Lstat("pack/" + p.name + ".pack")
+	return err == nil && os.SameFile(fi, p.fi)
+}
+
 // findPacked finds id in the packs and takes a reference on the pack that
 // holds it, for the lease's lifetime.
+//
+// A pack whose file is gone is skipped, so the lookup misses and missRescan
+// drops it. git does the same check: packfile_fill_entry (packfile.c) says "We
+// better make sure the packfile is still here and can be accessed before
+// supplying that answer, as it may have been deleted since the index was
+// loaded!". Its is_pack_valid takes an already open pack as valid (pack_fd !=
+// -1), which suits a process that lives for one request; this store lives as
+// long as the repository, so it stats on every hit (one lstat).
 func (s *Store) findPacked(l *lease, id packfile.ID) (*pack, int64, bool) {
 	for _, p := range *s.packs.Load() {
-		if i, ok := p.idx.lookup(id); ok && l.take(p) {
+		if i, ok := p.idx.lookup(id); ok && s.packCurrent(p) && l.take(p) {
 			return p, p.idx.offset(i), true
 		}
 	}
