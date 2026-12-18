@@ -296,11 +296,19 @@ func TestObjectsAndClose(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.Close()
+	// The minimal repository has no objects/pack: the error is the stat's, not
+	// the closed handle's.
+	if _, err := r.PackInfo(); err == nil || strings.Contains(err.Error(), "closed Repository") || !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("PackInfo on an open Repository without objects/pack = %v; want fs.ErrNotExist", err)
+	}
 	if err := r.Close(); err != nil {
 		t.Fatal(err)
 	}
 	if err := r.Close(); err != nil {
 		t.Fatal("Close is idempotent")
+	}
+	if fi, err := r.PackInfo(); err == nil || !strings.Contains(err.Error(), "closed Repository") {
+		t.Fatalf("PackInfo after Close = %v, %v; want a closed-Repository error", fi, err)
 	}
 	if _, err := r.Objects(odb.Limits{}); err == nil {
 		t.Fatal("Objects after Close")
