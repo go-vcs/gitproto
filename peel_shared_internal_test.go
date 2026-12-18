@@ -189,6 +189,23 @@ func TestGitTimeoutBoundsTheNativeRead(t *testing.T) {
 	}
 }
 
+// The deadline of a native peel is the call's error too: git is not asked.
+func TestGitTimeoutBoundsTheNativePeel(t *testing.T) {
+	dir, commit, _ := realRepo(t)
+	g := &GitRepo{Dir: filepath.Join(dir, ".git"), Git: filepath.Join(t.TempDir(), "no-such-git"), GitTimeout: time.Nanosecond}
+	defer g.Close()
+	lines, err := g.peelBatch(context.Background(), &storeHolder{g: g}, []string{commit})
+	// The deadline itself, not a git error that wraps one: git was not asked.
+	if err != context.DeadlineExceeded || lines != nil {
+		t.Fatalf("peelBatch under a 1 ns GitTimeout: %v %v", lines, err)
+	}
+	g.GitTimeout = -1
+	lines, err = g.peelBatch(context.Background(), &storeHolder{g: g}, []string{commit})
+	if err != nil || len(lines) != 1 || lines[0] != commit {
+		t.Fatalf("without a bound: %v %v", lines, err)
+	}
+}
+
 // The tags git refuses to parse (parse_tag_buffer: no "tag " header, or under 64
 // bytes) are refused here too, so git is asked and fails.
 func TestTagTargetMatchesGitsMinimumShape(t *testing.T) {
