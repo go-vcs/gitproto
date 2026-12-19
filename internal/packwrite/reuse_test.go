@@ -253,7 +253,8 @@ func TestDeltaWorkLimit(t *testing.T) {
 	f.full(base, 100)
 	f.delta(d, base, 300)
 	have := f.commitOf([]packfile.ID{base})
-	want := f.commitOf([]packfile.ID{base, d})
+	wtree := f.put(packfile.Tree, treeBody(ent{"f00000000", base}, ent{"f00000001", d}))
+	want := f.put(packfile.Commit, commitBody(wtree, 1700000100, have))
 	// the client has the base and the pack is not thin: the delta (20 bytes
 	// of result) is materialised, and that is the work the limit bounds
 	for _, tc := range []struct {
