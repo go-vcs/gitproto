@@ -371,6 +371,13 @@ func TestRevOnClosedRoot(t *testing.T) {
 	if opened || p.revBad != nil {
 		t.Fatalf("opened %v, remembered %v", opened, p.revBad)
 	}
+
+	// A refusal given when there was no .rev does not answer for a .rev that
+	// cannot be looked at.
+	p.revBad = &revRefusal{err: packfile.ErrCorrupt}
+	if _, err := s.revIndex(context.Background(), p); !errors.Is(s.mapClosed(err), ErrClosed) {
+		t.Fatalf("a failed look answered with the remembered refusal: %v", err)
+	}
 }
 
 func TestRevSymlinkRefused(t *testing.T) {

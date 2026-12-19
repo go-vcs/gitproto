@@ -50,6 +50,36 @@ func readAll(t *testing.T, r io.Reader) []byte {
 	return b
 }
 
+// First in the file on purpose: without one of these guards, any later test that
+// reads an entry crashes or never returns, and nothing says which guard is gone.
+func TestEntryBasics(t *testing.T) {
+	noPanic(t, "a loose entry holds no pack", func() {
+		e := &Entry{Loose: true}
+		if n := len(readAll(t, e.Raw())); n != 0 {
+			t.Errorf("Raw of a loose entry has %d bytes", n)
+		}
+		if err := e.Close(); err != nil {
+			t.Errorf("Close of a loose entry = %v", err)
+		}
+	})
+
+	dir, _, _ := handPack(t) // no .rev
+	s := mustOpen(t, dir, Limits{})
+	p := (*s.packs.Load())[0]
+	ctx, cancel := context.WithTimeout(context.Background(), waitMax)
+	defer cancel()
+	noPanic(t, "reverse index without a .rev", func() {
+		first, err := s.revIndex(ctx, p)
+		if err != nil || first == nil {
+			t.Fatalf("made: %v %v", first, err)
+		}
+		again, err := s.revIndex(ctx, p)
+		if err != nil || again != first {
+			t.Fatalf("asked again: %v, same index %v", err, again == first)
+		}
+	})
+}
+
 func TestEntryAfterClose(t *testing.T) {
 	dir, ids, _ := handPack(t)
 	s := mustOpen(t, dir, Limits{})
