@@ -1,0 +1,358 @@
+package packwrite
+
+import (
+	"bufio"
+	"compress/zlib"
+	"context"
+	"crypto/sha1"
+	"encoding/binary"
+	"fmt"
+	"hash"
+	"hash/crc32"
+	"io"
+
+	"github.com/go-vcs/gitproto/odb"
+	"github.com/go-vcs/gitproto/packfile"
+)
+
+// deflater is the zlib writer the pack uses for what it deflates; a test seam.
+type deflater interface {
+	io.WriteCloser
+	Reset(io.Writer)
+}
+
+var newDeflater = func(w io.Writer) deflater { return zlib.NewWriter(w) }
+
+// appendHeader appends a pack entry header: the type and the size.
+func appendHeader(dst []byte, kind int, size uint64) []byte {
+	c := byte(kind<<4) | byte(size&15)
+	size >>= 4
+	for size != 0 {
+		dst = append(dst, c|0x80)
+		c = byte(size & 0x7f)
+		size >>= 7
+	}
+	return append(dst, c)
+}
+
+// appendOfs appends the offset of an OFS_DELTA's base, as the distance back from
+// the delta (gitformat-pack: big-endian base-128 with the +1 on each
+// continuation). rel is at least 1.
+func appendOfs(dst []byte, rel uint64) []byte {
+	var b [10]byte
+	i := len(b) - 1
+	b[i] = byte(rel & 127)
+	for rel >>= 7; rel != 0; rel >>= 7 {
+		rel--
+		i--
+		b[i] = 0x80 | byte(rel&127)
+	}
+	return append(dst, b[i:]...)
+}
+
+// counter is where the pack is written: it counts and hashes what goes through.
+type counter struct {
+	bw *bufio.Writer
+	h  hash.Hash
+	n  int64
+}
+
+func (c *counter) Write(p []byte) (int, error) {
+	c.h.Write(p)
+	c.n += int64(len(p))
+	return c.bw.Write(p)
+}
+
+// vreader feeds a stored zlib stream to the inflater a buffer at a time, adding
+// every byte it reads to a CRC32, and writes to out what the inflater consumed
+// (so bytes after the end of the stream are checked but not copied).
+type vreader struct {
+	ctx      context.Context
+	src      io.Reader
+	out      io.Writer
+	buf      []byte
+	pos, end int
+	flushed  int
+	crc      uint32
+	n        int64
+	srcErr   error
+	outErr   error
+}
+
+func (v *vreader) flush(upto int) {
+	if upto > v.flushed && v.outErr == nil {
+		_, v.outErr = v.out.Write(v.buf[v.flushed:upto])
+	}
+	v.flushed = upto
+}
+
+func (v *vreader) fill() error {
+	v.flush(v.pos)
+	if v.outErr != nil {
+		return v.outErr
+	}
+	if v.srcErr != nil {
+		return v.srcErr
+	}
+	if err := v.ctx.Err(); err != nil {
+		v.srcErr = err
+		return err
+	}
+	n, err := v.src.Read(v.buf)
+	v.crc = crc32.Update(v.crc, crc32.IEEETable, v.buf[:n])
+	v.n += int64(n)
+	v.pos, v.end, v.flushed = 0, n, 0
+	if err != nil {
+		v.srcErr = err
+		if n > 0 {
+			return nil
+		}
+		return err
+	}
+	if n == 0 {
+		return io.ErrNoProgress
+	}
+	return nil
+}
+
+func (v *vreader) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	for v.pos == v.end {
+		if err := v.fill(); err != nil {
+			return 0, err
+		}
+	}
+	n := copy(p, v.buf[v.pos:v.end])
+	v.pos += n
+	return n, nil
+}
+
+func (v *vreader) ReadByte() (byte, error) {
+	for v.pos == v.end {
+		if err := v.fill(); err != nil {
+			return 0, err
+		}
+	}
+	c := v.buf[v.pos]
+	v.pos++
+	return c, nil
+}
+
+// drain reads the rest of the entry into the CRC, writing nothing more.
+func (v *vreader) drain() error {
+	v.flush(v.pos)
+	v.pos, v.flushed = v.end, v.end // what is left is not copied
+	for {
+		if v.outErr != nil {
+			return v.outErr
+		}
+		if err := v.fill(); err != nil {
+			if err == io.EOF {
+				return nil
+			}
+			return err
+		}
+		v.pos = v.end
+		v.flushed = v.end // not copied
+	}
+}
+
+type emitter struct {
+	ctx context.Context
+	p   *Plan
+	cw  *counter
+	zr  io.ReadCloser
+	zw  deflater
+	buf []byte
+	hdr []byte
+}
+
+// Write writes the pack to w. It can be called once: it releases the packs the
+// plan holds. An error after the first byte leaves a pack without its trailer.
+func (p *Plan) Write(ctx context.Context, w io.Writer) (n int64, err error) {
+	if p.used {
+		return 0, fmt.Errorf("packwrite: the plan was already written")
+	}
+	p.used = true
+	defer p.Close()
+	cw := &counter{bw: bufio.NewWriterSize(w, 64<<10), h: sha1.New()}
+	em := &emitter{ctx: ctx, p: p, cw: cw, buf: make([]byte, 32<<10)}
+	var head [12]byte
+	copy(head[:], "PACK")
+	binary.BigEndian.PutUint32(head[4:], 2)
+	binary.BigEndian.PutUint32(head[8:], uint32(len(p.recs)))
+	cw.Write(head[:])
+	written := 0
+	var chain []int32
+	for _, i := range p.order {
+		if p.recs[i].done {
+			continue
+		}
+		// Bases first, so that an OFS_DELTA always points backward.
+		chain = append(chain[:0], i)
+		for b := p.recs[i].base; b >= 0 && !p.recs[b].done; b = p.recs[b].base {
+			chain = append(chain, b)
+		}
+		for k := len(chain) - 1; k >= 0; k-- {
+			if err := ctx.Err(); err != nil {
+				return cw.n, err
+			}
+			if err := em.entry(chain[k]); err != nil {
+				return cw.n, err
+			}
+			written++
+		}
+	}
+	if written != len(p.recs) {
+		return cw.n, fmt.Errorf("packwrite: internal error: wrote %d objects of %d", written, len(p.recs))
+	}
+	sum := cw.h.Sum(nil)
+	cw.n += int64(len(sum))
+	if _, err := cw.bw.Write(sum); err != nil {
+		return cw.n, err
+	}
+	if err := cw.bw.Flush(); err != nil {
+		return cw.n, err
+	}
+	p.stats.Bytes = cw.n
+	return cw.n, nil
+}
+
+func (em *emitter) entry(i int32) error {
+	r := &em.p.recs[i]
+	r.done = true
+	r.outOff = em.cw.n
+	if r.mode == modeMat {
+		return em.deflate(r)
+	}
+	return em.reuse(i, r)
+}
+
+func (em *emitter) deflate(r *rec) error {
+	t, data, err := em.p.src.Read(em.ctx, r.id, em.p.lim.MaxObjectBytes)
+	if err != nil {
+		return fmt.Errorf("packwrite: object %s: %w", r.id, err)
+	}
+	if uint8(t) != r.typ || uint64(len(data)) != r.result {
+		return fmt.Errorf("packwrite: object %s changed since the plan: %w", r.id, packfile.ErrCorrupt)
+	}
+	em.hdr = appendHeader(em.hdr[:0], int(t), uint64(len(data)))
+	if _, err := em.cw.Write(em.hdr); err != nil {
+		return err
+	}
+	if em.zw == nil {
+		em.zw = newDeflater(em.cw)
+	} else {
+		em.zw.Reset(em.cw)
+	}
+	if _, err := em.zw.Write(data); err != nil {
+		return err
+	}
+	return em.zw.Close()
+}
+
+// reuse copies the stored bytes of an entry, with the header rewritten when
+// the way it names its base changes, checking the CRC32 the idx holds.
+func (em *emitter) reuse(i int32, r *rec) error {
+	p := em.p
+	e := *p.anchors[r.pack] // a copy shares the anchor's hold on the pack
+	e.Offset, e.HeaderLen, e.DataLen = r.off, int(r.hdrLen), r.dataLen
+	sec := e.RawEntry()
+	var stored [64]byte
+	if _, err := io.ReadFull(sec, stored[:r.hdrLen]); err != nil {
+		return fmt.Errorf("packwrite: object %s: stored header: %w", r.id, damage(err))
+	}
+	crc := crc32.ChecksumIEEE(stored[:r.hdrLen])
+	em.hdr = em.hdr[:0]
+	switch r.mode {
+	case modeFull:
+		em.hdr = appendHeader(em.hdr, int(r.kind), r.size)
+	case modeDelta:
+		base := &p.recs[r.base]
+		if p.ofs {
+			em.hdr = appendHeader(em.hdr, odb.KindOfsDelta, r.size)
+			em.hdr = appendOfs(em.hdr, uint64(r.outOff-base.outOff))
+		} else {
+			em.hdr = appendHeader(em.hdr, odb.KindRefDelta, r.size)
+			em.hdr = append(em.hdr, base.id[:]...)
+		}
+	case modeThin:
+		em.hdr = appendHeader(em.hdr, odb.KindRefDelta, r.size)
+		bid := p.thinBase[i]
+		em.hdr = append(em.hdr, bid[:]...)
+	}
+	if _, err := em.cw.Write(em.hdr); err != nil {
+		return err
+	}
+	v := &vreader{ctx: em.ctx, src: sec, out: em.cw, buf: em.buf, crc: crc}
+	if p.lim.SkipStreamCheck {
+		for {
+			if err := v.fill(); err != nil {
+				if err == io.EOF {
+					break
+				}
+				return em.fail(r, v, err)
+			}
+			v.pos = v.end
+		}
+		v.flush(v.end)
+	} else {
+		if err := em.inflate(v, r.size); err != nil {
+			return em.fail(r, v, err)
+		}
+		if err := v.drain(); err != nil {
+			return em.fail(r, v, err)
+		}
+	}
+	if v.outErr != nil {
+		return v.outErr
+	}
+	if v.n != r.dataLen {
+		return em.fail(r, v, fmt.Errorf("read %d of %d stored bytes", v.n, r.dataLen))
+	}
+	if v.crc != r.crc {
+		return em.fail(r, v, fmt.Errorf("CRC32 %08x, the index says %08x", v.crc, r.crc))
+	}
+	return nil
+}
+
+// inflate checks that the stored stream is a zlib stream of exactly size bytes.
+func (em *emitter) inflate(v *vreader, size uint64) error {
+	if em.zr == nil {
+		zr, err := zlib.NewReader(v)
+		if err != nil {
+			return err
+		}
+		em.zr = zr
+	} else if err := em.zr.(zlib.Resetter).Reset(v, nil); err != nil {
+		return err
+	}
+	n, err := io.Copy(io.Discard, io.LimitReader(em.zr, int64(min(size, 1<<62))+1))
+	if v.outErr != nil {
+		return v.outErr
+	}
+	if err != nil {
+		return err
+	}
+	if uint64(n) != size {
+		return fmt.Errorf("inflates to %d bytes, the header says %d", n, size)
+	}
+	return nil
+}
+
+func (em *emitter) fail(r *rec, v *vreader, err error) error {
+	if v.outErr != nil {
+		return v.outErr // the client's connection, not the pack
+	}
+	if ctxErr(err) {
+		return err
+	}
+	return fmt.Errorf("packwrite: object %s: stored entry: %w", r.id, damage(err))
+}
+
+// damage marks err as damage of the stored data, whatever it was.
+func damage(err error) error {
+	return fmt.Errorf("%w: %w", packfile.ErrCorrupt, err)
+}

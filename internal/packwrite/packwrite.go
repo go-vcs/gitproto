@@ -1,0 +1,142 @@
+// Package packwrite writes a pack file for a fetch: it walks the objects a
+// client wants and does not have (git's rev-list --objects), then copies the
+// stored bytes of the objects that are already packed (git's pack-objects
+// reuse) and deflates the others.
+//
+// Planning and writing are separate: NewPlan does all the reading that can
+// fail for a reason of policy (a missing object, a limit, a delta cycle), so
+// that every refusal happens before the first byte reaches the client; Write
+// then streams the pack. What can still fail while writing is damage found in
+// a stored entry (its CRC32 or its zlib stream), which is reported as
+// packfile.ErrCorrupt after the first byte, with no trailer written.
+//
+// The package has no delta search: an object that is not stored as a delta
+// the plan can keep is written whole.
+package packwrite
+
+import (
+	"context"
+	"errors"
+	"fmt"
+
+	"github.com/go-vcs/gitproto/odb"
+	"github.com/go-vcs/gitproto/packfile"
+)
+
+// ErrRefused wraps every reason NewPlan declines to build a pack: the caller is
+// expected to fall back to git (or to answer an error), not to retry.
+var ErrRefused = errors.New("packwrite: refused")
+
+// Source is the object store a plan reads. *odb.Store implements it.
+type Source interface {
+	// Locate says how an object is stored. The plan closes the Entries it gets.
+	Locate(ctx context.Context, id packfile.ID) (*odb.Entry, error)
+	// Read returns an object, refusing one larger than max.
+	Read(ctx context.Context, id packfile.ID, max int) (packfile.Type, []byte, error)
+	// Type returns the type of an object (a delta is resolved).
+	Type(ctx context.Context, id packfile.ID) (packfile.Type, bool, error)
+}
+
+// Limits bounds a plan. A zero field means its default; a negative one is
+// refused, except MinReuseRatio where it means "no minimum".
+type Limits struct {
+	// MaxObjects bounds the objects of the pack (default 5,000,000).
+	MaxObjects int
+	// MaxPlanBytes bounds the memory the plan may use, estimated from a fixed
+	// cost per object (default 512 MiB).
+	MaxPlanBytes int64
+	// MaxDeltaDepth is the longest delta chain written (default 50); an object
+	// deeper than that is written whole.
+	MaxDeltaDepth int
+	// MaxObjectBytes bounds an object read to be deflated, or a commit, tag or
+	// tree read to be parsed (default 16 MiB).
+	MaxObjectBytes int
+	// MaxDeltaWork bounds the sum of the sizes of the delta objects the plan
+	// has to materialise, which is the work of resolving them (default 1 GiB).
+	MaxDeltaWork int64
+	// MinReuseRatio is the share of the pack's bytes that must come from
+	// stored entries (default 0.5). Below it NewPlan refuses, so that the
+	// caller can let git write the pack. A negative value disables the check.
+	MinReuseRatio float64
+	// SkipStreamCheck turns off the check that a reused entry's zlib stream
+	// is valid and inflates to the size its header states; the CRC32 check
+	// stays. It saves the inflation of every reused entry.
+	SkipStreamCheck bool
+}
+
+const (
+	defMaxObjects     = 5_000_000
+	defMaxPlanBytes   = 512 << 20
+	defMaxDeltaDepth  = 50
+	defMaxObjectBytes = 16 << 20
+	defMaxDeltaWork   = 1 << 30
+	defMinReuseRatio  = 0.5
+	maxDeltaDepthCap  = 4095
+)
+
+func (l Limits) norm() (Limits, error) {
+	if l.MaxObjects < 0 || l.MaxPlanBytes < 0 || l.MaxDeltaDepth < 0 || l.MaxObjectBytes < 0 || l.MaxDeltaWork < 0 {
+		return l, fmt.Errorf("%w: a negative limit", ErrRefused)
+	}
+	if l.MinReuseRatio > 1 {
+		return l, fmt.Errorf("%w: MinReuseRatio above 1", ErrRefused)
+	}
+	if l.MaxObjects == 0 {
+		l.MaxObjects = defMaxObjects
+	}
+	if l.MaxObjects > 1<<30 {
+		l.MaxObjects = 1 << 30
+	}
+	if l.MaxPlanBytes == 0 {
+		l.MaxPlanBytes = defMaxPlanBytes
+	}
+	if l.MaxDeltaDepth == 0 {
+		l.MaxDeltaDepth = defMaxDeltaDepth
+	}
+	if l.MaxDeltaDepth > maxDeltaDepthCap {
+		l.MaxDeltaDepth = maxDeltaDepthCap
+	}
+	if l.MaxObjectBytes == 0 {
+		l.MaxObjectBytes = defMaxObjectBytes
+	}
+	if l.MaxDeltaWork == 0 {
+		l.MaxDeltaWork = defMaxDeltaWork
+	}
+	if l.MinReuseRatio == 0 {
+		l.MinReuseRatio = defMinReuseRatio
+	}
+	return l, nil
+}
+
+// Request says which objects the pack carries.
+type Request struct {
+	// Want are the objects the client asked for: commits, tags, trees or blobs.
+	Want []packfile.ID
+	// Have are the objects the client has; whatever they reach is left out.
+	Have []packfile.ID
+	// Thin lets a delta use, as its base, an object the client has (an object
+	// reachable from Have): the pack is then not self-contained.
+	Thin bool
+	// OfsDelta lets a delta name its base by offset (the ofs-delta capability);
+	// without it every delta names its base by id.
+	OfsDelta bool
+	// IncludeTag adds the annotated tags that TagRefs yields when what they
+	// peel to is in the pack (the include-tag capability).
+	IncludeTag bool
+	// TagRefs yields (tag, peeled) for every annotated tag ref: the tag object
+	// and the object at the end of its chain. Used with IncludeTag.
+	TagRefs func(yield func(tag, peeled packfile.ID) bool)
+	Limits  Limits
+}
+
+// Stats describes a plan; Bytes is set once Write has finished.
+type Stats struct {
+	Objects, Commits, Trees, Blobs, Tags int
+	// Reused counts the objects copied from stored bytes (ReusedDelta of them
+	// deltas, ThinRef of those with a base outside the pack); Materialised
+	// counts the others, which are inflated and deflated again.
+	Reused, ReusedDelta, ThinRef, Materialised int
+	ReusedBytes                                int64 // stored bytes copied, header included
+	MaterialisedBytes                          int64 // size of the objects deflated again
+	Bytes                                      int64 // bytes written, trailer included
+}
