@@ -32,8 +32,17 @@ var killGroupFn = func(pgid int) error { return syscall.Kill(-pgid, syscall.SIGK
 // is a leader that had already exited unreaped with an empty group; Wait reaps
 // such a zombie within the same instant.
 //
+// On those systems cancelProbe is signal 0, which never stops the leader. This is
+// a trade, not a free change: a stop there did keep a leader that was still alive
+// from exiting before the group kill, and signal 0 does not, so the window above
+// also covers the time between the two calls. Hitting it takes a leader that exits
+// and is reaped with its group empty, and a new group given the same number, all
+// within that time. Against that, a macOS runner once showed a leader still there
+// 10 s after SIGSTOP then SIGKILL (cause not established), and WritePack, which sets
+// no WaitDelay, would wait on such a child for good.
+//
 // The fallback needs no SIGCONT: SIGKILL ends a stopped process, so a failed
-// group kill is followed by Process.Kill on the same stopped leader.
+// group kill is followed by Process.Kill on the same leader.
 func ownProcessGroup(c *exec.Cmd) {
 	c.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	c.Cancel = func() error {
@@ -42,7 +51,7 @@ func ownProcessGroup(c *exec.Cmd) {
 		}
 		// A reaped leader fails here with os.ErrProcessDone, and Kill then reports
 		// the same, signalling nothing.
-		if err := c.Process.Signal(syscall.SIGSTOP); err != nil {
+		if err := c.Process.Signal(cancelProbe); err != nil {
 			return c.Process.Kill()
 		}
 		// A negative pid signals the group; fall back to the process alone.
