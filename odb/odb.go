@@ -15,8 +15,10 @@
 //   - idx version 1: refused (ErrUnsupported);
 //   - SHA-256 repositories (extensions.objectFormat other than sha1 in the
 //     repository config): Open refuses;
-//   - multi-pack-index, commit-graph, bitmaps, reverse indexes, promisor
-//     packs: ignored, they are accelerations and every pack keeps its own idx;
+//   - multi-pack-index, commit-graph, bitmaps, promisor packs: ignored, they
+//     are accelerations and every pack keeps its own idx. A pack's .rev file
+//     is read only by Locate and ObjectAt (to find an entry's end), and is
+//     refused when it is wrong; without one the order is built from the idx;
 //   - the idx checksum and the pack checksum are not verified at Open (git does
 //     not either); a packed object's SHA-1 is recomputed on every Read instead,
 //     unless Limits.TrustPackIndex is set.
