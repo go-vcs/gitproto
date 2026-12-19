@@ -145,9 +145,7 @@ func (v *vreader) drain() error {
 	v.flush(v.pos)
 	v.pos, v.flushed = v.end, v.end // what is left is not copied
 	for {
-		if v.outErr != nil {
-			return v.outErr
-		}
+		// fill reports an output error itself.
 		if err := v.fill(); err != nil {
 			if err == io.EOF {
 				return nil

@@ -1,0 +1,199 @@
+package packwrite
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"hash/crc32"
+	"io"
+	"testing"
+	"testing/iotest"
+
+	"github.com/go-vcs/gitproto/packfile"
+)
+
+var errBoom = errors.New("boom")
+
+type fnReader func([]byte) (int, error)
+
+func (f fnReader) Read(p []byte) (int, error) { return f(p) }
+
+func newVR(ctx context.Context, src io.Reader, out io.Writer) *vreader {
+	return &vreader{ctx: ctx, src: src, out: out, buf: make([]byte, 4)}
+}
+
+// counting wraps a reader and counts the calls that reach it.
+func counting(r io.Reader, calls *int) io.Reader {
+	return fnReader(func(p []byte) (int, error) {
+		*calls++
+		return r.Read(p)
+	})
+}
+
+func TestWriteChecksItsOwnCount(t *testing.T) {
+	f, c := chainFake(3)
+	p, err := NewPlan(context.Background(), f, Request{Want: []packfile.ID{c}, Limits: noLimit()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	if len(p.order) < 2 {
+		t.Fatalf("plan has %d objects", len(p.order))
+	}
+	p.order = p.order[1:] // an object the writer would never reach
+	var out bytes.Buffer
+	if _, err := p.Write(context.Background(), &out); err == nil {
+		t.Fatal("a pack with a missing object was completed")
+	}
+}
+
+func TestVreaderCopiesAndChecksums(t *testing.T) {
+	const data = "abcdefghij"
+	var out bytes.Buffer
+	v := newVR(context.Background(), iotest.DataErrReader(bytes.NewReader([]byte(data))), &out)
+	for i := 0; i < 6; i++ {
+		c, err := v.ReadByte()
+		if err != nil || c != data[i] {
+			t.Fatalf("ReadByte %d = %q, %v", i, c, err)
+		}
+	}
+	if err := v.drain(); err != nil {
+		t.Fatalf("drain: %v", err)
+	}
+	if out.String() != data[:6] {
+		t.Fatalf("copied %q, want %q (the bytes after the stream are not copied)", out.String(), data[:6])
+	}
+	if v.crc != crc32.ChecksumIEEE([]byte(data)) || v.n != int64(len(data)) {
+		t.Fatalf("crc %08x n %d: the whole entry must be checksummed", v.crc, v.n)
+	}
+}
+
+func TestVreaderRead(t *testing.T) {
+	calls := 0
+	var out bytes.Buffer
+	v := newVR(context.Background(), counting(bytes.NewReader([]byte("abcdef")), &calls), &out)
+	if n, err := v.Read(nil); n != 0 || err != nil || calls != 0 {
+		t.Fatalf("empty Read = %d, %v after %d source reads", n, err, calls)
+	}
+	p := make([]byte, 16)
+	n, err := v.Read(p)
+	if err != nil || string(p[:n]) != "abcd" {
+		t.Fatalf("Read = %q, %v", p[:n], err)
+	}
+}
+
+func TestVreaderSourceError(t *testing.T) {
+	// Data arriving together with an error is delivered first; the error comes
+	// at the next fill, and the source is not read again after it.
+	calls := 0
+	src := fnReader(func(p []byte) (int, error) {
+		calls++
+		return copy(p, "xyz"), errBoom
+	})
+	v := newVR(context.Background(), src, io.Discard)
+	buf := make([]byte, 8)
+	n, err := v.Read(buf)
+	if err != nil || string(buf[:n]) != "xyz" {
+		t.Fatalf("first Read = %q, %v", buf[:n], err)
+	}
+	for i := 0; i < 3; i++ {
+		if _, err := v.Read(buf); !errors.Is(err, errBoom) {
+			t.Fatalf("Read %d = %v, want the source error", i, err)
+		}
+		if _, err := v.ReadByte(); !errors.Is(err, errBoom) {
+			t.Fatalf("ReadByte %d = %v, want the source error", i, err)
+		}
+	}
+	if calls != 1 {
+		t.Fatalf("the source was read %d times, want 1 (the error is sticky)", calls)
+	}
+	// An error with no data comes at once.
+	v = newVR(context.Background(), fnReader(func([]byte) (int, error) { return 0, errBoom }), io.Discard)
+	if _, err := v.Read(buf); !errors.Is(err, errBoom) {
+		t.Fatalf("Read = %v", err)
+	}
+	if err := v.drain(); !errors.Is(err, errBoom) {
+		t.Fatalf("drain = %v, want the source error", err)
+	}
+}
+
+func TestVreaderNoProgress(t *testing.T) {
+	// A source that returns nothing, then ends: the mutant that skipped the
+	// check would see the end instead.
+	n := 0
+	src := fnReader(func([]byte) (int, error) {
+		n++
+		if n > 3 {
+			return 0, io.EOF
+		}
+		return 0, nil
+	})
+	v := newVR(context.Background(), src, io.Discard)
+	if _, err := v.Read(make([]byte, 4)); !errors.Is(err, io.ErrNoProgress) {
+		t.Fatalf("Read = %v, want io.ErrNoProgress", err)
+	}
+	v = newVR(context.Background(), fnReader(func([]byte) (int, error) { return 0, nil }), io.Discard)
+	if _, err := v.ReadByte(); !errors.Is(err, io.ErrNoProgress) {
+		t.Fatalf("ReadByte = %v, want io.ErrNoProgress", err)
+	}
+}
+
+func TestVreaderCancelled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	calls := 0
+	v := newVR(ctx, counting(bytes.NewReader([]byte("abcdefgh")), &calls), io.Discard)
+	if _, err := v.ReadByte(); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	for i := 0; i < 3; i++ {
+		if err := v.drain(); !errors.Is(err, context.Canceled) {
+			t.Fatalf("drain = %v, want context.Canceled", err)
+		}
+	}
+	if calls != 1 {
+		t.Fatalf("the source was read %d times after cancel, want none", calls-1)
+	}
+}
+
+func TestVreaderOutputError(t *testing.T) {
+	// The first fill flushes what was consumed; a failing sink stops everything
+	// and the source is not read again.
+	for _, name := range []string{"Read", "ReadByte", "drain"} {
+		calls := 0
+		v := newVR(context.Background(), counting(bytes.NewReader([]byte("abcdefghijkl")), &calls), &failWriter{})
+		if _, err := v.ReadByte(); err != nil {
+			t.Fatal(err)
+		}
+		if name == "drain" {
+			if err := v.drain(); !errors.Is(err, errSink) {
+				t.Fatalf("drain = %v, want the sink error", err)
+			}
+			if calls != 1 {
+				t.Fatalf("drain: the source was read %d times, want 1", calls)
+			}
+			continue
+		}
+		// consume the rest of the 4-byte buffer, then ask for more
+		for i := 0; i < 3; i++ {
+			if _, err := v.ReadByte(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		var err error
+		if name == "Read" {
+			_, err = v.Read(make([]byte, 4))
+		} else {
+			_, err = v.ReadByte()
+		}
+		if !errors.Is(err, errSink) {
+			t.Fatalf("%s = %v, want the sink error", name, err)
+		}
+		if calls != 1 {
+			t.Fatalf("%s: the source was read %d times, want 1", name, calls)
+		}
+		if _, err := v.ReadByte(); !errors.Is(err, errSink) {
+			t.Fatalf("%s again = %v, want the sink error", name, err)
+		}
+	}
+}
