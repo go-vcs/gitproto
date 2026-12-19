@@ -172,8 +172,8 @@ type emitter struct {
 // Write writes the pack to w. It can be called once: it releases the packs the
 // plan holds. An error after the first byte leaves a pack without its trailer.
 func (p *Plan) Write(ctx context.Context, w io.Writer) (n int64, err error) {
-	if p.used {
-		return 0, fmt.Errorf("packwrite: the plan was already written")
+	if p.used || p.closed {
+		return 0, fmt.Errorf("packwrite: the plan was already written or closed")
 	}
 	p.used = true
 	defer p.Close()

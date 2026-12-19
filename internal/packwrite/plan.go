@@ -55,6 +55,7 @@ type Plan struct {
 	thinBase map[int32]packfile.ID
 	stats    Stats
 	used     bool
+	closed   bool
 }
 
 // Stats describes the plan (and, after Write, the pack).
@@ -66,6 +67,7 @@ func (p *Plan) Len() int { return len(p.recs) }
 // Close releases the packs the plan holds open. It is safe to call twice, and
 // Write calls it.
 func (p *Plan) Close() error {
+	p.closed = true
 	var first error
 	for i, e := range p.anchors {
 		if e == nil {

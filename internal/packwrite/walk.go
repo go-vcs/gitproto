@@ -240,6 +240,9 @@ func (b *builder) walkCommits(wants, haves []packfile.ID) ([]*cnode, error) {
 			}
 		}
 	}
+	// As git does (mark_edges_uninteresting), only the trees of the
+	// uninteresting parents of the commits sent are taken as held; the
+	// client's other commits, which the walk happens to pop, are not.
 	for _, h := range haves {
 		n, err := get(h)
 		if err != nil {
@@ -306,9 +309,6 @@ func (b *builder) walkCommits(wants, haves []packfile.ID) ([]*cnode, error) {
 	}
 	for _, n := range popped {
 		if n.unint {
-			if err := b.markTree(n.tree); err != nil {
-				return nil, err
-			}
 			continue
 		}
 		for _, p := range n.parents {
