@@ -10,7 +10,6 @@ import (
 	"hash/crc32"
 	"io"
 	"io/fs"
-	"math"
 	"slices"
 	"sort"
 	"sync"
@@ -316,9 +315,7 @@ func deltaResultSize(ctx context.Context, p *pack, start, dataLen int64, size ui
 				break
 			}
 		}
-		if v[k] > math.MaxInt64 {
-			return 0, limitf("delta size does not fit 63 bits")
-		}
+		// shift <= 56 above admits at most 9 bytes, so v[k] < 1<<63 here.
 	}
 	return v[1], nil
 }

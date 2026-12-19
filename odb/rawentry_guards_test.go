@@ -641,3 +641,45 @@ func TestParseRev(t *testing.T) {
 		t.Errorf("parseRev with a cancelled context = %v", err)
 	}
 }
+
+// An entry whose header does not parse is refused, whatever follows it.
+func TestLocateBadEntryHeader(t *testing.T) {
+	for _, kind := range []int{0, 5} {
+		dir := newObjects(t)
+		p := newPB()
+		p.base(packfile.Blob, []byte("first"))
+		bad := packfile.ID{0xba, byte(kind)}
+		p.add(bad, encHeader(kind, 3), zbytes([]byte("abc")))
+		p.base(packfile.Blob, []byte("after"))
+		installTrusted(t, dir, p)
+		s := mustOpen(t, dir, trusted())
+		e, err := s.Locate(context.Background(), bad)
+		if err == nil {
+			e.Close()
+		}
+		if !errors.Is(err, packfile.ErrCorrupt) {
+			t.Errorf("entry of type %d: %v, want ErrCorrupt", kind, err)
+		}
+	}
+}
+
+// A reverse index that is already built answers at once: it is not charged
+// again, and it does not look at the context.
+func TestRevIndexCached(t *testing.T) {
+	dir, _, _ := handPack(t)
+	probe := mustOpen(t, dir, Limits{})
+	s := mustOpen(t, dir, Limits{MaxIdxTotalBytes: probe.idxTotal + revBytes(4)})
+	p := (*s.packs.Load())[0]
+	first, err := s.revIndex(context.Background(), p)
+	must(t, err)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	again, err := s.revIndex(ctx, p)
+	if err != nil || again != first {
+		t.Fatalf("second revIndex = %p, %v; want %p", again, err, first)
+	}
+	again, err = s.revIndex(context.Background(), p)
+	if err != nil || again != first {
+		t.Fatalf("revIndex on a full budget = %p, %v; want the cached one", again, err)
+	}
+}
