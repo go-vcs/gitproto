@@ -551,11 +551,57 @@ value is `-`, not `none` (`none::x` would run `git-remote-none`) and not empty
 (`::x` selects the empty name). It does not constrain a helper that
 `remote.<name>.vcs` names, which is why the configuration check comes first.
 
+## Index and work-tree cleanliness: `index`, `CheckWorktree`
+
+`index.Parse(b, index.Limits{})` reads a `.git/index` (DIRC versions 2, 3 and 4,
+prefix-compressed paths included) into `[]index.Entry` (path, mode, id, stage,
+assume-valid, skip-worktree, intent-to-add). Extensions are skipped, never
+trusted (the cache tree is not read); `link` (split index) and an unknown
+required extension are refused. Entries must be strictly ordered, the declared
+count must fit the file, and the trailer must match, or be all zero
+(`index.skipHash`). Fuzzed, corpus committed.
+
+`gitproto.CheckWorktree(ctx, r, opt)` answers "is the work tree identical to
+HEAD?" without running `git`, so no configuration (`core.fsmonitor`, a clean
+filter, a promisor remote's `uploadpack`) can run code or answer for us. It
+reads HEAD (loose ref, packed-refs, detached), the commit and its tree through
+`odb` (every object is hashed on read), the index, and compares the three:
+
+- index against the HEAD tree: a staged change is a difference;
+- every tracked file is hashed (blob header + content, symlink target as git
+  does); cached stat data is never trusted; the executable bit is compared
+  (not on Windows);
+- assume-unchanged and skip-worktree entries are reported (`DiffHidden`), since
+  nothing vouches for them;
+- a file not in the index is untracked: `.gitignore`, `info/exclude` and
+  `core.excludesFile` are not read; `WorktreeOptions.IgnoreUntracked` is the
+  caller's own allow-list;
+- a submodule is compared at its recorded commit and recursed into (depth
+  bound `MaxGitlinkDepth`);
+- never followed: a symlinked parent directory (`DiffType`); a FIFO is not opened
+  blocking;
+- refused with an error: SHA-256 and `compatObjectFormat` (by `repo.Open`),
+  alternates, a split index, paths that clash or collide when case-folded, a
+  `.git` spelling (NTFS, HFS) in a path, a mode other than file, executable,
+  symlink, gitlink or tree.
+
+An error is no answer and must not be read as clean. Bounds: `MaxTracked`,
+`MaxTreeWork` (bytes of distinct trees read, memoised by id: a tree bomb is
+refused), `MaxIndexBytes`, `MaxFileBytes`, `MaxWalk`, `MaxDifferences`, plus the
+`odb` limits (inflate, delta depth and work, cycle detection).
+
 ## Benchmark
 
 See [BENCHMARK.md](BENCHMARK.md).
 
 ## Bibliography
+
+Opened and used for the index and the clean check (`index/`, `worktree.go`):
+
+- `gitformat-index` (https://git-scm.com/docs/index-format, read 2026-12-19) —
+  header, entry layout v2/v3/v4, flags and extended flags, optional versus
+  required extensions (`link`, `sdir`), trailer checksum. The all-zero trailer
+  of `index.skipHash` is not on that page; it is taken from git's behaviour.
 
 Opened and used (git v2.47.0, `Documentation/`):
 

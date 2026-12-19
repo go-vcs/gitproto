@@ -1,0 +1,772 @@
+// SPDX-License-Identifier: BSD-3-Clause
+
+package gitproto
+
+// A work tree cleanliness check that never runs git: is the work tree
+// identical to HEAD? The answer is computed from three things this module
+// already reads natively, each bounded:
+//
+//   - HEAD: the ref files (HEAD, the loose ref, packed-refs), then the commit and
+//     its trees from the object store (odb, which hashes every object it returns
+//     and refuses alternates), never a replace ref, a commit-graph, a promisor
+//     remote or a filter;
+//   - the index (package index, git's gitformat-index): compared with the HEAD
+//     tree, so a staged-but-uncommitted change is dirty, and with the disk;
+//   - the disk: every tracked file is hashed as git hashes a blob ("blob <size>\0"
+//     and the content; a symlink hashes its target). Nothing the index caches (the
+//     stat data, the cache-tree, the untracked cache, fsmonitor) is trusted.
+//
+// Configuration cannot make this run code or answer for it: there is no process,
+// no clean filter, no textconv, no .gitattributes, no .gitignore (an untracked
+// file is untracked whatever the ignore files say) and no core.fileMode: the
+// executable bit is compared as it is.
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path"
+	"path/filepath"
+	"runtime"
+	"strings"
+
+	"github.com/go-vcs/gitproto/index"
+	"github.com/go-vcs/gitproto/internal/nonblock"
+	"github.com/go-vcs/gitproto/objects"
+	"github.com/go-vcs/gitproto/odb"
+	"github.com/go-vcs/gitproto/packfile"
+	"github.com/go-vcs/gitproto/repo"
+)
+
+// ErrUnbornHead is returned when HEAD names a branch that has no commit yet.
+var ErrUnbornHead = errors.New("gitproto: worktree: HEAD is an unborn branch")
+
+// DiffKind says how one path differs from HEAD.
+type DiffKind string
+
+// The kinds of difference CheckWorktree reports.
+const (
+	// DiffStaged: the index differs from the HEAD tree (added, removed,
+	// changed content or mode, or an intent-to-add entry).
+	DiffStaged DiffKind = "staged"
+	// DiffModified: the file on disk differs from the index (content or the
+	// executable bit).
+	DiffModified DiffKind = "modified"
+	// DiffMissing: a tracked path is not on disk.
+	DiffMissing DiffKind = "missing"
+	// DiffType: the disk has another kind of thing than the index (a directory
+	// for a file, a symlink for a file, a FIFO), or a parent of the path is not
+	// a real directory (a symlink).
+	DiffType DiffKind = "type"
+	// DiffUntracked: a file that is not in the index.
+	DiffUntracked DiffKind = "untracked"
+	// DiffUnmerged: the index holds a conflict (stage 1 to 3) for the path.
+	DiffUnmerged DiffKind = "unmerged"
+	// DiffHidden: the entry is marked assume-unchanged or skip-worktree, so a
+	// git status would not look at the file; this check cannot vouch for it.
+	DiffHidden DiffKind = "hidden"
+	// DiffGitlink: a submodule differs: not at the recorded commit, not a
+	// repository, or itself dirty (the path is then prefixed by the submodule's).
+	DiffGitlink DiffKind = "gitlink"
+)
+
+// WorktreeDifference is one path that is not as HEAD has it.
+type WorktreeDifference struct {
+	Path   string
+	Kind   DiffKind
+	Detail string
+}
+
+// WorktreeStatus is the result of CheckWorktree.
+type WorktreeStatus struct {
+	// Head is the commit HEAD resolved to.
+	Head objects.ID
+	// Differences lists what differs, at most WorktreeOptions.MaxDifferences.
+	Differences []WorktreeDifference
+	// Truncated is set when there were more differences than were kept.
+	Truncated bool
+}
+
+// Clean reports whether the work tree is identical to HEAD.
+func (s *WorktreeStatus) Clean() bool { return len(s.Differences) == 0 && !s.Truncated }
+
+// WorktreeOptions bounds CheckWorktree. A zero or negative field takes its default.
+type WorktreeOptions struct {
+	// MaxTracked bounds the paths of the HEAD tree and of the index (1<<20).
+	MaxTracked int
+	// MaxTreeWork bounds the work spent reading the trees of one commit: the
+	// bytes of every distinct tree plus 4096 each (512 MiB).
+	MaxTreeWork int64
+	// MaxIndexBytes bounds the index file (1 GiB).
+	MaxIndexBytes int64
+	// MaxFileBytes bounds the size of one tracked file that is hashed (1 GiB):
+	// a bigger one is an error, not skipped.
+	MaxFileBytes int64
+	// MaxWalk bounds the directory entries visited looking for untracked files (4<<20).
+	MaxWalk int
+	// MaxDifferences bounds Differences (4096).
+	MaxDifferences int
+	// MaxGitlinkDepth bounds the nesting of submodules followed (4).
+	MaxGitlinkDepth int
+	// IgnoreUntracked, when set, is asked about every untracked path (slash
+	// separated, relative to the work tree): true leaves it and, for a
+	// directory, everything under it out of the report. A tracked file is
+	// always compared.
+	IgnoreUntracked func(rel string) bool
+	// Objects bounds the object store; the zero value takes its defaults.
+	Objects odb.Limits
+}
+
+func (o WorktreeOptions) withDefaults() WorktreeOptions {
+	def := func(v *int, d int) {
+		if *v <= 0 {
+			*v = d
+		}
+	}
+	def64 := func(v *int64, d int64) {
+		if *v <= 0 {
+			*v = d
+		}
+	}
+	def(&o.MaxTracked, 1<<20)
+	def64(&o.MaxTreeWork, 512<<20)
+	def64(&o.MaxIndexBytes, 1<<30)
+	def64(&o.MaxFileBytes, 1<<30)
+	def(&o.MaxWalk, 4<<20)
+	def(&o.MaxDifferences, 4096)
+	def(&o.MaxGitlinkDepth, 4)
+	return o
+}
+
+const (
+	maxTreeDepth    = 256
+	maxWorktreePath = 4096
+	treeOpenCost    = 4096
+	maxHeadFile     = 4096
+	// readAll asks odb for the most it allows: the store clamps it to its own
+	// Limits.MaxObjectBytes, which is the real bound.
+	readAll = 1<<31 - 1
+)
+
+// CheckWorktree reports whether the work tree of r is identical to HEAD, with
+// every tracked file hashed. r must have a work tree and the SHA-1 object
+// format (repo.Open refuses SHA-256). An error means no answer: the caller must
+// not treat it as clean.
+func CheckWorktree(ctx context.Context, r *repo.Repository, opt WorktreeOptions) (*WorktreeStatus, error) {
+	return checkWorktree(ctx, r, opt.withDefaults(), 0)
+}
+
+func checkWorktree(ctx context.Context, r *repo.Repository, opt WorktreeOptions, depth int) (*WorktreeStatus, error) {
+	if r.WorkTree == "" || r.Bare {
+		return nil, errors.New("gitproto: worktree: the repository has no work tree")
+	}
+	if err := checkFilesBackend(r); err != nil {
+		return nil, fmt.Errorf("gitproto: worktree: ref storage is not the files backend: %w", err)
+	}
+	head, err := resolveHead(r)
+	if err != nil {
+		return nil, err
+	}
+	store, err := r.ObjectsContext(ctx, opt.Objects)
+	if err != nil {
+		return nil, fmt.Errorf("gitproto: worktree: object store: %w", err)
+	}
+	defer store.Close()
+
+	tree, err := commitTree(ctx, store, head, opt)
+	if err != nil {
+		return nil, err
+	}
+	want, err := flattenTree(ctx, store, tree, opt)
+	if err != nil {
+		return nil, err
+	}
+	have, err := readIndex(r, opt)
+	if err != nil {
+		return nil, err
+	}
+
+	root, err := os.OpenRoot(r.WorkTree)
+	if err != nil {
+		return nil, fmt.Errorf("gitproto: worktree: %w", err)
+	}
+	defer root.Close()
+	c := &wtCheck{ctx: ctx, r: r, root: root, opt: opt, depth: depth, okDirs: map[string]bool{"": true}}
+	c.st.Head = head
+	if err := c.compare(want, have); err != nil {
+		return nil, err
+	}
+	if err := c.untracked(have); err != nil {
+		return nil, err
+	}
+	return &c.st, nil
+}
+
+// ---- HEAD ----
+
+// resolveHead follows HEAD to a commit id through the ref files only.
+func resolveHead(r *repo.Repository) (objects.ID, error) {
+	name := "HEAD"
+	for i := 0; i <= maxSymrefDepth; i++ {
+		b, err := r.ReadFile(name, maxHeadFile)
+		if errors.Is(err, fs.ErrNotExist) && name != "HEAD" {
+			return packedHead(r, name)
+		}
+		if err != nil {
+			return objects.ID{}, fmt.Errorf("gitproto: worktree: reading %s: %w", name, err)
+		}
+		target, id, err := parseRefContent(b)
+		if err != nil {
+			return objects.ID{}, fmt.Errorf("gitproto: worktree: %s is not a ref this reader understands", name)
+		}
+		if target == "" {
+			return packfile.ParseID(id) // parseRefContent checked ValidOID
+		}
+		name = target
+	}
+	return objects.ID{}, errors.New("gitproto: worktree: symbolic ref chain too deep")
+}
+
+// packedHead looks name up in packed-refs, scanning in place: one pass, no
+// per-line allocation, however many lines (or newlines) the file holds.
+func packedHead(r *repo.Repository, name string) (objects.ID, error) {
+	b, err := r.ReadFile("packed-refs", int64(maxPackedRefsBytes))
+	if errors.Is(err, fs.ErrNotExist) {
+		return objects.ID{}, ErrUnbornHead
+	}
+	if err != nil {
+		return objects.ID{}, fmt.Errorf("gitproto: worktree: reading packed-refs: %w", refRead(err, "packed-refs"))
+	}
+	if id, ok := lookupPacked(b, name); ok {
+		return packfile.ParseID(id)
+	}
+	return objects.ID{}, ErrUnbornHead
+}
+
+// lookupPacked finds name in the contents of a packed-refs file. Lines starting
+// with "#" or "^" are not records.
+func lookupPacked(b []byte, name string) (string, bool) {
+	for len(b) > 0 {
+		line, rest, _ := bytes.Cut(b, []byte("\n"))
+		b = rest
+		if len(line) > 41 && line[40] == ' ' && string(line[41:]) == name && ValidOID(string(line[:40])) {
+			return string(line[:40]), true
+		}
+	}
+	return "", false
+}
+
+func commitTree(ctx context.Context, s *odb.Store, id objects.ID, opt WorktreeOptions) (objects.ID, error) {
+	t, data, err := s.Read(ctx, id, readAll)
+	if err != nil {
+		return objects.ID{}, fmt.Errorf("gitproto: worktree: commit %s: %w", id, err)
+	}
+	if t != packfile.Commit {
+		return objects.ID{}, fmt.Errorf("gitproto: worktree: HEAD %s is a %s, not a commit", id, t)
+	}
+	if _, err := packfile.ParseObject(t, data); err != nil {
+		return objects.ID{}, fmt.Errorf("gitproto: worktree: commit %s: %w", id, err)
+	}
+	c, err := objects.DecodeCommit(data)
+	if err != nil {
+		return objects.ID{}, fmt.Errorf("gitproto: worktree: commit %s: %w", id, err)
+	}
+	return c.Tree, nil
+}
+
+// ---- trees ----
+
+type wtEntry struct {
+	mode objects.Mode
+	id   objects.ID
+}
+
+// flattenTree lists every blob, symlink and gitlink under the tree, recursively,
+// as `git ls-tree -r` does. A tree reachable by many paths (a DAG) is read,
+// verified and decoded once; the work on distinct trees is budgeted, each costing
+// its size plus the price of opening one, so a tree bomb is refused instead of
+// being read to exhaustion.
+func flattenTree(ctx context.Context, s *odb.Store, root objects.ID, opt WorktreeOptions) (map[string]wtEntry, error) {
+	out := map[string]wtEntry{}
+	decoded := map[objects.ID][]objects.Entry{}
+	var work int64
+	total := 0
+	var walk func(id objects.ID, prefix string, depth int) error
+	walk = func(id objects.ID, prefix string, depth int) error {
+		if depth > maxTreeDepth {
+			return fmt.Errorf("gitproto: worktree: tree deeper than %d levels", maxTreeDepth)
+		}
+		es, ok := decoded[id]
+		if !ok {
+			t, data, err := s.Read(ctx, id, readAll)
+			if err != nil {
+				return fmt.Errorf("gitproto: worktree: tree %s: %w", id, err)
+			}
+			if t != packfile.Tree {
+				return fmt.Errorf("gitproto: worktree: object %s is a %s, not a tree", id, t)
+			}
+			if work += int64(len(data)) + treeOpenCost; work > opt.MaxTreeWork {
+				return fmt.Errorf("gitproto: worktree: trees worth more than %d bytes of work: not read", opt.MaxTreeWork)
+			}
+			if _, err := packfile.ParseObject(t, data); err != nil {
+				return fmt.Errorf("gitproto: worktree: tree %s: %w", id, err)
+			}
+			tr, err := objects.DecodeTree(data)
+			if err != nil {
+				return fmt.Errorf("gitproto: worktree: tree %s: %w", id, err)
+			}
+			es = tr.Entries
+			decoded[id] = es
+		}
+		for _, e := range es {
+			if total++; total > opt.MaxTracked {
+				return fmt.Errorf("gitproto: worktree: more than %d paths in the HEAD tree", opt.MaxTracked)
+			}
+			p := prefix + e.Name
+			if len(p) > maxWorktreePath {
+				return fmt.Errorf("gitproto: worktree: path of more than %d bytes in the tree", maxWorktreePath)
+			}
+			m := e.Mode.Canonical()
+			switch {
+			case m.IsDir():
+				if err := walk(e.ID, p+"/", depth+1); err != nil {
+					return err
+				}
+			case m == objects.ModeRegular || m == objects.ModeExecutable || m == objects.ModeSymlink || m == objects.ModeSubmodule:
+				out[p] = wtEntry{m, e.ID}
+			default:
+				return fmt.Errorf("gitproto: worktree: %q has mode %s", p, e.Mode)
+			}
+		}
+		return nil
+	}
+	if err := walk(root, "", 0); err != nil {
+		return nil, err
+	}
+	paths := make([]string, 0, len(out))
+	for p := range out {
+		paths = append(paths, p)
+	}
+	if err := checkPathClashes(paths); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// foldPath is the name a case-insensitive file system (APFS, HFS+, NTFS by
+// default) gives a path: case folded, with the code points HFS+ ignores dropped.
+// Unicode normalisation is not applied; the per-component lstat of the disk
+// check is what covers a spelling this misses.
+func foldPath(p string) string {
+	return strings.ToLower(strings.Map(func(r rune) rune {
+		if r >= 0x200c && r <= 0x200f || r >= 0x202a && r <= 0x202e || r >= 0x206a && r <= 0x206f || r == 0xfeff {
+			return -1
+		}
+		return r
+	}, p))
+}
+
+// checkPathClashes refuses a set of paths that no case-insensitive checkout can
+// hold as written: two paths with one folded name, or a path that is a file,
+// symlink or gitlink in one place and a directory in another (`SUB` the symlink
+// next to `sub/x`). On such a file system the disk keeps only one of them, and a
+// symlink that took the place of a directory would make every file "below" it a
+// read of whatever it points to.
+func checkPathClashes(paths []string) error {
+	leaves := make(map[string]string, len(paths))
+	dirs := make(map[string]string)
+	for _, p := range paths {
+		f := foldPath(p)
+		if other, dup := leaves[f]; dup {
+			return fmt.Errorf("gitproto: worktree: paths %q and %q are one name on a case-insensitive file system", other, p)
+		}
+		leaves[f] = p
+		for i := 0; i < len(f); i++ {
+			if f[i] == '/' {
+				if _, ok := dirs[f[:i]]; !ok {
+					dirs[f[:i]] = p
+				}
+			}
+		}
+	}
+	for f, p := range leaves {
+		if q, ok := dirs[f]; ok {
+			return fmt.Errorf("gitproto: worktree: path %q is a file or link, and a directory of %q, on a case-insensitive file system", p, q)
+		}
+	}
+	return nil
+}
+
+// ---- index ----
+
+func readIndex(r *repo.Repository, opt WorktreeOptions) ([]index.Entry, error) {
+	b, err := r.ReadFile("index", opt.MaxIndexBytes)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return nil, nil // git reads a missing index as an empty one
+	case errors.Is(err, packfile.ErrLimit):
+		return nil, fmt.Errorf("gitproto: worktree: index larger than %d bytes", opt.MaxIndexBytes)
+	case err != nil:
+		return nil, fmt.Errorf("gitproto: worktree: reading the index: %w", err)
+	}
+	es, err := index.Parse(b, index.Limits{MaxEntries: opt.MaxTracked, MaxPath: maxWorktreePath})
+	if err != nil {
+		return nil, fmt.Errorf("gitproto: worktree: %w", err)
+	}
+	paths := make([]string, 0, len(es))
+	for _, e := range es {
+		if err := validIndexPath(e.Path); err != nil {
+			return nil, err
+		}
+		if e.Stage == 0 {
+			paths = append(paths, e.Path)
+		}
+	}
+	if err := checkPathClashes(paths); err != nil {
+		return nil, err
+	}
+	return es, nil
+}
+
+// validIndexPath refuses what git never stores: an empty, "." or ".." component,
+// a leading or trailing "/", and any spelling of ".git".
+func validIndexPath(p string) error {
+	for rest, more := p, true; more; {
+		var c string
+		c, rest, more = strings.Cut(rest, "/")
+		if c == "" || c == "." || c == ".." || packfile.IsDotGit(c) {
+			return fmt.Errorf("gitproto: worktree: index path %q has a component git never stores", p)
+		}
+	}
+	return nil
+}
+
+// ---- comparison ----
+
+type wtCheck struct {
+	ctx    context.Context
+	r      *repo.Repository
+	root   *os.Root
+	opt    WorktreeOptions
+	depth  int
+	st     WorktreeStatus
+	okDirs map[string]bool // parents already seen to be real directories
+	// stop is set when the differences are capped; the work ends there.
+	stop bool
+}
+
+func (c *wtCheck) add(p string, k DiffKind, detail string) {
+	if len(c.st.Differences) >= c.opt.MaxDifferences {
+		c.st.Truncated = true
+		c.stop = true
+		return
+	}
+	c.st.Differences = append(c.st.Differences, WorktreeDifference{Path: p, Kind: k, Detail: detail})
+}
+
+func (c *wtCheck) compare(want map[string]wtEntry, have []index.Entry) error {
+	seen := make(map[string]bool, len(have))
+	for _, e := range have {
+		if c.stop {
+			return nil
+		}
+		if err := c.ctx.Err(); err != nil {
+			return err
+		}
+		if e.Stage != 0 {
+			c.add(e.Path, DiffUnmerged, fmt.Sprintf("stage %d", e.Stage))
+			continue
+		}
+		mode := objects.Mode(e.Mode)
+		switch mode {
+		case objects.ModeRegular, objects.ModeExecutable, objects.ModeSymlink, objects.ModeSubmodule:
+		default:
+			return fmt.Errorf("gitproto: worktree: index entry %q has mode %o", e.Path, e.Mode)
+		}
+		seen[e.Path] = true
+		id := objects.ID(e.ID)
+		if e.IntentToAdd {
+			c.add(e.Path, DiffStaged, "intent to add")
+		} else if w, ok := want[e.Path]; !ok {
+			c.add(e.Path, DiffStaged, "added")
+		} else if w.mode != mode || w.id != id {
+			c.add(e.Path, DiffStaged, "changed")
+		}
+		if e.AssumeValid || e.SkipWorktree {
+			c.add(e.Path, DiffHidden, "assume-unchanged or skip-worktree")
+		}
+		if err := c.disk(e.Path, mode, id); err != nil {
+			return err
+		}
+	}
+	for p := range want {
+		if !seen[p] && !c.stop {
+			c.add(p, DiffStaged, "removed")
+		}
+	}
+	return nil
+}
+
+// parentsOK reports whether every parent directory of p is a real directory:
+// not a symlink, which would make a read "of p" a read of its target.
+func (c *wtCheck) parentsOK(p string) (bool, error) {
+	for i := 0; i < len(p); i++ {
+		if p[i] != '/' {
+			continue
+		}
+		dir := p[:i]
+		if c.okDirs[dir] {
+			continue
+		}
+		fi, err := c.root.Lstat(dir)
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				return false, nil
+			}
+			return false, fmt.Errorf("gitproto: worktree: %w", err)
+		}
+		if !fi.IsDir() {
+			return false, nil
+		}
+		c.okDirs[dir] = true
+	}
+	return true, nil
+}
+
+// disk compares the file at p with what the index says it is.
+func (c *wtCheck) disk(p string, mode objects.Mode, id objects.ID) error {
+	ok, err := c.parentsOK(p)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		c.add(p, DiffType, "a parent is missing or is not a directory")
+		return nil
+	}
+	fi, err := c.root.Lstat(p)
+	if errors.Is(err, fs.ErrNotExist) {
+		c.add(p, DiffMissing, "")
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("gitproto: worktree: %w", err)
+	}
+	switch m := fi.Mode(); {
+	case mode == objects.ModeSubmodule:
+		if !fi.IsDir() {
+			c.add(p, DiffType, "a submodule is not a directory")
+			return nil
+		}
+		return c.gitlink(p, id)
+	case m&fs.ModeSymlink != 0:
+		if mode != objects.ModeSymlink {
+			c.add(p, DiffType, "a symlink where a file is tracked")
+			return nil
+		}
+		target, err := c.root.Readlink(p)
+		if err != nil {
+			return fmt.Errorf("gitproto: worktree: %w", err)
+		}
+		if int64(len(target)) > c.opt.MaxFileBytes {
+			return fmt.Errorf("gitproto: worktree: symlink %q target over %d bytes", p, c.opt.MaxFileBytes)
+		}
+		got, err := objects.ComputeHash(objects.SHA1, packfile.Blob, []byte(target))
+		if err != nil {
+			return err
+		}
+		if got != id {
+			c.add(p, DiffModified, "symlink target")
+		}
+	case m.IsRegular():
+		if mode == objects.ModeSymlink {
+			c.add(p, DiffType, "a file where a symlink is tracked")
+			return nil
+		}
+		if runtime.GOOS != "windows" && (m&0o100 != 0) != (mode == objects.ModeExecutable) {
+			c.add(p, DiffModified, "executable bit")
+		}
+		got, err := c.hashFile(p, fi)
+		if err != nil {
+			return err
+		}
+		if got != id {
+			c.add(p, DiffModified, "content")
+		}
+	default:
+		c.add(p, DiffType, "not a regular file, symlink or directory: "+m.Type().String())
+	}
+	return nil
+}
+
+// hashFile hashes the file at p as a blob. The file is opened without ever
+// blocking (a FIFO swapped in after the lstat opens at once and is refused),
+// must still be the file that was lstat-ed, and must be read to exactly the size
+// it reported.
+func (c *wtCheck) hashFile(p string, lst fs.FileInfo) (objects.ID, error) {
+	f, err := c.root.OpenFile(p, os.O_RDONLY|nonblock.Flag, 0)
+	if err != nil {
+		return objects.ID{}, fmt.Errorf("gitproto: worktree: %w", err)
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return objects.ID{}, fmt.Errorf("gitproto: worktree: %w", err)
+	}
+	if !nonblock.IsRegular(fi) || !os.SameFile(fi, lst) {
+		return objects.ID{}, fmt.Errorf("gitproto: worktree: %q changed while it was read", p)
+	}
+	size := fi.Size()
+	if size > c.opt.MaxFileBytes {
+		return objects.ID{}, fmt.Errorf("gitproto: worktree: %q is %d bytes, over %d", p, size, c.opt.MaxFileBytes)
+	}
+	h, err := objects.NewHasher(objects.SHA1, packfile.Blob, size)
+	if err != nil {
+		return objects.ID{}, err
+	}
+	n, err := io.Copy(h, io.LimitReader(&ctxReader{c.ctx, f}, size+1))
+	if err != nil {
+		return objects.ID{}, fmt.Errorf("gitproto: worktree: %q: %w", p, err)
+	}
+	if n != size {
+		return objects.ID{}, fmt.Errorf("gitproto: worktree: %q is not %d bytes any more", p, size)
+	}
+	return h.Sum()
+}
+
+// ctxReader stops a long read when the context ends.
+type ctxReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (c *ctxReader) Read(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return c.r.Read(p)
+}
+
+// gitlink checks a submodule: absent content is an uninitialised one (clean, as
+// git status finds it); otherwise it must be a repository whose HEAD is the
+// recorded commit and whose own work tree is clean, by the same reader.
+func (c *wtCheck) gitlink(p string, id objects.ID) error {
+	f, err := c.root.Open(p)
+	if err != nil {
+		return fmt.Errorf("gitproto: worktree: %w", err)
+	}
+	names, err := f.Readdirnames(2)
+	f.Close()
+	if err != nil && err != io.EOF {
+		return fmt.Errorf("gitproto: worktree: %w", err)
+	}
+	if len(names) == 0 {
+		return nil
+	}
+	if _, err := c.root.Lstat(p + "/.git"); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			c.add(p, DiffGitlink, "the directory has content but is not a repository")
+			return nil
+		}
+		return fmt.Errorf("gitproto: worktree: %w", err)
+	}
+	if c.depth >= c.opt.MaxGitlinkDepth {
+		return fmt.Errorf("gitproto: worktree: submodules nested deeper than %d", c.opt.MaxGitlinkDepth)
+	}
+	dir := filepath.Join(c.r.WorkTree, filepath.FromSlash(p))
+	sub, err := repo.Open(filepath.Join(dir, ".git"), repo.Options{WorkTree: dir})
+	if err != nil {
+		return fmt.Errorf("gitproto: worktree: submodule %q: %w", p, err)
+	}
+	defer sub.Close()
+	st, err := checkWorktree(c.ctx, sub, c.opt, c.depth+1)
+	if err != nil {
+		return fmt.Errorf("submodule %q: %w", p, err)
+	}
+	if st.Head != id {
+		c.add(p, DiffGitlink, fmt.Sprintf("at %s, recorded %s", st.Head, id))
+	}
+	for _, d := range st.Differences {
+		c.add(p+"/"+d.Path, d.Kind, d.Detail)
+	}
+	if st.Truncated {
+		c.st.Truncated = true
+		c.stop = true
+	}
+	return nil
+}
+
+// ---- untracked files ----
+
+// untracked walks the work tree and reports every file that is not in the
+// index. The walk never follows a symlink: a symlink is itself an untracked
+// file, and `.git` of the top level is the repository, not content.
+func (c *wtCheck) untracked(have []index.Entry) error {
+	files := make(map[string]bool, len(have))
+	for _, e := range have {
+		files[e.Path] = true
+	}
+	visited := 0
+	var walk func(dir string) error
+	walk = func(dir string) error {
+		name := dir
+		if name == "" {
+			name = "."
+		}
+		f, err := c.root.Open(name)
+		if err != nil {
+			return fmt.Errorf("gitproto: worktree: %w", err)
+		}
+		defer f.Close()
+		for !c.stop {
+			ents, err := f.ReadDir(256)
+			for _, e := range ents {
+				if visited++; visited > c.opt.MaxWalk {
+					return fmt.Errorf("gitproto: worktree: more than %d directory entries", c.opt.MaxWalk)
+				}
+				if c.stop {
+					return nil
+				}
+				if err := c.ctx.Err(); err != nil {
+					return err
+				}
+				n := e.Name()
+				if dir == "" && n == ".git" {
+					continue
+				}
+				p := path.Join(dir, n)
+				if len(p) > maxWorktreePath {
+					return fmt.Errorf("gitproto: worktree: path of more than %d bytes on disk", maxWorktreePath)
+				}
+				if files[p] {
+					continue // compared by the tracked pass, whatever its type
+				}
+				if c.opt.IgnoreUntracked != nil && c.opt.IgnoreUntracked(p) {
+					continue
+				}
+				if packfile.IsDotGit(n) {
+					c.add(p, DiffUntracked, "a .git spelling")
+					continue
+				}
+				if e.Type()&fs.ModeSymlink == 0 && e.IsDir() {
+					if err := walk(p); err != nil {
+						return err
+					}
+					continue
+				}
+				c.add(p, DiffUntracked, "")
+			}
+			if err != nil {
+				if err == io.EOF {
+					return nil
+				}
+				return fmt.Errorf("gitproto: worktree: %w", err)
+			}
+		}
+		return nil
+	}
+	return walk("")
+}
