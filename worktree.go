@@ -28,6 +28,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
@@ -509,7 +510,9 @@ func (c *wtCheck) compare(want map[string]wtEntry, have []index.Entry) error {
 			return err
 		}
 	}
-	for p := range want {
+	// Sorted: Differences is capped, so which paths are listed must not depend
+	// on map order.
+	for _, p := range slices.Sorted(maps.Keys(want)) {
 		if !seen[p] && !c.stop {
 			c.add(p, DiffStaged, "removed")
 		}
