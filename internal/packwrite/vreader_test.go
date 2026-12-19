@@ -8,6 +8,7 @@ import (
 	"io"
 	"testing"
 	"testing/iotest"
+	"time"
 
 	"github.com/go-vcs/gitproto/packfile"
 )
@@ -17,6 +18,21 @@ var errBoom = errors.New("boom")
 type fnReader func([]byte) (int, error)
 
 func (f fnReader) Read(p []byte) (int, error) { return f(p) }
+
+// drainWithin drains v, failing the test (rather than hanging it) when the
+// drain does not end: a drain that loses its exit loops for ever.
+func drainWithin(t *testing.T, v *vreader) error {
+	t.Helper()
+	done := make(chan error, 1)
+	go func() { done <- v.drain() }()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(5 * time.Second):
+		t.Fatal("drain does not end")
+		return nil
+	}
+}
 
 func newVR(ctx context.Context, src io.Reader, out io.Writer) *vreader {
 	return &vreader{ctx: ctx, src: src, out: out, buf: make([]byte, 4)}
@@ -57,7 +73,7 @@ func TestVreaderCopiesAndChecksums(t *testing.T) {
 			t.Fatalf("ReadByte %d = %q, %v", i, c, err)
 		}
 	}
-	if err := v.drain(); err != nil {
+	if err := drainWithin(t, v); err != nil {
 		t.Fatalf("drain: %v", err)
 	}
 	if out.String() != data[:6] {
@@ -112,7 +128,7 @@ func TestVreaderSourceError(t *testing.T) {
 	if _, err := v.Read(buf); !errors.Is(err, errBoom) {
 		t.Fatalf("Read = %v", err)
 	}
-	if err := v.drain(); !errors.Is(err, errBoom) {
+	if err := drainWithin(t, v); !errors.Is(err, errBoom) {
 		t.Fatalf("drain = %v, want the source error", err)
 	}
 }
@@ -132,7 +148,8 @@ func TestVreaderNoProgress(t *testing.T) {
 	if _, err := v.Read(make([]byte, 4)); !errors.Is(err, io.ErrNoProgress) {
 		t.Fatalf("Read = %v, want io.ErrNoProgress", err)
 	}
-	v = newVR(context.Background(), fnReader(func([]byte) (int, error) { return 0, nil }), io.Discard)
+	n = 0
+	v = newVR(context.Background(), src, io.Discard)
 	if _, err := v.ReadByte(); !errors.Is(err, io.ErrNoProgress) {
 		t.Fatalf("ReadByte = %v, want io.ErrNoProgress", err)
 	}
@@ -147,7 +164,7 @@ func TestVreaderCancelled(t *testing.T) {
 	}
 	cancel()
 	for i := 0; i < 3; i++ {
-		if err := v.drain(); !errors.Is(err, context.Canceled) {
+		if err := drainWithin(t, v); !errors.Is(err, context.Canceled) {
 			t.Fatalf("drain = %v, want context.Canceled", err)
 		}
 	}
@@ -166,7 +183,7 @@ func TestVreaderOutputError(t *testing.T) {
 			t.Fatal(err)
 		}
 		if name == "drain" {
-			if err := v.drain(); !errors.Is(err, errSink) {
+			if err := drainWithin(t, v); !errors.Is(err, errSink) {
 				t.Fatalf("drain = %v, want the sink error", err)
 			}
 			if calls != 1 {
