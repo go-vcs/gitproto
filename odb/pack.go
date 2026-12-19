@@ -19,6 +19,8 @@ type pack struct {
 	idx      *idx
 	idxBytes int64                    // what the idx holds in memory, counted against MaxIdxTotalBytes
 	rev      atomic.Pointer[revIndex] // reverse index, built on first use (rawentry.go)
+	revWait  chan struct{}            // under Store.mu: non-nil while a call makes rev, closed when it is done
+	revBad   *revRefusal              // why rev was refused; only the call that makes rev touches it
 
 	// refs counts the holders: the store while it lists the pack, and every
 	// call that found an object in it (a lease). The file is closed when the

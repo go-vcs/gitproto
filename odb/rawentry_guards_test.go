@@ -103,7 +103,7 @@ func TestVerifyCRCReadError(t *testing.T) {
 	e, err := s.Locate(context.Background(), ids[0])
 	must(t, err)
 	defer e.Close()
-	e.p.f.Close() // every later read fails with os.ErrClosed
+	e.held().f.Close() // every later read fails with os.ErrClosed
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := e.VerifyCRC(ctx); !errors.Is(err, os.ErrClosed) {
@@ -530,30 +530,56 @@ func TestRevIndexBuildAndLoadErrors(t *testing.T) {
 	})
 }
 
-func TestPublishRev(t *testing.T) {
+func TestRevTurn(t *testing.T) {
 	dir, _, _ := handPack(t)
 	probe := mustOpen(t, dir, Limits{})
 	budget := probe.idxTotal
 	cost := revBytes(4)
-	first, second := &revIndex{order: []uint32{0}}, &revIndex{order: []uint32{1}}
 
 	s := mustOpen(t, dir, Limits{MaxIdxTotalBytes: budget + cost})
 	p := (*s.packs.Load())[0]
-	got, err := s.publishRev(p, first, cost) // fits exactly
-	if err != nil || got != first || s.idxTotal != budget+cost || p.idxBytes < cost {
-		t.Fatalf("publish: %v %v idxTotal %d (budget %d)", got == first, err, s.idxTotal, budget+cost)
+	turn, err := s.takeRevTurn(p) // fits exactly
+	if err != nil || turn.wait != nil || turn.charged != cost || s.idxTotal != budget+cost || p.idxBytes != budget+cost {
+		t.Fatalf("first turn: %+v %v idxTotal %d idxBytes %d (budget %d)", turn, err, s.idxTotal, p.idxBytes, budget+cost)
 	}
-	if got, err := s.publishRev(p, second, cost); err != nil || got != first || s.idxTotal != budget+cost {
-		t.Fatalf("second publish: kept the first = %v, err %v, idxTotal %d", got == first, err, s.idxTotal)
+	second, err := s.takeRevTurn(p)
+	if err != nil || second.wait == nil || second.charged != 0 || s.idxTotal != budget+cost {
+		t.Fatalf("second turn while the first is out: %+v %v idxTotal %d", second, err, s.idxTotal)
+	}
+	s.endRevTurn(p, turn, nil)
+	select {
+	case <-second.wait:
+	default:
+		t.Fatal("the end of a turn does not wake the calls that wait")
+	}
+	if s.idxTotal != budget || p.idxBytes != budget || p.revWait != nil {
+		t.Fatalf("a failed turn left idxTotal %d idxBytes %d (want %d) revWait %v", s.idxTotal, p.idxBytes, budget, p.revWait)
+	}
+
+	turn, err = s.takeRevTurn(p)
+	must(t, err)
+	r := &revIndex{order: []uint32{0}}
+	s.endRevTurn(p, turn, r)
+	if p.rev.Load() != r || s.idxTotal != budget+cost || p.idxBytes != budget+cost {
+		t.Fatalf("a turn that succeeded: published %v idxTotal %d idxBytes %d", p.rev.Load() == r, s.idxTotal, p.idxBytes)
+	}
+	late, err := s.takeRevTurn(p) // a call that looked just before it was published
+	if err != nil || late.wait == nil || late.charged != 0 || s.idxTotal != budget+cost {
+		t.Fatalf("turn on a published index: %+v %v idxTotal %d", late, err, s.idxTotal)
+	}
+	select {
+	case <-late.wait:
+	default:
+		t.Fatal("a call waits for an index that is there")
 	}
 
 	full := mustOpen(t, dir, Limits{MaxIdxTotalBytes: budget + cost - 1})
 	fp := (*full.packs.Load())[0]
-	if _, err := full.publishRev(fp, first, cost); !errors.Is(err, packfile.ErrLimit) {
-		t.Fatalf("publish past the budget: %v", err)
+	if _, err := full.takeRevTurn(fp); !errors.Is(err, packfile.ErrLimit) {
+		t.Fatalf("turn past the budget: %v", err)
 	}
-	if fp.rev.Load() != nil || full.idxTotal != budget {
-		t.Fatalf("a refused publish left state: rev %v idxTotal %d", fp.rev.Load(), full.idxTotal)
+	if fp.revWait != nil || full.idxTotal != budget || fp.idxBytes != budget {
+		t.Fatalf("a refused turn left state: revWait %v idxTotal %d idxBytes %d", fp.revWait, full.idxTotal, fp.idxBytes)
 	}
 }
 

@@ -13,6 +13,7 @@ import (
 	"slices"
 	"sort"
 	"sync"
+	"sync/atomic"
 
 	"github.com/go-vcs/gitproto/packfile"
 )
@@ -69,35 +70,58 @@ type Entry struct {
 	// entries come from the same pack file.
 	PackSum [20]byte
 
-	p *pack
+	ref *entryRef // nil for a loose object
 }
 
-// Close lets go of the pack. It is safe to call more than once.
-func (e *Entry) Close() error {
-	if e.p == nil {
+// entryRef is the one reference an Entry holds on its pack. Copies of the Entry
+// share it, so that it is released once whoever closes it.
+type entryRef struct{ p atomic.Pointer[pack] }
+
+// held is the pack the entry holds open, nil once closed (or for a loose object).
+func (e *Entry) held() *pack {
+	if e.ref == nil {
 		return nil
 	}
-	p := e.p
-	e.p = nil
+	return e.ref.p.Load()
+}
+
+// Close lets go of the pack. It is safe to call more than once, from several
+// goroutines, and on a copy of the Entry: copies share one reference, and the
+// first Close releases it for all of them.
+func (e *Entry) Close() error {
+	if e.ref == nil {
+		return nil
+	}
+	p := e.ref.p.Swap(nil)
+	if p == nil {
+		return nil
+	}
 	return p.unref()
 }
 
 // Raw reads the stored bytes after the entry header (DataLen of them): the
-// zlib stream of the data. It never reads past the entry.
+// zlib stream of the data. It never reads past the entry. The reader is valid
+// until Close; after Close, Raw returns an empty one.
 func (e *Entry) Raw() *io.SectionReader {
-	if e.p == nil || e.Loose {
+	p := e.held()
+	if p == nil {
 		return io.NewSectionReader(eofReaderAt{}, 0, 0)
 	}
-	return io.NewSectionReader(e.p.f, e.Offset+int64(e.HeaderLen), e.DataLen)
+	return io.NewSectionReader(p.f, e.Offset+int64(e.HeaderLen), e.DataLen)
 }
 
 // RawEntry reads the whole stored entry, header and data: the bytes the CRC32
-// covers.
+// covers. The reader is valid until Close, as for Raw.
 func (e *Entry) RawEntry() *io.SectionReader {
-	if e.p == nil || e.Loose {
+	p := e.held()
+	if p == nil {
 		return io.NewSectionReader(eofReaderAt{}, 0, 0)
 	}
-	return io.NewSectionReader(e.p.f, e.Offset, int64(e.HeaderLen)+e.DataLen)
+	return e.section(p)
+}
+
+func (e *Entry) section(p *pack) *io.SectionReader {
+	return io.NewSectionReader(p.f, e.Offset, int64(e.HeaderLen)+e.DataLen)
 }
 
 type eofReaderAt struct{}
@@ -108,17 +132,21 @@ var crcBufs = sync.Pool{New: func() any { b := make([]byte, 32<<10); return &b }
 
 // VerifyCRC computes the CRC32 of the stored entry and compares it with the
 // idx's. A mismatch is packfile.ErrCorrupt. It reads the entry once, 32 KiB at
-// a time, and checks ctx between reads.
+// a time, and checks ctx between reads. It finds accidental damage, not a
+// hostile pack: whoever writes the pack also writes the idx. A Close meanwhile
+// does not disturb it.
 func (e *Entry) VerifyCRC(ctx context.Context) error {
 	if e.Loose {
 		return ErrNoCRC
 	}
-	if e.p == nil {
+	p := e.held()
+	if p == nil || !p.acquire() {
 		return ErrClosed
 	}
+	defer p.unref()
 	bp := crcBufs.Get().(*[]byte)
 	defer crcBufs.Put(bp)
-	r := e.RawEntry()
+	r := e.section(p)
 	var sum uint32
 	var read int64
 	for {
@@ -271,28 +299,30 @@ func (s *Store) packedEntry(ctx context.Context, p *pack, off int64, id packfile
 	if !p.acquire() {
 		return nil, ErrClosed
 	}
-	e.p = p
+	e.ref = &entryRef{}
+	e.ref.p.Store(p)
 	return e, nil
 }
 
 // deltaResultSize reads the two sizes that start a delta payload (gitformat-pack,
 // "Deltified representation") and returns the second, the size of the result.
-// It inflates at most 20 bytes.
+// It asks for at most 20 inflated bytes, and the compressed input it may read is
+// bounded by what 20 bytes can need (compressedBound), never by the size the
+// entry declares: a stream of empty blocks yields nothing however long it is.
+// The decoder hands over what it has decoded when that bound cuts a longer
+// stream, so a large valid delta is read all the same.
 func deltaResultSize(ctx context.Context, p *pack, start, dataLen int64, size uint64) (uint64, error) {
 	if size < 2 {
 		return 0, corrupt("delta payload of %d bytes", size)
 	}
+	var b [20]byte
+	want := min(size, uint64(len(b)))
 	src := io.NewSectionReader(p.f, start, dataLen)
-	in, err := newInflater(ctx, &guard{ctx: ctx, r: src, left: compressedBound(size)})
+	in, err := newInflater(ctx, &guard{ctx: ctx, r: src, left: compressedBound(want)})
 	if err != nil {
 		return 0, err
 	}
 	defer in.release()
-	var b [20]byte
-	want := uint64(len(b))
-	if size < want {
-		want = size
-	}
 	if _, err := io.ReadFull(in.zr, b[:want]); err != nil {
 		return 0, inflateErr(ctx, err)
 	}
@@ -371,52 +401,118 @@ func revBytes(n int) int64 { return 4 * int64(n) }
 // revIndex returns the pack's reverse index, building it on first use: from
 // pack-*.rev when that file exists (refused if it is not a faithful reverse
 // index of this idx), else by sorting the idx offsets. Its memory is counted
-// against MaxIdxTotalBytes together with the idx's.
+// against MaxIdxTotalBytes together with the idx's, from before it is allocated.
+//
+// One call per pack does the work; the others wait for it, each until its own
+// ctx ends, and one of them takes over if it fails.
 func (s *Store) revIndex(ctx context.Context, p *pack) (*revIndex, error) {
-	if r := p.rev.Load(); r != nil {
-		return r, nil
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	cost := revBytes(p.idx.n)
-	s.mu.Lock()
-	over := cost > s.lim.MaxIdxTotalBytes-s.idxTotal
-	s.mu.Unlock()
-	if over {
-		return nil, limitf("reverse index of pack %s (%d bytes) would push the indexes past %d bytes", p.name, cost, s.lim.MaxIdxTotalBytes)
-	}
-	order, err := s.loadRev(ctx, p)
-	if err != nil {
-		return nil, err
-	}
-	if order == nil {
-		if order, err = buildRev(p.idx); err != nil {
-			return nil, wrapf(err, "pack %s", p.name)
+	for {
+		if r := p.rev.Load(); r != nil {
+			return r, nil
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		turn, err := s.takeRevTurn(p)
+		if err != nil {
+			return nil, err
+		}
+		if turn.wait == nil {
+			return s.makeRev(ctx, p, turn)
+		}
+		select {
+		case <-turn.wait:
+		case <-ctx.Done(): // refused at the top of the loop
 		}
 	}
-	return s.publishRev(p, &revIndex{order: order}, cost)
 }
 
-// publishRev makes r the reverse index of p and charges cost against
-// MaxIdxTotalBytes, unless another call published one first (that one is
-// returned, and nothing is charged twice). The budget is checked again under
-// the lock: two calls on different packs may both have passed the first check.
-func (s *Store) publishRev(p *pack, r *revIndex, cost int64) (*revIndex, error) {
+// revTurn is the answer to a call that needs a pack's reverse index: wait for
+// the call that is making it (wait is closed when that one is done), or, with a
+// nil wait, make it. charged is what was counted against the budget for it.
+type revTurn struct {
+	wait    <-chan struct{}
+	charged int64
+}
+
+var revReady = func() chan struct{} { c := make(chan struct{}); close(c); return c }()
+
+// takeRevTurn charges the reverse index of p against MaxIdxTotalBytes and gives
+// the caller the turn to make it, unless another call has it. A pack the store
+// has dropped is not charged: its memory goes with the calls that still read it.
+func (s *Store) takeRevTurn(p *pack) (revTurn, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if cur := p.rev.Load(); cur != nil {
-		return cur, nil // another call built it first and paid for it
+	if p.rev.Load() != nil {
+		return revTurn{wait: revReady}, nil // made since the caller looked
 	}
-	if s.known[p.name] == p {
-		if cost > s.lim.MaxIdxTotalBytes-s.idxTotal {
-			return nil, limitf("reverse index of pack %s would push the indexes past %d bytes", p.name, s.lim.MaxIdxTotalBytes)
+	if p.revWait != nil {
+		return revTurn{wait: p.revWait}, nil
+	}
+	cost := revBytes(p.idx.n)
+	if cost > s.lim.MaxIdxTotalBytes-s.idxTotal {
+		return revTurn{}, limitf("reverse index of pack %s (%d bytes) would push the indexes past %d bytes", p.name, cost, s.lim.MaxIdxTotalBytes)
+	}
+	p.revWait = make(chan struct{})
+	if s.known[p.name] != p {
+		return revTurn{}, nil
+	}
+	s.idxTotal += cost
+	p.idxBytes += cost // released with the idx when the pack is dropped
+	return revTurn{charged: cost}, nil
+}
+
+// endRevTurn publishes r, or gives back what was charged when r is nil, and
+// wakes the calls that wait.
+func (s *Store) endRevTurn(p *pack, t revTurn, r *revIndex) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if r != nil {
+		p.rev.Store(r)
+	} else if s.known[p.name] == p { // else the drop has released p.idxBytes already
+		s.idxTotal -= t.charged
+		p.idxBytes -= t.charged
+	}
+	close(p.revWait)
+	p.revWait = nil
+}
+
+// revRefusal is a verdict on the reverse index of a pack, and the .rev file it
+// was given on (nil when there was none).
+type revRefusal struct {
+	err error
+	fi  fs.FileInfo
+}
+
+// makeRev loads or builds the reverse index of p, for the call that has the
+// turn. A refusal of the files themselves is remembered until the .rev file
+// changes, so that a bad one is not read and hashed at every call; an error that
+// says nothing about them (a context, a limit, a failed read) is not.
+func (s *Store) makeRev(ctx context.Context, p *pack, t revTurn) (r *revIndex, err error) {
+	defer func() { s.endRevTurn(p, t, r) }()
+	// Read before the file is: one replaced in between is read again next time.
+	fi, err := s.root.Lstat("pack/" + p.name + ".rev")
+	if errors.Is(err, fs.ErrNotExist) {
+		fi = nil
+	} else if err != nil {
+		return nil, err
+	}
+	if b := p.revBad; b != nil && (b.fi == nil && fi == nil || sameStat(b.fi, fi)) {
+		return nil, b.err
+	}
+	order, err := s.loadRev(ctx, p)
+	if err == nil && order == nil {
+		if order, err = buildRev(p.idx); err != nil {
+			err = wrapf(err, "pack %s", p.name)
 		}
-		s.idxTotal += cost
-		p.idxBytes += cost // released with the idx when the pack is dropped
 	}
-	p.rev.Store(r)
-	return r, nil
+	if err != nil {
+		if errors.Is(err, packfile.ErrCorrupt) || errors.Is(err, ErrUnsupported) {
+			p.revBad = &revRefusal{err: err, fi: fi}
+		}
+		return nil, err
+	}
+	return &revIndex{order: order}, nil
 }
 
 // buildRev sorts the idx positions by pack offset. Two objects at one offset
