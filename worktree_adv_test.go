@@ -155,6 +155,9 @@ func TestWorktreeGitlinkDepth(t *testing.T) {
 		if clean != (n < 4) {
 			t.Errorf("%d nested gitlinks: clean=%v err=%v", n, clean, err)
 		}
+		if n > 3 && (err == nil || !strings.Contains(err.Error(), "nested deeper than")) {
+			t.Errorf("%d nested gitlinks: error %v does not name the depth bound", n, err)
+		}
 	}
 }
 
