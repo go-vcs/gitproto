@@ -228,9 +228,18 @@ func TestLocateRescanFailure(t *testing.T) {
 	dir := newObjects(t)
 	s := mustOpen(t, dir, Limits{})
 	pdir := filepath.Join(dir, "pack")
-	afterMiss = func() { os.Chmod(pdir, 0) }
-	defer os.Chmod(pdir, 0o755)
+	// A file in place of objects/pack fails the rescan on every platform; mode
+	// 0 does not (Windows, root).
+	misses := 0
+	afterMiss = func() {
+		misses++
+		must(t, os.RemoveAll(pdir))
+		must(t, os.WriteFile(pdir, nil, 0o644))
+	}
 	_, err := s.Locate(context.Background(), packfile.ID{0x42})
+	if misses != 1 {
+		t.Fatalf("%d rescans, want 1", misses)
+	}
 	if err == nil || errors.Is(err, packfile.ErrNotFound) {
 		t.Fatalf("a rescan that fails reads as %v, want its own error", err)
 	}
