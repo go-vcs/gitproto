@@ -32,6 +32,7 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 
 	"github.com/go-vcs/gitproto/index"
@@ -377,6 +378,10 @@ func foldPath(p string) string {
 // symlink that took the place of a directory would make every file "below" it a
 // read of whatever it points to.
 func checkPathClashes(paths []string) error {
+	// The caller builds paths from a map: sort, so the pair named in the error
+	// (and which clash is reported first) is the same on every run.
+	paths = slices.Clone(paths)
+	slices.Sort(paths)
 	leaves := make(map[string]string, len(paths))
 	dirs := make(map[string]string)
 	for _, p := range paths {
@@ -393,7 +398,8 @@ func checkPathClashes(paths []string) error {
 			}
 		}
 	}
-	for f, p := range leaves {
+	for _, p := range paths {
+		f := foldPath(p)
 		if q, ok := dirs[f]; ok {
 			return fmt.Errorf("gitproto: worktree: path %q is a file or link, and a directory of %q, on a case-insensitive file system", p, q)
 		}
