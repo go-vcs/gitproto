@@ -94,7 +94,7 @@ func Parse(b []byte, lim Limits) ([]Entry, error) {
 	var prev []byte
 	for i := uint32(0); i < count; i++ {
 		if len(body) < 62 {
-			return nil, errors.New("index: truncated entry")
+			return nil, errors.New("index: truncated entry head")
 		}
 		var e Entry
 		e.Mode = binary.BigEndian.Uint32(body[24:28])
@@ -108,7 +108,7 @@ func Parse(b []byte, lim Limits) ([]Entry, error) {
 				return nil, errors.New("index: extended flags in a version 2 index")
 			}
 			if len(body) < 64 {
-				return nil, errors.New("index: truncated entry")
+				return nil, errors.New("index: truncated extended flags")
 			}
 			ext := uint32(binary.BigEndian.Uint16(body[62:64]))
 			fixed = 64
@@ -119,13 +119,16 @@ func Parse(b []byte, lim Limits) ([]Entry, error) {
 		var path []byte
 		if ver == 4 {
 			strip, n, err := varint(rest)
-			if err != nil || strip > uint64(len(prev)) {
-				return nil, errors.New("index: bad path prefix length")
+			if err != nil {
+				return nil, errors.New("index: bad path prefix varint")
+			}
+			if strip > uint64(len(prev)) {
+				return nil, errors.New("index: path prefix longer than the previous path")
 			}
 			rest = rest[n:]
 			nul := bytes.IndexByte(rest, 0)
 			if nul < 0 {
-				return nil, errors.New("index: unterminated path")
+				return nil, errors.New("index: unterminated v4 path")
 			}
 			path = append(append([]byte{}, prev[:uint64(len(prev))-strip]...), rest[:nul]...)
 			body = rest[nul+1:]
@@ -134,19 +137,19 @@ func Parse(b []byte, lim Limits) ([]Entry, error) {
 			n := int(flags & flagNameMask)
 			if n < flagNameMask {
 				if len(rest) < n+1 || rest[n] != 0 {
-					return nil, errors.New("index: unterminated path")
+					return nil, errors.New("index: path is not NUL-terminated at its length")
 				}
 			} else {
 				nul := bytes.IndexByte(rest, 0)
 				if nul < 0 {
-					return nil, errors.New("index: unterminated path")
+					return nil, errors.New("index: unterminated long path")
 				}
 				n = nul
 			}
 			path = rest[:n]
 			padded := (fixed + n + 8) &^ 7 // entry length: 1-8 NULs close it
 			if padded > len(body) {
-				return nil, errors.New("index: truncated entry")
+				return nil, errors.New("index: truncated entry padding")
 			}
 			for _, c := range body[fixed+n : padded] {
 				if c != 0 {
