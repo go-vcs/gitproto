@@ -26,8 +26,9 @@ const (
 )
 
 // linkWork is what a link of a delta chain counts for in MaxDeltaWork, on top of
-// its bytes: finding the entry and reading its header.
-const linkWork = 64
+// its bytes. The plan and the store must count alike, or Write would stop at a
+// limit that NewPlan accepted.
+const linkWork = odb.LinkWork
 
 // rec is the plan's record of one object, fixed size.
 type rec struct {

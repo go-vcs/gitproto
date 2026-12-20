@@ -628,6 +628,11 @@ func (f *fake) Read(ctx context.Context, id packfile.ID, max int) (packfile.Type
 	return o.typ, o.data, nil
 }
 
+// ReadWithin charges nothing: the store's own count is tested with a store.
+func (f *fake) ReadWithin(ctx context.Context, id packfile.ID, max int, _ *int64) (packfile.Type, []byte, error) {
+	return f.Read(ctx, id, max)
+}
+
 func (f *fake) Type(ctx context.Context, id packfile.ID) (packfile.Type, bool, error) {
 	o := f.objs[id]
 	if o == nil {

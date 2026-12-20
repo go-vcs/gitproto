@@ -76,6 +76,10 @@ func (c *chaos) Read(ctx context.Context, id packfile.ID, max int) (packfile.Typ
 	return t, d, err
 }
 
+func (c *chaos) ReadWithin(ctx context.Context, id packfile.ID, max int, _ *int64) (packfile.Type, []byte, error) {
+	return c.Read(ctx, id, max)
+}
+
 func (c *chaos) Type(ctx context.Context, id packfile.ID) (packfile.Type, bool, error) {
 	c.nt++
 	c.note()

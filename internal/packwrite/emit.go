@@ -165,6 +165,9 @@ type emitter struct {
 	zw  deflater
 	buf []byte
 	hdr []byte
+	// work is what is left of MaxDeltaWork. The plan counted the chains as they
+	// were; the source charges the ones it goes through.
+	work int64
 }
 
 // Write writes the pack to w. It can be called once: it releases the packs the
@@ -176,7 +179,7 @@ func (p *Plan) Write(ctx context.Context, w io.Writer) (n int64, err error) {
 	p.used = true
 	defer p.Close()
 	cw := &counter{bw: bufio.NewWriterSize(w, 64<<10), h: sha1.New()}
-	em := &emitter{ctx: ctx, p: p, cw: cw, buf: make([]byte, 32<<10)}
+	em := &emitter{ctx: ctx, p: p, cw: cw, buf: make([]byte, 32<<10), work: p.lim.MaxDeltaWork}
 	var head [12]byte
 	copy(head[:], "PACK")
 	binary.BigEndian.PutUint32(head[4:], 2)
@@ -227,7 +230,7 @@ func (em *emitter) entry(i int32) error {
 }
 
 func (em *emitter) deflate(r *rec) error {
-	t, data, err := em.p.src.Read(em.ctx, r.id, em.p.lim.MaxObjectBytes)
+	t, data, err := em.p.src.ReadWithin(em.ctx, r.id, em.p.lim.MaxObjectBytes, &em.work)
 	if err != nil {
 		return fmt.Errorf("packwrite: object %s: %w", r.id, err)
 	}

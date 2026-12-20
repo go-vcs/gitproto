@@ -29,6 +29,10 @@ func (h *hook) Read(ctx context.Context, id packfile.ID, max int) (packfile.Type
 	return h.fake.Read(ctx, id, max)
 }
 
+func (h *hook) ReadWithin(ctx context.Context, id packfile.ID, max int, _ *int64) (packfile.Type, []byte, error) {
+	return h.Read(ctx, id, max)
+}
+
 // looseHook is a commit over three incompressible loose blobs of 100 KiB.
 func looseHook(t *testing.T) (*hook, *Plan) {
 	t.Helper()

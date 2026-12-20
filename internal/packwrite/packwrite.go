@@ -14,6 +14,9 @@
 //     over a limit of the Source on the bytes of an object or of a delta chain
 //     that is lower than the plan's (the plan asks the Source to walk these
 //     chains, not to inflate them);
+//   - a pack that arrived since the plan, when the Source now reads objects
+//     through longer chains in it and they need more than MaxDeltaWork,
+//     reported as packfile.ErrLimit;
 //   - the context. Neither the plan nor the limits bound the time taken: the
 //     caller gives both calls a context with a deadline.
 //
@@ -44,6 +47,10 @@ type Source interface {
 	Base(ctx context.Context, e *odb.Entry) (*odb.Entry, error)
 	// Read returns an object, refusing one larger than max.
 	Read(ctx context.Context, id packfile.ID, max int) (packfile.Type, []byte, error)
+	// ReadWithin is Read that takes the cost of the chain it resolves off *work,
+	// counted as for MaxDeltaWork, and refuses with packfile.ErrLimit what does
+	// not fit: see odb.Store.ReadWithin.
+	ReadWithin(ctx context.Context, id packfile.ID, max int, work *int64) (packfile.Type, []byte, error)
 	// Type returns the type of an object (a delta is resolved).
 	Type(ctx context.Context, id packfile.ID) (packfile.Type, bool, error)
 }
@@ -65,7 +72,8 @@ type Limits struct {
 	// MaxDeltaWork bounds the work of resolving the stored deltas the plan has
 	// to materialise (default 1 GiB): for each, the bytes of every delta and
 	// every result along its chain, down to the object stored whole, and 64
-	// more for each link.
+	// more for each link. NewPlan refuses a plan over it; Write stops at it too,
+	// in case the chains changed since.
 	MaxDeltaWork int64
 	// MinReuseRatio is the share of the pack's bytes that must come from
 	// stored entries (default 0.5). Below it NewPlan refuses, so that the

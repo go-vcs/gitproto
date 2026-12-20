@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"hash"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -171,6 +172,78 @@ func TestCraftedRefDeltas(t *testing.T) {
 	q.install(t, dir2)
 	if _, err := readBlob(t, mustOpen(t, dir2, Limits{}), oid(packfile.Blob, []byte("bad!")), 100); !errors.Is(err, packfile.ErrCorrupt) {
 		t.Fatalf("corrupt loose base: %v", err)
+	}
+}
+
+// ReadWithin charges a delta chain to its caller, to the byte, and nothing else.
+func TestReadWithin(t *testing.T) {
+	ctx := context.Background()
+	dir := newObjects(t)
+	v := func(i int) []byte { return []byte(strings.Repeat(string(rune('a'+i)), 50+i)) }
+	id := func(i int) packfile.ID { return oid(packfile.Blob, v(i)) }
+	link := func(from, to int) int64 { return int64(len(insertDelta(len(v(from)), v(to))) + len(v(to)) + LinkWork) }
+	p := newPB()
+	zero := p.base(packfile.Blob, v(0))
+	one := p.ofs(packfile.Blob, zero, len(v(0)), v(1))
+	p.ofs(packfile.Blob, one, len(v(1)), v(2))
+	p.ref(packfile.Blob, id(0), len(v(0)), v(3))
+	writeLoose(t, dir, id(4), looseRaw("blob", v(4)))
+	p.ref(packfile.Blob, id(4), len(v(4)), v(5))
+	p.install(t, dir)
+	s := mustOpen(t, dir, Limits{})
+	for _, tc := range []struct {
+		name string
+		obj  int
+		work int64
+	}{
+		{"stored whole", 0, 0},
+		{"loose", 4, 0},
+		{"one OFS_DELTA", 1, 50 + link(0, 1)},
+		{"two OFS_DELTA", 2, 50 + link(0, 1) + link(1, 2)},
+		{"a REF_DELTA", 3, 50 + link(0, 3)},
+		{"a REF_DELTA over a loose object", 5, 54 + link(4, 5)},
+	} {
+		work := tc.work
+		if _, got, err := s.ReadWithin(ctx, id(tc.obj), 1000, &work); err != nil || !bytes.Equal(got, v(tc.obj)) || work != 0 {
+			t.Errorf("%s, within %d: %v, %d left", tc.name, tc.work, err, work)
+		}
+		if _, got, err := s.ReadWithin(ctx, id(tc.obj), 1000, nil); err != nil || !bytes.Equal(got, v(tc.obj)) {
+			t.Errorf("%s, no bound: %v", tc.name, err)
+		}
+		// every step of the count refuses
+		for less := int64(0); less < tc.work; less++ {
+			work := less
+			if _, got, err := s.ReadWithin(ctx, id(tc.obj), 1000, &work); !errors.Is(err, packfile.ErrLimit) || got != nil || work < 0 {
+				t.Fatalf("%s, within %d of %d: %v, %d left", tc.name, less, tc.work, err, work)
+			}
+		}
+	}
+	// the calls share what is left
+	work := 2*(50+link(0, 1)) - 1
+	if _, _, err := s.ReadWithin(ctx, id(1), 1000, &work); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.ReadWithin(ctx, id(1), 1000, &work); !errors.Is(err, packfile.ErrLimit) {
+		t.Errorf("the second call: %v", err)
+	}
+}
+
+// A size that does not fit an int64 is over any bound, and is not taken off it.
+func TestTakeShared(t *testing.T) {
+	for _, tc := range []struct {
+		n    uint64
+		ok   bool
+		left int64
+	}{
+		{math.MaxInt64, true, 0},
+		{math.MaxInt64 + 1, false, math.MaxInt64},
+		{math.MaxUint64, false, math.MaxInt64},
+	} {
+		left := int64(math.MaxInt64)
+		err := (&budget{shared: &left}).takeShared(tc.n)
+		if tc.ok != (err == nil) || !tc.ok && !errors.Is(err, packfile.ErrLimit) || left != tc.left {
+			t.Errorf("%d: %v, %d left", tc.n, err, left)
+		}
 	}
 }
 

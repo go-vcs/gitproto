@@ -5,7 +5,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"math"
+	"os"
 	"path/filepath"
 	"runtime"
 	"testing"
@@ -290,11 +292,132 @@ func TestChainStaysInItsPack(t *testing.T) {
 					t.Errorf("%s, MaxDeltaWork %d: %v", tc.name, l.max, err)
 					continue
 				}
-				pl.Close()
+				if _, err := pl.Write(context.Background(), io.Discard); err != nil {
+					t.Errorf("%s, MaxDeltaWork %d: planned, then %v", tc.name, l.max, err)
+				}
 			} else if !errors.Is(err, ErrRefused) || !errors.Is(err, packfile.ErrLimit) {
 				t.Errorf("%s, MaxDeltaWork %d: %v", tc.name, l.max, err)
 			}
 		}
+	}
+}
+
+// deltaWork is what a chain of insertDelta over the first version costs.
+func deltaWork(versions ...[]byte) int64 {
+	n := len(versions[0])
+	for i := 1; i < len(versions); i++ {
+		n += len(insertDelta(len(versions[i-1]), versions[i])) + len(versions[i]) + linkWork
+	}
+	return int64(n)
+}
+
+// The store charges Write exactly what the plan counted, over all the objects:
+// a limit that is just enough for NewPlan is enough for Write.
+func TestWriteIsChargedWhatThePlanCounted(t *testing.T) {
+	objects := filepath.Join(t.TempDir(), "objects")
+	loose := ver(0)
+	h := oid(packfile.Blob, loose).String()
+	if err := os.MkdirAll(filepath.Join(objects, h[:2]), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	raw := append([]byte(fmt.Sprintf("blob %d\x00", len(loose))), loose...)
+	if err := os.WriteFile(filepath.Join(objects, h[:2], h[2:]), zbytes(raw), 0o444); err != nil {
+		t.Fatal(err)
+	}
+	p := newPB()
+	// two chains over the loose blob, one over a packed one, a blob stored whole
+	one := p.ref(packfile.Blob, oid(packfile.Blob, loose), len(loose), ver(1))
+	p.ofs(packfile.Blob, one, len(ver(1)), ver(2))
+	p.ref(packfile.Blob, oid(packfile.Blob, ver(2)), len(ver(2)), ver(3))
+	p.ref(packfile.Blob, oid(packfile.Blob, loose), len(loose), ver(4))
+	p.base(packfile.Blob, ver(5))
+	p.ref(packfile.Blob, oid(packfile.Blob, ver(5)), len(ver(5)), ver(6))
+	p.base(packfile.Blob, ver(7))
+	tb := treeBody(ent{"a", oid(packfile.Blob, ver(3))}, ent{"b", oid(packfile.Blob, ver(4))},
+		ent{"c", oid(packfile.Blob, ver(6))}, ent{"d", oid(packfile.Blob, ver(7))})
+	p.base(packfile.Tree, tb)
+	p.base(packfile.Commit, commitBody(oid(packfile.Tree, tb), 1700000000))
+	p.install(t, objects, nil)
+	s := openStore(t, objects)
+	work := deltaWork(ver(0), ver(1), ver(2), ver(3)) + deltaWork(ver(0), ver(4)) + deltaWork(ver(5), ver(6))
+	req := Request{Want: []packfile.ID{p.last()}, Limits: Limits{MaxDeltaWork: work, MinReuseRatio: -1}}
+	pl, err := NewPlan(context.Background(), s, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := pl.Stats().Materialised; n != 3 {
+		t.Errorf("%d objects materialised, want 3", n)
+	}
+	if _, err := pl.Write(context.Background(), io.Discard); err != nil {
+		t.Errorf("planned within %d, then %v", work, err)
+	}
+	req.Limits.MaxDeltaWork--
+	if _, err := NewPlan(context.Background(), s, req); !errors.Is(err, ErrRefused) || !errors.Is(err, packfile.ErrLimit) {
+		t.Errorf("one byte less: %v", err)
+	}
+}
+
+// A pack that arrives between NewPlan and Write, and that the store looks in
+// first, holds the object at the end of a chain the plan never saw: Write stops
+// at MaxDeltaWork all the same.
+func TestPackArrivesAfterPlan(t *testing.T) {
+	const depth, limit = 40, 200_000
+	root := t.TempDir()
+	objects, staged := filepath.Join(root, "objects"), filepath.Join(root, "staged")
+	late := newPB()
+	off := late.base(packfile.Blob, ver(0))
+	for v := 1; v <= depth; v++ {
+		off = late.ofs(packfile.Blob, off, len(ver(v-1)), ver(v))
+	}
+	late.install(t, staged, nil) // first, for a name that sorts first
+
+	p := newPB()
+	p.ofs(packfile.Blob, p.base(packfile.Blob, ver(depth-1)), len(ver(depth-1)), ver(depth))
+	x := p.last()
+	tb := treeBody(ent{"f", x})
+	p.base(packfile.Tree, tb)
+	p.base(packfile.Commit, commitBody(oid(packfile.Tree, tb), 1700000000))
+	p.install(t, objects, nil)
+
+	ctx := context.Background()
+	s := openStore(t, objects)
+	packOf := func() string {
+		e, err := s.Locate(ctx, x)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer e.Close()
+		return e.Pack
+	}
+	req := Request{Want: []packfile.ID{p.last()}, Limits: Limits{MaxDeltaWork: limit, MinReuseRatio: -1}}
+	pl, err := NewPlan(ctx, s, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pl.Close()
+	before := packOf()
+
+	files, err := os.ReadDir(filepath.Join(staged, "pack"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range files {
+		if err := os.Rename(filepath.Join(staged, "pack", f.Name()), filepath.Join(objects, "pack", f.Name())); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// an object that is missing makes the store list the directory again
+	if _, ok, err := s.Type(ctx, packfile.ID{0xee}); ok || err != nil {
+		t.Fatalf("%v %v", ok, err)
+	}
+	if packOf() == before {
+		t.Fatal("the store still reads the object from the first pack")
+	}
+	if _, err := pl.Write(ctx, io.Discard); !errors.Is(err, packfile.ErrLimit) {
+		t.Errorf("Write went through a chain over MaxDeltaWork: %v", err)
+	}
+	if _, err := NewPlan(ctx, s, req); !errors.Is(err, packfile.ErrLimit) {
+		t.Errorf("a new plan: %v", err)
 	}
 }
 
