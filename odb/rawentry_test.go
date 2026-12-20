@@ -544,6 +544,100 @@ func TestLocateClosedStore(t *testing.T) {
 	must(t, e.Close())
 }
 
+// Base goes where Read goes: an OFS_DELTA to the copy in its own pack, a
+// REF_DELTA to the copy the store finds first.
+func TestBase(t *testing.T) {
+	ctx := context.Background()
+	dir := newObjects(t)
+	v := func(i int) []byte { return bytes.Repeat([]byte(strconv.Itoa(i)+" content "), 20) }
+	// Two packs, installed in turn: in each, v(1) is a delta over v(0) and is the
+	// base of deltas of both kinds that only this pack has.
+	var packs [2]*pb
+	for i := range packs {
+		p := newPB()
+		b0 := p.base(packfile.Blob, v(0))
+		if i == 1 {
+			b0 = p.base(packfile.Blob, v(9)) // so that the offsets differ
+		}
+		base := v(0)
+		if i == 1 {
+			base = v(9)
+		}
+		b1 := p.ofs(packfile.Blob, b0, len(base), v(1))
+		id1 := p.ids[len(p.ids)-1]
+		p.ofs(packfile.Blob, b1, len(v(1)), v(10+i))
+		p.ref(packfile.Blob, id1, len(v(1)), v(20+i))
+		p.install(t, dir)
+		packs[i] = p
+	}
+	s := mustOpen(t, dir, Limits{})
+	for i, p := range packs {
+		n := len(p.ids)
+		id1, off1 := p.ids[n-3], p.offs[n-3]
+		first, err := s.Locate(ctx, id1)
+		must(t, err)
+		ofs, err := s.Locate(ctx, p.ids[n-2])
+		must(t, err)
+		b, err := s.Base(ctx, ofs)
+		must(t, err)
+		if b.ID != id1 || b.Offset != off1 || b.Pack != ofs.Pack || b.PackSum != ofs.PackSum {
+			t.Errorf("pack %d: base of the OFS_DELTA = %+v, want offset %d of its pack", i, b, off1)
+		}
+		must(t, b.VerifyCRC(ctx))
+		ref, err := s.Locate(ctx, p.ids[n-1])
+		must(t, err)
+		r, err := s.Base(ctx, ref)
+		must(t, err)
+		if r.ID != id1 || r.Offset != first.Offset || r.Pack != first.Pack {
+			t.Errorf("pack %d: base of the REF_DELTA = %+v, want %+v", i, r, first)
+		}
+		// the one under it is not a delta
+		w, err := s.Base(ctx, b)
+		must(t, err)
+		if w.Offset != p.offs[n-4] {
+			t.Errorf("pack %d: %+v", i, w)
+		}
+		if e, err := s.Base(ctx, w); err == nil || e != nil {
+			t.Errorf("pack %d: the base of a whole object: %+v", i, e)
+		}
+		// Base takes a reference of its own, and leaves e open
+		must(t, ofs.VerifyCRC(ctx))
+		must(t, ofs.Close())
+		must(t, b.VerifyCRC(ctx))
+		if _, err := s.Base(ctx, ofs); !errors.Is(err, ErrClosed) {
+			t.Errorf("pack %d: Base of a closed Entry: %v", i, err)
+		}
+		gone, cancel := context.WithCancel(ctx)
+		cancel()
+		for _, e := range []*Entry{b, ref} {
+			if _, err := s.Base(gone, e); !errors.Is(err, context.Canceled) {
+				t.Errorf("pack %d: Base with a cancelled context: %v", i, err)
+			}
+		}
+		for _, e := range []*Entry{first, b, ref, r, w} {
+			must(t, e.Close())
+		}
+	}
+	// the base offset is checked, and a missing base is told
+	e, err := s.Locate(ctx, packs[0].ids[2])
+	must(t, err)
+	defer e.Close()
+	bad := *e
+	bad.BaseOffset++
+	if _, err := s.Base(ctx, &bad); !errors.Is(err, packfile.ErrCorrupt) {
+		t.Errorf("a base offset inside an entry: %v", err)
+	}
+	bad = *e
+	bad.Kind, bad.BaseID = KindRefDelta, packfile.ID{0x42}
+	if _, err := s.Base(ctx, &bad); !errors.Is(err, packfile.ErrNotFound) {
+		t.Errorf("a missing base: %v", err)
+	}
+	s.Close()
+	if _, err := s.Base(ctx, e); !errors.Is(err, ErrClosed) {
+		t.Errorf("Base after Close: %v", err)
+	}
+}
+
 func FuzzRevIndex(f *testing.F) {
 	for _, s := range fuzzRevSeeds() {
 		f.Add(s)

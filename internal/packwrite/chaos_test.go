@@ -38,12 +38,21 @@ func (c *chaos) note() {
 }
 
 func (c *chaos) Locate(ctx context.Context, id packfile.ID) (*odb.Entry, error) {
+	return c.entry(func() (*odb.Entry, error) { return c.fake.Locate(ctx, id) })
+}
+
+// Base counts, and fails, as one more Locate.
+func (c *chaos) Base(ctx context.Context, e *odb.Entry) (*odb.Entry, error) {
+	return c.entry(func() (*odb.Entry, error) { return c.fake.Base(ctx, e) })
+}
+
+func (c *chaos) entry(get func() (*odb.Entry, error)) (*odb.Entry, error) {
 	c.nl++
 	c.note()
 	if c.nl == c.failL {
 		return nil, c.err
 	}
-	e, err := c.fake.Locate(ctx, id)
+	e, err := get()
 	if err == nil && c.fixLoc != nil {
 		c.fixLoc(e)
 	}

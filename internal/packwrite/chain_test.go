@@ -6,9 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"path/filepath"
 	"runtime"
 	"testing"
 
+	"github.com/go-vcs/gitproto/odb"
 	"github.com/go-vcs/gitproto/packfile"
 )
 
@@ -56,10 +58,10 @@ func TestChainIsFollowedOnce(t *testing.T) {
 			if c.nt != 0 || c.nr != 0 {
 				t.Errorf("%s, down=%v: %d Type and %d Read calls", name, down, c.nt, c.nr)
 			}
-			if len(b.chains) != n {
-				t.Errorf("%s, down=%v: %d chains remembered, want %d", name, down, len(b.chains), n)
+			if len(b.chains) != n+1 {
+				t.Errorf("%s, down=%v: %d entries remembered, want %d", name, down, len(b.chains), n+1)
 			}
-			if s := b.chains[blobID(n)]; s.open || s.max != 20 || s.work != 20+n*(10+20+linkWork) || s.typ != packfile.Blob {
+			if s := b.chains[place{0, 100 + n*100}]; s.open || s.max != 20 || s.work != 20+n*(10+20+linkWork) || s.typ != packfile.Blob {
 				t.Errorf("%s, down=%v: %+v", name, down, s)
 			}
 		}
@@ -74,7 +76,7 @@ func TestChainIsCharged(t *testing.T) {
 	for _, tc := range []struct {
 		max int64
 		ok  bool
-	}{{1000*chainBytes + recBytes + seenBytes + 72, true}, {1000*chainBytes - 1, false}} {
+	}{{1001*chainBytes + recBytes + seenBytes + 72, true}, {1001*chainBytes - 1, false}} {
 		lim := noLimit()
 		lim.MaxPlanBytes = tc.max
 		b, err := chBuilder(context.Background(), &chaos{fake: f}, Request{Limits: lim})
@@ -180,36 +182,119 @@ func TestMaterialisedDeltaIsAskedOfTheSource(t *testing.T) {
 	}
 }
 
-func TestCycleCap(t *testing.T) {
-	for _, n := range []int{maxCycles, maxCycles + 1} {
+// A chain that comes back to an entry it went through has no end: the store
+// cannot read it either.
+func TestChainThatGoesRound(t *testing.T) {
+	for name, links := range map[string][][2]int{
+		"one":              {{0, 0}},
+		"two":              {{0, 1}, {1, 0}},
+		"after three more": {{0, 1}, {1, 2}, {2, 3}, {3, 4}, {4, 3}},
+	} {
 		f := newFake()
+		for i, l := range links {
+			f.delta(blobID(l[0]), blobID(l[1]), int64(100+i*100))
+		}
 		c := &chaos{fake: f}
-		b, err := chBuilder(context.Background(), c, Request{Limits: noLimit()})
-		if err != nil {
-			t.Fatal(err)
-		}
-		for i := 0; i < n && err == nil; i++ {
-			x, y := blobID(2*i), blobID(2*i+1)
-			f.delta(x, y, int64(100+i*200))
-			f.delta(y, x, int64(200+i*200))
-			if _, _, err = b.add(x, 0); err == nil {
-				_, _, err = b.add(y, 0)
-			}
-		}
-		b.p.Close()
-		if n <= maxCycles && err != nil || n > maxCycles && !errors.Is(err, packfile.ErrLimit) {
-			t.Errorf("%d cycles: %v", n, err)
-		}
-		if c.nt > maxCycles {
-			t.Errorf("%d cycles: %d Type calls", n, c.nt)
+		_, err := addOf(t, c, blobID(0), 0)
+		wantCorrupt(t, name, err)
+		if c.nl != len(links)+1 || c.nt != 0 || c.nr != 0 {
+			t.Errorf("%s: %d Locate, %d Type, %d Read calls", name, c.nl, c.nt, c.nr)
 		}
 	}
-	// the type of a cycle that the source cannot tell
+}
+
+// A loose object is never a delta.
+func TestLooseDelta(t *testing.T) {
 	f := newFake()
-	f.delta(blobID(0), blobID(0), 100)
-	boom := errors.New("boom")
-	if _, err := addOf(t, &chaos{fake: f, failT: 1, err: boom}, blobID(0), 0); !errors.Is(err, boom) || !errors.Is(err, ErrRefused) {
-		t.Errorf("%v", err)
+	chainOver(f, 2)
+	for _, i := range []int{1, 2} { // the base of the delta, the delta
+		c := &chaos{fake: f, fixLoc: func(e *odb.Entry) { e.Loose = e.ID == blobID(i) }}
+		_, err := addOf(t, c, blobID(2), 0)
+		wantCorrupt(t, fmt.Sprint(i), err)
+	}
+}
+
+// The base of an OFS_DELTA that was met already is not asked for again.
+func TestOfsBaseIsNotLocatedAgain(t *testing.T) {
+	const n = 50
+	f := newFake()
+	f.full(blobID(0), 100)
+	for i := 1; i <= n; i++ {
+		f.delta(blobID(i), blobID(0), int64(100+i*100))
+		e := f.objs[blobID(i)].entry
+		e.Kind, e.BaseOffset = odb.KindOfsDelta, 100
+	}
+	c := &chaos{fake: f}
+	b, err := chBuilder(context.Background(), c, Request{Limits: noLimit()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.p.Close()
+	for i := 1; i <= n; i++ {
+		if _, _, err := b.add(blobID(i), packfile.Blob); err != nil {
+			t.Fatal(err)
+		}
+		if s := b.chains[place{0, int64(100 + i*100)}]; s.work != 20+10+20+linkWork {
+			t.Fatalf("%d: %+v", i, s)
+		}
+	}
+	if c.nl != n+1 {
+		t.Errorf("%d Locate calls for %d deltas of one base", c.nl, n)
+	}
+}
+
+// ver is a version of a file that changes with v.
+func ver(v int) []byte { return []byte(text(100, v) + fmt.Sprintf("v%d\n", v)) }
+
+// The base of an OFS_DELTA is the copy in its own pack: what it costs is that
+// copy's chain, also when the object is stored whole in another pack, whichever
+// of the two the store finds first.
+func TestChainStaysInItsPack(t *testing.T) {
+	const depth, limit = 200, 200_000 // the chain is about 2.7 MB of work
+	for _, tc := range []struct {
+		name           string
+		second, qFirst bool
+	}{{"one copy", false, false}, {"the second copy in an older pack", true, true}, {"the second copy in a newer pack", true, false}} {
+		objects := filepath.Join(t.TempDir(), "objects")
+		q := newPB()
+		if tc.second {
+			q.base(packfile.Blob, ver(depth-1))
+		}
+		tb := treeBody(ent{"f", oid(packfile.Blob, ver(depth))})
+		q.base(packfile.Tree, tb)
+		q.base(packfile.Commit, commitBody(oid(packfile.Tree, tb), 1700000000))
+		want := q.last()
+		p := newPB()
+		off := p.base(packfile.Blob, ver(0))
+		var work int64 = int64(len(ver(0)))
+		for v := 1; v <= depth; v++ {
+			off = p.ofs(packfile.Blob, off, len(ver(v-1)), ver(v))
+			work += int64(len(insertDelta(len(ver(v-1)), ver(v))) + len(ver(v)) + linkWork)
+		}
+		if tc.qFirst {
+			q.install(t, objects, nil)
+		}
+		p.install(t, objects, nil)
+		if !tc.qFirst {
+			q.install(t, objects, nil)
+		}
+		s := openStore(t, objects)
+		for _, l := range []struct {
+			max int64
+			ok  bool
+		}{{limit, false}, {work - 1, false}, {work, true}} {
+			pl, err := NewPlan(context.Background(), s, Request{Want: []packfile.ID{want},
+				Limits: Limits{MaxDeltaWork: l.max, MinReuseRatio: -1}})
+			if l.ok {
+				if err != nil {
+					t.Errorf("%s, MaxDeltaWork %d: %v", tc.name, l.max, err)
+					continue
+				}
+				pl.Close()
+			} else if !errors.Is(err, ErrRefused) || !errors.Is(err, packfile.ErrLimit) {
+				t.Errorf("%s, MaxDeltaWork %d: %v", tc.name, l.max, err)
+			}
+		}
 	}
 }
 

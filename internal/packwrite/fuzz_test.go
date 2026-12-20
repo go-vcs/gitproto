@@ -84,6 +84,9 @@ func FuzzPlan(f *testing.F) {
 				fk.full(blobs[i], int64(100+i*100))
 			case 1:
 				fk.delta(blobs[i], blobs[int(next())%6], int64(100+i*100))
+				if c >= 128 { // stored whole as well, where the deltas over it look
+					fk.twin(blobs[i], int64(100+i*100))
+				}
 			}
 		}
 		// a commit whose tree body is the next bytes, raw

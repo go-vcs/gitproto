@@ -216,6 +216,35 @@ func (s *Store) lookupLocate(ctx context.Context, id packfile.ID) (*Entry, bool,
 	return e, ok && err == nil, err
 }
 
+// Base is the entry that Read goes to next when it resolves the delta e, an
+// Entry of this store. For an OFS_DELTA that is the copy of BaseID in the same
+// pack, which is not always the one Locate(BaseID) gives: several packs may hold
+// the object, each stored its own way. For a REF_DELTA it is the one Locate
+// gives. It is an error if e is closed (ErrClosed) or is not a delta. The caller
+// closes the Entry returned; e stays open.
+func (s *Store) Base(ctx context.Context, e *Entry) (*Entry, error) {
+	b, err := s.base(ctx, e)
+	return b, s.mapClosed(err)
+}
+
+func (s *Store) base(ctx context.Context, e *Entry) (*Entry, error) {
+	if e.Kind != kindOfsDelta && e.Kind != kindRefDelta {
+		return nil, fmt.Errorf("odb: object %s is not stored as a delta", e.ID)
+	}
+	p := e.held()
+	if s.closed.Load() || p == nil || !p.acquire() {
+		return nil, ErrClosed
+	}
+	defer p.unref()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if e.Kind == kindRefDelta {
+		return s.locate(ctx, e.BaseID)
+	}
+	return s.packedEntry(ctx, p, e.BaseOffset, e.BaseID)
+}
+
 // looseEntry reads the header of a loose object.
 func (s *Store) looseEntry(ctx context.Context, id packfile.ID) (*Entry, bool, error) {
 	f, err := s.openLoose(id)

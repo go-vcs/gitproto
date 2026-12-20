@@ -22,16 +22,12 @@ const (
 const (
 	recBytes   = 112
 	seenBytes  = 56
-	chainBytes = 160 // a delta of a chain: its place in chains and in a path
+	chainBytes = 160 // an entry of a chain: its place in chains and in a path
 )
 
 // linkWork is what a link of a delta chain counts for in MaxDeltaWork, on top of
 // its bytes: finding the entry and reading its header.
 const linkWork = 64
-
-// maxCycles bounds the cycles of stored deltas a plan meets. Repacking leaves a
-// few at most.
-const maxCycles = 1024
 
 // rec is the plan's record of one object, fixed size.
 type rec struct {
@@ -127,15 +123,15 @@ type builder struct {
 	bytes int64
 	tick  int
 	packs map[packKey]uint16
-	// chains has every stored delta met: those of the pack, and the bases they
-	// need that are not in it.
-	chains map[packfile.ID]stored
-	cycles int
+	// chains has every stored delta met, and the packed entries they need down to
+	// the one stored whole, in the plan or not.
+	chains map[place]stored
+	places map[packKey]int32 // the packs of chains
 }
 
 func newBuilder(ctx context.Context, src Source, lim Limits, p *Plan) *builder {
 	return &builder{ctx: ctx, src: src, lim: lim, p: p, seen: map[packfile.ID]int32{},
-		packs: map[packKey]uint16{}, chains: map[packfile.ID]stored{}}
+		packs: map[packKey]uint16{}, chains: map[place]stored{}, places: map[packKey]int32{}}
 }
 
 type packKey struct {
@@ -263,64 +259,111 @@ func (b *builder) locate(id packfile.ID) (*odb.Entry, error) {
 	return e, nil
 }
 
-// chainOf follows the chain of a stored delta to its end. Every delta met is
-// remembered, so a delta is followed once in a plan, whatever the number of
-// chains it is part of.
-func (b *builder) chainOf(e *odb.Entry) (stored, error) {
-	if s, ok := b.chains[e.ID]; ok {
-		return s, nil
+// place is where an entry is stored: a pack, numbered in places, and an offset.
+// Chains are followed from place to place and not from object to object, because
+// that is what the store does: the base of an OFS_DELTA is the copy in the same
+// pack, even when the store would look the object up in another one, where it may
+// be stored at another depth.
+type place struct {
+	pack int32
+	off  int64
+}
+
+func (b *builder) placeOf(e *odb.Entry) place {
+	k := packKey{e.Pack, e.PackSum}
+	n, ok := b.places[k]
+	if !ok {
+		n = int32(len(b.places))
+		b.places[k] = n
 	}
+	return place{n, e.Offset}
+}
+
+func (b *builder) has(at place) bool {
+	_, ok := b.chains[at]
+	return ok
+}
+
+// whole is what reading an entry that is not a delta costs. A loose entry that
+// claims to be a delta gets a type that add refuses.
+func whole(e *odb.Entry) stored {
+	return stored{typ: packfile.Type(e.Kind), work: e.Size, max: e.Size}
+}
+
+// base is Source.Base, checked.
+func (b *builder) base(e *odb.Entry) (*odb.Entry, error) {
+	n, err := b.src.Base(b.ctx, e)
+	if err != nil {
+		return nil, refuse("object "+e.BaseID.String()+", the base of "+e.ID.String(), err)
+	}
+	if n.ID != e.BaseID {
+		n.Close()
+		return nil, refuse("object "+e.BaseID.String()+" located as another", packfile.ErrCorrupt)
+	}
+	return n, nil
+}
+
+// chainOf follows the chain of a stored delta to its end. Every packed entry met
+// is remembered, so one is followed once in a plan, whatever the number of
+// chains it is part of.
+func (b *builder) chainOf(first *odb.Entry) (stored, error) {
 	type link struct {
-		id           packfile.ID
+		at           place
 		size, result uint64
 	}
 	var path []link
 	var end stored
+	e := first
+	defer func() {
+		if e != first {
+			e.Close()
+		}
+	}()
+	at := b.placeOf(e)
 	for {
 		if err := b.check(); err != nil {
 			return end, err
 		}
+		if e.Loose {
+			end = whole(e)
+			break
+		}
+		if s, ok := b.chains[at]; ok {
+			if s.open {
+				return end, refuse("the delta chain of object "+first.ID.String()+" goes round", packfile.ErrCorrupt)
+			}
+			end = s
+			break
+		}
 		if err := b.charge(chainBytes); err != nil {
 			return end, err
 		}
-		b.chains[e.ID] = stored{open: true}
-		path = append(path, link{e.ID, e.Size, e.ResultSize})
-		base := e.BaseID
-		if s, ok := b.chains[base]; ok {
-			end = s
-			if s.open {
-				// Two packs may each hold a delta of an object of the other, and
-				// the store reads a whole copy from a third place. Only it knows,
-				// and what that copy costs is not in work: hence the cap.
-				if b.cycles++; b.cycles > maxCycles {
-					return end, limitErr("too many cycles of stored deltas")
-				}
-				t, err := b.typeOf(base)
-				if err != nil {
-					return end, err
-				}
-				end = stored{typ: t}
+		if !isDelta(e.Kind) {
+			end = whole(e)
+			b.chains[at] = end
+			break
+		}
+		b.chains[at] = stored{open: true}
+		path = append(path, link{at, e.Size, e.ResultSize})
+		if e.Kind == odb.KindOfsDelta {
+			// the place of the base is known: no need to read it again
+			if next := (place{at.pack, e.BaseOffset}); b.has(next) {
+				at = next
+				continue
 			}
-			break
 		}
-		if i, ok := b.seen[base]; ok && i >= 0 {
-			r := &b.p.recs[i] // not a delta: it would be in chains
-			end = stored{typ: packfile.Type(r.typ), work: r.result, max: r.result}
-			break
-		}
-		var err error
-		if e, err = b.locate(base); err != nil {
+		n, err := b.base(e)
+		if err != nil {
 			return end, err
 		}
-		e.Close() // only its description is used
-		if !isDelta(e.Kind) {
-			end = stored{typ: packfile.Type(e.Kind), work: e.Size, max: e.Size}
-			break
+		if e != first {
+			e.Close()
 		}
+		e, at = n, b.placeOf(n)
 	}
 	for k := len(path) - 1; k >= 0; k-- {
 		end = end.over(path[k].size, path[k].result)
-		b.chains[path[k].id] = end
+		b.chains[path[k].at] = end
 	}
 	return end, nil
 }
@@ -534,7 +577,8 @@ func (b *builder) finish() error {
 			st.Materialised++
 			st.MaterialisedBytes += int64(r.result)
 			if isDelta(int(r.kind)) {
-				s := b.chains[r.id]
+				a := p.anchors[r.pack]
+				s := b.chains[place{b.places[packKey{a.Pack, a.PackSum}], r.off}]
 				if s.max > uint64(b.lim.MaxObjectBytes) {
 					return limitErr("the delta chain of object " + r.id.String() + " exceeds MaxObjectBytes")
 				}

@@ -566,6 +566,26 @@ type fobj struct {
 type fake struct {
 	objs  map[packfile.ID]*fobj
 	reads int
+	// twins has the objects that are stored twice: Base gives this copy, Locate
+	// the one of objs.
+	twins map[packfile.ID]*odb.Entry
+}
+
+// twin registers a second copy of id, stored whole, the one that deltas are over.
+func (f *fake) twin(id packfile.ID, off int64) {
+	if f.twins == nil {
+		f.twins = map[packfile.ID]*odb.Entry{}
+	}
+	f.twins[id] = &odb.Entry{ID: id, Kind: int(packfile.Blob), Size: 20, ResultSize: 20, Pack: "pack-twin", Offset: off,
+		HeaderLen: 2, DataLen: 30}
+}
+
+func (f *fake) Base(ctx context.Context, e *odb.Entry) (*odb.Entry, error) {
+	if t := f.twins[e.BaseID]; t != nil {
+		c := *t
+		return &c, nil
+	}
+	return f.Locate(ctx, e.BaseID)
 }
 
 func newFake() *fake { return &fake{objs: map[packfile.ID]*fobj{}} }

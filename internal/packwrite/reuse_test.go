@@ -330,6 +330,9 @@ func TestDepthCap(t *testing.T) {
 	}
 }
 
+// Two packs may each hold a delta over an object of the other's: no chain goes
+// round, since each base is also whole in the pack of its delta, but the pack
+// written has one copy of each object, and there one of them must be whole.
 func TestDeltaCycles(t *testing.T) {
 	a, b := blobID(1), blobID(2)
 	for name, build := range map[string]func(f *fake) []packfile.ID{
@@ -346,6 +349,8 @@ func TestDeltaCycles(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			f := newFake()
 			c := f.commitOf(build(f))
+			f.twin(a, 100)
+			f.twin(b, 200)
 			p, err := NewPlan(context.Background(), f, Request{Want: []packfile.ID{c}, OfsDelta: true, Limits: noLimit()})
 			if err != nil {
 				t.Fatal(err)

@@ -4,7 +4,7 @@
 // reuse) and deflates the others.
 //
 // Planning and writing are separate: NewPlan does all the reading that can
-// fail for a reason of policy (a missing object, a limit, a delta cycle), so
+// fail for a reason of policy (a missing object, a limit, a delta chain that goes round), so
 // that every refusal happens before the first byte reaches the client; Write
 // then streams the pack. What can still fail while writing, after the first
 // byte and with no trailer written, when it is too late to let git do it:
@@ -38,6 +38,10 @@ var ErrRefused = errors.New("packwrite: refused")
 type Source interface {
 	// Locate says how an object is stored. The plan closes the Entries it gets.
 	Locate(ctx context.Context, id packfile.ID) (*odb.Entry, error)
+	// Base is the entry that Read and Type go to next when they resolve e, an
+	// Entry of Locate or Base that is a delta and is still open. It is not always
+	// the one Locate gives for the same object: see odb.Store.Base.
+	Base(ctx context.Context, e *odb.Entry) (*odb.Entry, error)
 	// Read returns an object, refusing one larger than max.
 	Read(ctx context.Context, id packfile.ID, max int) (packfile.Type, []byte, error)
 	// Type returns the type of an object (a delta is resolved).
