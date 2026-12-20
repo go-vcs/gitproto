@@ -23,15 +23,43 @@ func (f fnReader) Read(p []byte) (int, error) { return f(p) }
 // drain does not end: a drain that loses its exit loops for ever.
 func drainWithin(t *testing.T, v *vreader) error {
 	t.Helper()
-	done := make(chan error, 1)
-	go func() { done <- v.drain() }()
+	return within(t, v.drain)
+}
+
+// within runs f, failing the test when it does not return.
+func within[T any](t *testing.T, f func() T) T {
+	t.Helper()
+	done := make(chan T, 1)
+	go func() { done <- f() }()
 	select {
-	case err := <-done:
-		return err
+	case r := <-done:
+		return r
 	case <-time.After(5 * time.Second):
-		t.Fatal("drain does not end")
-		return nil
+		t.Fatal("a call does not return")
+		panic("unreachable")
 	}
+}
+
+type readRes struct {
+	n   int
+	err error
+}
+
+// rd and rb are Read and ReadByte that cannot hang a test.
+func rd(t *testing.T, v *vreader, p []byte) (int, error) {
+	t.Helper()
+	r := within(t, func() readRes { n, err := (*vreader).Read(v, p); return readRes{n, err} })
+	return r.n, r.err
+}
+
+func rb(t *testing.T, v *vreader) (byte, error) {
+	t.Helper()
+	type res struct {
+		c   byte
+		err error
+	}
+	r := within(t, func() res { c, err := (*vreader).ReadByte(v); return res{c, err} })
+	return r.c, r.err
 }
 
 func newVR(ctx context.Context, src io.Reader, out io.Writer) *vreader {
@@ -56,7 +84,7 @@ func TestWriteChecksItsOwnCount(t *testing.T) {
 	if len(p.order) < 2 {
 		t.Fatalf("plan has %d objects", len(p.order))
 	}
-	p.order = p.order[1:] // an object the writer would never reach
+	p.order = nil // objects the writer would never reach
 	var out bytes.Buffer
 	if _, err := p.Write(context.Background(), &out); err == nil {
 		t.Fatal("a pack with a missing object was completed")
@@ -68,7 +96,7 @@ func TestVreaderCopiesAndChecksums(t *testing.T) {
 	var out bytes.Buffer
 	v := newVR(context.Background(), iotest.DataErrReader(bytes.NewReader([]byte(data))), &out)
 	for i := 0; i < 6; i++ {
-		c, err := v.ReadByte()
+		c, err := rb(t, v)
 		if err != nil || c != data[i] {
 			t.Fatalf("ReadByte %d = %q, %v", i, c, err)
 		}
@@ -88,11 +116,11 @@ func TestVreaderRead(t *testing.T) {
 	calls := 0
 	var out bytes.Buffer
 	v := newVR(context.Background(), counting(bytes.NewReader([]byte("abcdef")), &calls), &out)
-	if n, err := v.Read(nil); n != 0 || err != nil || calls != 0 {
+	if n, err := rd(t, v, nil); n != 0 || err != nil || calls != 0 {
 		t.Fatalf("empty Read = %d, %v after %d source reads", n, err, calls)
 	}
 	p := make([]byte, 16)
-	n, err := v.Read(p)
+	n, err := rd(t, v, p)
 	if err != nil || string(p[:n]) != "abcd" {
 		t.Fatalf("Read = %q, %v", p[:n], err)
 	}
@@ -108,15 +136,15 @@ func TestVreaderSourceError(t *testing.T) {
 	})
 	v := newVR(context.Background(), src, io.Discard)
 	buf := make([]byte, 8)
-	n, err := v.Read(buf)
+	n, err := rd(t, v, buf)
 	if err != nil || string(buf[:n]) != "xyz" {
 		t.Fatalf("first Read = %q, %v", buf[:n], err)
 	}
 	for i := 0; i < 3; i++ {
-		if _, err := v.Read(buf); !errors.Is(err, errBoom) {
+		if _, err := rd(t, v, buf); !errors.Is(err, errBoom) {
 			t.Fatalf("Read %d = %v, want the source error", i, err)
 		}
-		if _, err := v.ReadByte(); !errors.Is(err, errBoom) {
+		if _, err := rb(t, v); !errors.Is(err, errBoom) {
 			t.Fatalf("ReadByte %d = %v, want the source error", i, err)
 		}
 	}
@@ -125,7 +153,7 @@ func TestVreaderSourceError(t *testing.T) {
 	}
 	// An error with no data comes at once.
 	v = newVR(context.Background(), fnReader(func([]byte) (int, error) { return 0, errBoom }), io.Discard)
-	if _, err := v.Read(buf); !errors.Is(err, errBoom) {
+	if _, err := rd(t, v, buf); !errors.Is(err, errBoom) {
 		t.Fatalf("Read = %v", err)
 	}
 	if err := drainWithin(t, v); !errors.Is(err, errBoom) {
@@ -150,7 +178,7 @@ func TestVreaderNoProgress(t *testing.T) {
 	}
 	n = 0
 	v = newVR(context.Background(), src, io.Discard)
-	if _, err := v.ReadByte(); !errors.Is(err, io.ErrNoProgress) {
+	if _, err := rb(t, v); !errors.Is(err, io.ErrNoProgress) {
 		t.Fatalf("ReadByte = %v, want io.ErrNoProgress", err)
 	}
 }
@@ -159,7 +187,7 @@ func TestVreaderCancelled(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	calls := 0
 	v := newVR(ctx, counting(bytes.NewReader([]byte("abcdefgh")), &calls), io.Discard)
-	if _, err := v.ReadByte(); err != nil {
+	if _, err := rb(t, v); err != nil {
 		t.Fatal(err)
 	}
 	cancel()
@@ -179,7 +207,7 @@ func TestVreaderOutputError(t *testing.T) {
 	for _, name := range []string{"Read", "ReadByte", "drain"} {
 		calls := 0
 		v := newVR(context.Background(), counting(bytes.NewReader([]byte("abcdefghijkl")), &calls), &failWriter{})
-		if _, err := v.ReadByte(); err != nil {
+		if _, err := rb(t, v); err != nil {
 			t.Fatal(err)
 		}
 		if name == "drain" {
@@ -193,15 +221,15 @@ func TestVreaderOutputError(t *testing.T) {
 		}
 		// consume the rest of the 4-byte buffer, then ask for more
 		for i := 0; i < 3; i++ {
-			if _, err := v.ReadByte(); err != nil {
+			if _, err := rb(t, v); err != nil {
 				t.Fatal(err)
 			}
 		}
 		var err error
 		if name == "Read" {
-			_, err = v.Read(make([]byte, 4))
+			_, err = rd(t, v, make([]byte, 4))
 		} else {
-			_, err = v.ReadByte()
+			_, err = rb(t, v)
 		}
 		if !errors.Is(err, errSink) {
 			t.Fatalf("%s = %v, want the sink error", name, err)
@@ -209,7 +237,7 @@ func TestVreaderOutputError(t *testing.T) {
 		if calls != 1 {
 			t.Fatalf("%s: the source was read %d times, want 1", name, calls)
 		}
-		if _, err := v.ReadByte(); !errors.Is(err, errSink) {
+		if _, err := rb(t, v); !errors.Is(err, errSink) {
 			t.Fatalf("%s again = %v, want the sink error", name, err)
 		}
 	}
