@@ -214,7 +214,9 @@ func TestWorktreePackedRefsNoAmplification(t *testing.T) {
 	if err == nil {
 		t.Fatal("a HEAD with no commit answered")
 	}
-	if alloc := m1.TotalAlloc - m0.TotalAlloc; alloc > 3*size {
+	// The old reader allocated about 26 times the file; the race detector
+	// alone inflates the figure to about 5 times, so the bound sits between.
+	if alloc := m1.TotalAlloc - m0.TotalAlloc; alloc > 10*size {
 		t.Fatalf("%d MiB allocated for a %d MiB packed-refs", alloc>>20, size>>20)
 	}
 }
