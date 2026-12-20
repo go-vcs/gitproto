@@ -11,6 +11,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 )
 
 // hashFile reads the file it opened, not the one it was told about: a different
@@ -46,7 +47,19 @@ func TestHashFileRefusesWhatIsNotTheLstatedFile(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "changed while it was read") {
 		t.Fatalf("another regular file of the same size: %v", err)
 	}
-	_, err = c.hashFile("p", lst("p")) // the same file, but not a regular one
+	// The same file, but not a regular one. A reader that went on would block,
+	// so the answer is awaited with a deadline: a wrong answer, not a hang.
+	pl := lst("p")
+	done := make(chan error, 1)
+	go func() {
+		_, err := c.hashFile("p", pl)
+		done <- err
+	}()
+	select {
+	case err = <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("a FIFO: hashFile went on reading it")
+	}
 	if err == nil || !strings.Contains(err.Error(), "changed while it was read") {
 		t.Fatalf("a FIFO: %v", err)
 	}
