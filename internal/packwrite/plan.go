@@ -85,6 +85,13 @@ func ctxErr(err error) bool {
 	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
 
+// hard reports an error that ends the plan even where a read failure is
+// tolerated: a cancelled context, or a refusal of ours (a limit reached while
+// recording what was read).
+func hard(err error) bool {
+	return ctxErr(err) || errors.Is(err, ErrRefused)
+}
+
 // refuse wraps err (a read failure, a limit) as a refusal; a context error is
 // returned as it is, so that a cancelled request is not taken for a policy.
 func refuse(what string, err error) error {

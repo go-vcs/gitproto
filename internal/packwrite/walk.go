@@ -246,7 +246,7 @@ func (b *builder) walkCommits(wants, haves []packfile.ID) ([]*cnode, error) {
 	for _, h := range haves {
 		n, err := get(h)
 		if err != nil {
-			if ctxErr(err) {
+			if hard(err) {
 				return nil, err
 			}
 			continue // a have that is not a commit we can read
@@ -280,7 +280,7 @@ func (b *builder) walkCommits(wants, haves []packfile.ID) ([]*cnode, error) {
 		for _, p := range n.parents {
 			pn, err := get(p)
 			if err != nil {
-				if n.unint && !ctxErr(err) {
+				if n.unint && !hard(err) {
 					continue // the client's history may be cut short
 				}
 				return nil, refuse("parent "+p.String()+" of commit "+n.id.String(), err)
