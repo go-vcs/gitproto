@@ -208,9 +208,7 @@ func (p *Plan) Write(ctx context.Context, w io.Writer) (n int64, err error) {
 	}
 	sum := cw.h.Sum(nil)
 	cw.n += int64(len(sum))
-	if _, err := cw.bw.Write(sum); err != nil {
-		return cw.n, err
-	}
+	cw.bw.Write(sum) // a write error is sticky: Flush reports it
 	if err := cw.bw.Flush(); err != nil {
 		return cw.n, err
 	}
@@ -237,17 +235,14 @@ func (em *emitter) deflate(r *rec) error {
 		return fmt.Errorf("packwrite: object %s changed since the plan: %w", r.id, packfile.ErrCorrupt)
 	}
 	em.hdr = appendHeader(em.hdr[:0], int(t), uint64(len(data)))
-	if _, err := em.cw.Write(em.hdr); err != nil {
-		return err
-	}
+	// A write error is sticky in the buffer and in the deflater: Close reports it.
+	em.cw.Write(em.hdr)
 	if em.zw == nil {
 		em.zw = newDeflater(em.cw)
 	} else {
 		em.zw.Reset(em.cw)
 	}
-	if _, err := em.zw.Write(data); err != nil {
-		return err
-	}
+	em.zw.Write(data)
 	return em.zw.Close()
 }
 
@@ -259,9 +254,8 @@ func (em *emitter) reuse(i int32, r *rec) error {
 	e.Offset, e.HeaderLen, e.DataLen = r.off, int(r.hdrLen), r.dataLen
 	sec := e.RawEntry()
 	var stored [64]byte
-	if _, err := io.ReadFull(sec, stored[:r.hdrLen]); err != nil {
-		return fmt.Errorf("packwrite: object %s: stored header: %w", r.id, damage(err))
-	}
+	// A short read leaves the CRC wrong, and the stream read below fails.
+	io.ReadFull(sec, stored[:r.hdrLen])
 	crc := crc32.ChecksumIEEE(stored[:r.hdrLen])
 	em.hdr = em.hdr[:0]
 	switch r.mode {
@@ -281,9 +275,7 @@ func (em *emitter) reuse(i int32, r *rec) error {
 		bid := p.thinBase[i]
 		em.hdr = append(em.hdr, bid[:]...)
 	}
-	if _, err := em.cw.Write(em.hdr); err != nil {
-		return err
-	}
+	em.cw.Write(em.hdr) // a write error is sticky: the copy below reports it
 	v := &vreader{ctx: em.ctx, src: sec, out: em.cw, buf: em.buf, crc: crc}
 	if p.lim.SkipStreamCheck {
 		for {
@@ -293,9 +285,8 @@ func (em *emitter) reuse(i int32, r *rec) error {
 				}
 				return em.fail(r, v, err)
 			}
-			v.pos = v.end
+			v.pos = v.end // the next fill writes it, and reports a write error
 		}
-		v.flush(v.end)
 	} else {
 		if err := em.inflate(v, r.size); err != nil {
 			return em.fail(r, v, err)
@@ -303,9 +294,6 @@ func (em *emitter) reuse(i int32, r *rec) error {
 		if err := v.drain(); err != nil {
 			return em.fail(r, v, err)
 		}
-	}
-	if v.outErr != nil {
-		return v.outErr
 	}
 	if v.n != r.dataLen {
 		return em.fail(r, v, fmt.Errorf("read %d of %d stored bytes", v.n, r.dataLen))
@@ -324,13 +312,11 @@ func (em *emitter) inflate(v *vreader, size uint64) error {
 			return err
 		}
 		em.zr = zr
-	} else if err := em.zr.(zlib.Resetter).Reset(v, nil); err != nil {
-		return err
+	} else {
+		// A bad header is the reader's sticky error: the copy below returns it.
+		em.zr.(zlib.Resetter).Reset(v, nil)
 	}
 	n, err := io.Copy(io.Discard, io.LimitReader(em.zr, int64(min(size, 1<<62))+1))
-	if v.outErr != nil {
-		return v.outErr
-	}
 	if err != nil {
 		return err
 	}

@@ -113,12 +113,21 @@ func TestCorruptStoredEntries(t *testing.T) {
 		pk[end-6] ^= 0xff
 		crcs[0] = crc32.ChecksumIEEE(pk[o:end])
 	}
+	// the zlib checksum at the end of the stream damaged: the right length
+	// inflates, then the check fails
+	badAdler := func(p *pb, pk []byte, crcs []uint32) {
+		o, end := p.offs[0], p.offs[1]
+		pk[end-1] ^= 0xff
+		crcs[0] = crc32.ChecksumIEEE(pk[o:end])
+	}
 	cases := []struct {
 		name   string
 		tweak  tweakFn
 		skip   bool
 		wantOK bool
 	}{
+		{"damaged zlib checksum, right crc", badAdler, false, false},
+		{"damaged zlib checksum, stream check off", badAdler, true, true},
 		{"wrong crc", flipAll, false, false},
 		{"wrong crc, stream check off", flipAll, true, false},
 		{"damaged stream, right crc", badStream, false, false},
