@@ -96,7 +96,7 @@ func writeAll(t *testing.T, store Source, req Request) ([]byte, error) {
 		t.Fatalf("plan: %v", err)
 	}
 	var b bytes.Buffer
-	_, err = p.Write(context.Background(), &b)
+	err = safeWrite(t, p, context.Background(), &b)
 	return b.Bytes(), err
 }
 

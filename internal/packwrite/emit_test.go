@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-vcs/gitproto/packfile"
 )
@@ -51,13 +52,29 @@ func looseHook(t *testing.T) (*hook, *Plan) {
 // safeWrite is Plan.Write, a panic made a failure of the test.
 func safeWrite(t *testing.T, p *Plan, ctx context.Context, w io.Writer) error {
 	t.Helper()
-	defer func() {
-		if r := recover(); r != nil {
-			t.Fatalf("Write panicked: %v", r)
-		}
+	type res struct {
+		err error
+		pan any
+	}
+	done := make(chan res, 1)
+	go func() {
+		var r res
+		defer func() {
+			r.pan = recover()
+			done <- r
+		}()
+		_, r.err = p.Write(ctx, w)
 	}()
-	_, err := p.Write(ctx, w)
-	return err
+	select {
+	case r := <-done:
+		if r.pan != nil {
+			t.Fatalf("Write panicked: %v", r.pan)
+		}
+		return r.err
+	case <-time.After(30 * time.Second):
+		t.Fatal("Write does not return")
+		return nil
+	}
 }
 
 func TestWriteStopsWhenCancelled(t *testing.T) {

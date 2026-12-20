@@ -274,7 +274,7 @@ func TestWriterErrorIsNotCorruption(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = p.Write(context.Background(), &failWriter{left: 100})
+	err = safeWrite(t, p, context.Background(), &failWriter{left: 100})
 	if !errors.Is(err, errSink) || errors.Is(err, packfile.ErrCorrupt) {
 		t.Fatalf("got %v", err)
 	}
