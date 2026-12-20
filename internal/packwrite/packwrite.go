@@ -6,9 +6,16 @@
 // Planning and writing are separate: NewPlan does all the reading that can
 // fail for a reason of policy (a missing object, a limit, a delta cycle), so
 // that every refusal happens before the first byte reaches the client; Write
-// then streams the pack. What can still fail while writing is damage found in
-// a stored entry (its CRC32 or its zlib stream), which is reported as
-// packfile.ErrCorrupt after the first byte, with no trailer written.
+// then streams the pack. What can still fail while writing, after the first
+// byte and with no trailer written, when it is too late to let git do it:
+//   - damage found in a stored entry (its CRC32, its zlib stream), reported as
+//     packfile.ErrCorrupt;
+//   - an object to deflate that the Source no longer reads: removed since, or
+//     over a limit of the Source on the bytes of an object or of a delta chain
+//     that is lower than the plan's (the plan asks the Source to walk these
+//     chains, not to inflate them);
+//   - the context. Neither the plan nor the limits bound the time taken: the
+//     caller gives both calls a context with a deadline.
 //
 // The package has no delta search: an object that is not stored as a delta
 // the plan can keep is written whole.
@@ -51,8 +58,10 @@ type Limits struct {
 	// MaxObjectBytes bounds an object read to be deflated, or a commit, tag or
 	// tree read to be parsed (default 16 MiB).
 	MaxObjectBytes int
-	// MaxDeltaWork bounds the sum of the sizes of the delta objects the plan
-	// has to materialise, which is the work of resolving them (default 1 GiB).
+	// MaxDeltaWork bounds the work of resolving the stored deltas the plan has
+	// to materialise (default 1 GiB): for each, the bytes of every delta and
+	// every result along its chain, down to the object stored whole, and 64
+	// more for each link.
 	MaxDeltaWork int64
 	// MinReuseRatio is the share of the pack's bytes that must come from
 	// stored entries (default 0.5). Below it NewPlan refuses, so that the
@@ -60,7 +69,9 @@ type Limits struct {
 	MinReuseRatio float64
 	// SkipStreamCheck turns off the check that a reused entry's zlib stream
 	// is valid and inflates to the size its header states; the CRC32 check
-	// stays. It saves the inflation of every reused entry.
+	// stays. It saves the inflation of every reused entry. What the CRC32
+	// covers is then copied as it is: an entry stored with bytes after the end
+	// of its stream makes a pack the client refuses.
 	SkipStreamCheck bool
 }
 

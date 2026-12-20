@@ -87,7 +87,7 @@ func chBuilder(ctx context.Context, c *chaos, req Request) (*builder, error) {
 		return nil, err
 	}
 	p := &Plan{src: c, lim: lim, ofs: req.OfsDelta}
-	b := &builder{ctx: ctx, src: c, lim: lim, p: p, seen: map[packfile.ID]int32{}, packs: map[packKey]uint16{}}
+	b := newBuilder(ctx, c, lim, p)
 	c.b = b
 	return b, nil
 }
@@ -399,7 +399,7 @@ func TestNewPlanRefusesBadLimits(t *testing.T) {
 	if err != nil || l.MinReuseRatio != 1 {
 		t.Errorf("%+v %v", l, err)
 	}
-	l, err = Limits{MinReuseRatio: -1, MaxObjects: 1 << 40, MaxDeltaDepth: 1 << 20}.norm()
+	l, err = Limits{MinReuseRatio: -1, MaxObjects: 1<<31 - 1, MaxDeltaDepth: 1 << 20}.norm()
 	if err != nil || l.MaxObjects != 1<<30 || l.MaxDeltaDepth != maxDeltaDepthCap || l.MinReuseRatio != -1 {
 		t.Errorf("%+v %v", l, err)
 	}
@@ -525,7 +525,7 @@ func TestAddDeltaTypes(t *testing.T) {
 	base, d := blobID(1), blobID(2)
 	for _, tc := range []struct {
 		name  string
-		t     packfile.Type
+		t     packfile.Type // how the base is stored
 		found bool
 		want  packfile.Type
 		ok    bool
@@ -540,23 +540,38 @@ func TestAddDeltaTypes(t *testing.T) {
 	} {
 		f := newFake()
 		f.delta(d, base, 300)
-		c := &chaos{fake: f, fixType: func(id packfile.ID, t packfile.Type, ok bool) (packfile.Type, bool) { return tc.t, tc.found }}
-		_, err := addOf(t, c, d, tc.want)
-		if tc.ok && err != nil {
+		if tc.found {
+			f.full(base, 100)
+			f.objs[base].entry.Kind = int(tc.t)
+		}
+		c := &chaos{fake: f}
+		b, err := addOf(t, c, d, tc.want)
+		if tc.ok && (err != nil || packfile.Type(b.p.recs[0].typ) != tc.t) {
 			t.Errorf("%s: %v", tc.name, err)
 		}
 		if !tc.ok && !errors.Is(err, ErrRefused) {
 			t.Errorf("%s: %v", tc.name, err)
 		}
+		if c.nt != 0 {
+			t.Errorf("%s: %d Type calls, each a walk of a whole chain", tc.name, c.nt)
+		}
 	}
-	// the type lookup fails
+	// locating the base fails, or gives another object
 	f := newFake()
+	f.full(base, 100)
 	f.delta(d, base, 300)
 	boom := errors.New("boom")
-	c := &chaos{fake: f, failT: 1, err: boom}
+	c := &chaos{fake: f, failL: 2, err: boom}
 	if _, err := addOf(t, c, d, 0); !errors.Is(err, boom) || !errors.Is(err, ErrRefused) {
 		t.Errorf("%v", err)
 	}
+	c = &chaos{fake: f, fixLoc: func(e *odb.Entry) {
+		if e.ID == base {
+			e.ID = blobID(3)
+		}
+	}}
+	_, err := addOf(t, c, d, 0)
+	wantCorrupt(t, "another base", err)
 }
 
 func TestAddSeenObjects(t *testing.T) {

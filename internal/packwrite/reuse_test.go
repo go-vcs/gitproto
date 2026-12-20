@@ -264,12 +264,14 @@ func TestDeltaWorkLimit(t *testing.T) {
 	have := f.commitOf([]packfile.ID{base})
 	wtree := f.put(packfile.Tree, treeBody(ent{"f00000000", base}, ent{"f00000001", d}))
 	want := f.put(packfile.Commit, commitBody(wtree, 1700000100, have))
-	// the client has the base and the pack is not thin: the delta (20 bytes
-	// of result) is materialised, and that is the work the limit bounds
+	// the client has the base and the pack is not thin: the delta is
+	// materialised, from a base of 20 bytes, with a delta of 10 and a result of
+	// 20, and one link: that is the work the limit bounds
+	const work = 20 + 10 + 20 + linkWork
 	for _, tc := range []struct {
 		max int64
 		ok  bool
-	}{{20, true}, {19, false}} {
+	}{{work, true}, {work - 1, false}} {
 		lim := noLimit()
 		lim.MaxDeltaWork = tc.max
 		p, err := NewPlan(context.Background(), f, Request{Want: []packfile.ID{want}, Have: []packfile.ID{have}, Limits: lim})

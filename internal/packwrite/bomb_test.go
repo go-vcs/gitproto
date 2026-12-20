@@ -91,9 +91,9 @@ func TestBombDeepDeltaChainReal(t *testing.T) {
 	p.base(packfile.Commit, cb)
 	p.install(t, objects, nil)
 
-	// a store that bounds chains below this one refuses the plan, whole
-	// (the store's own bound is 4095; locating each entry walks its chain, so
-	// a real 10000-deep chain costs minutes and is left to the fake below)
+	// a store that bounds chains below this one could not read the blobs to
+	// materialise: the plan refuses, where Write would be too late (the store's
+	// own bound is 4095)
 	shallow, err := odb.Open(objects, odb.Limits{MaxDeltaDepth: 500})
 	if err != nil {
 		t.Fatal(err)

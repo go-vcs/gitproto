@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 
 	"github.com/go-vcs/gitproto/odb"
 	"github.com/go-vcs/gitproto/packfile"
@@ -19,9 +20,18 @@ const (
 
 // Estimated memory per object: the record, and the map entry that finds it.
 const (
-	recBytes  = 112
-	seenBytes = 56
+	recBytes   = 112
+	seenBytes  = 56
+	chainBytes = 160 // a delta of a chain: its place in chains and in a path
 )
+
+// linkWork is what a link of a delta chain counts for in MaxDeltaWork, on top of
+// its bytes: finding the entry and reading its header.
+const linkWork = 64
+
+// maxCycles bounds the cycles of stored deltas a plan meets. Repacking leaves a
+// few at most.
+const maxCycles = 1024
 
 // rec is the plan's record of one object, fixed size.
 type rec struct {
@@ -44,7 +54,9 @@ type rec struct {
 }
 
 // Plan is a pack ready to be written. It holds the packs it reuses open until
-// Write returns or Close is called.
+// Write returns or Close is called. It is not safe for concurrent use: in
+// particular, cancel the context of Write to stop it, and call Close once it
+// has returned.
 type Plan struct {
 	src      Source
 	lim      Limits
@@ -115,6 +127,15 @@ type builder struct {
 	bytes int64
 	tick  int
 	packs map[packKey]uint16
+	// chains has every stored delta met: those of the pack, and the bases they
+	// need that are not in it.
+	chains map[packfile.ID]stored
+	cycles int
+}
+
+func newBuilder(ctx context.Context, src Source, lim Limits, p *Plan) *builder {
+	return &builder{ctx: ctx, src: src, lim: lim, p: p, seen: map[packfile.ID]int32{},
+		packs: map[packKey]uint16{}, chains: map[packfile.ID]stored{}}
 }
 
 type packKey struct {
@@ -163,8 +184,14 @@ func (b *builder) markUnint(id packfile.ID) (bool, error) {
 }
 
 // markTree marks a tree the client has, and everything under it. A tree that
-// cannot be read only means that less is left out of the pack.
+// cannot be read only means that less is left out of the pack. A tree is marked,
+// hence charged, before it goes on the stack: the stack never holds more than
+// what was charged, however often a tree is named.
 func (b *builder) markTree(root packfile.ID) error {
+	fresh, err := b.markUnint(root)
+	if err != nil || !fresh {
+		return err
+	}
 	stack := []packfile.ID{root}
 	for len(stack) > 0 {
 		if err := b.check(); err != nil {
@@ -172,13 +199,6 @@ func (b *builder) markTree(root packfile.ID) error {
 		}
 		id := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
-		fresh, err := b.markUnint(id)
-		if err != nil {
-			return err
-		}
-		if !fresh {
-			continue
-		}
 		t, data, err := b.read(id)
 		if err != nil {
 			if ctxErr(err) {
@@ -194,14 +214,125 @@ func (b *builder) markTree(root packfile.ID) error {
 			continue
 		}
 		for _, l := range links {
-			if l.Want == packfile.Tree {
-				stack = append(stack, l.To)
-			} else if _, err := b.markUnint(l.To); err != nil {
+			fresh, err := b.markUnint(l.To)
+			if err != nil {
 				return err
+			}
+			if fresh && l.Want == packfile.Tree {
+				stack = append(stack, l.To)
 			}
 		}
 	}
 	return nil
+}
+
+// stored says what the store does to read an object: the type at the end of its
+// delta chain, the bytes resolving it goes through and the largest of them in
+// one piece.
+type stored struct {
+	work uint64
+	max  uint64
+	typ  packfile.Type
+	open bool // the chain is being followed, the rest is not known
+}
+
+// over is s seen from a delta of size bytes, with a result of result bytes, on
+// top of it.
+func (s stored) over(size, result uint64) stored {
+	for _, n := range [...]uint64{size, result, linkWork} {
+		if s.work += n; s.work < n {
+			s.work = math.MaxUint64
+		}
+	}
+	s.max = max(s.max, size, result)
+	return s
+}
+
+func isDelta(kind int) bool { return kind == odb.KindOfsDelta || kind == odb.KindRefDelta }
+
+// locate is Source.Locate, checked.
+func (b *builder) locate(id packfile.ID) (*odb.Entry, error) {
+	e, err := b.src.Locate(b.ctx, id)
+	if err != nil {
+		return nil, refuse("object "+id.String(), err)
+	}
+	if e.ID != id {
+		e.Close()
+		return nil, refuse("object "+id.String()+" located as another", packfile.ErrCorrupt)
+	}
+	return e, nil
+}
+
+// chainOf follows the chain of a stored delta to its end. Every delta met is
+// remembered, so a delta is followed once in a plan, whatever the number of
+// chains it is part of.
+func (b *builder) chainOf(e *odb.Entry) (stored, error) {
+	if s, ok := b.chains[e.ID]; ok {
+		return s, nil
+	}
+	type link struct {
+		id           packfile.ID
+		size, result uint64
+	}
+	var path []link
+	var end stored
+	for {
+		if err := b.check(); err != nil {
+			return end, err
+		}
+		if err := b.charge(chainBytes); err != nil {
+			return end, err
+		}
+		b.chains[e.ID] = stored{open: true}
+		path = append(path, link{e.ID, e.Size, e.ResultSize})
+		base := e.BaseID
+		if s, ok := b.chains[base]; ok {
+			end = s
+			if s.open {
+				// Two packs may each hold a delta of an object of the other, and
+				// the store reads a whole copy from a third place. Only it knows,
+				// and what that copy costs is not in work: hence the cap.
+				if b.cycles++; b.cycles > maxCycles {
+					return end, limitErr("too many cycles of stored deltas")
+				}
+				t, err := b.typeOf(base)
+				if err != nil {
+					return end, err
+				}
+				end = stored{typ: t}
+			}
+			break
+		}
+		if i, ok := b.seen[base]; ok && i >= 0 {
+			r := &b.p.recs[i] // not a delta: it would be in chains
+			end = stored{typ: packfile.Type(r.typ), work: r.result, max: r.result}
+			break
+		}
+		var err error
+		if e, err = b.locate(base); err != nil {
+			return end, err
+		}
+		e.Close() // only its description is used
+		if !isDelta(e.Kind) {
+			end = stored{typ: packfile.Type(e.Kind), work: e.Size, max: e.Size}
+			break
+		}
+	}
+	for k := len(path) - 1; k >= 0; k-- {
+		end = end.over(path[k].size, path[k].result)
+		b.chains[path[k].id] = end
+	}
+	return end, nil
+}
+
+// typeOf is Source.Type, where an object that is missing is a refusal. It costs
+// the source a walk of the whole chain: it is for what is not asked often.
+func (b *builder) typeOf(id packfile.ID) (packfile.Type, error) {
+	t, found, err := b.src.Type(b.ctx, id)
+	if err != nil || !found {
+		return 0, refuse("object "+id.String(), orErr(err, packfile.ErrNotFound))
+	}
+	return t, nil
 }
 
 // add puts an object in the pack: it finds how it is stored, checks its type
@@ -220,9 +351,9 @@ func (b *builder) add(id packfile.ID, want packfile.Type) (idx int32, added bool
 	if err := b.charge(recBytes + seenBytes); err != nil {
 		return 0, false, err
 	}
-	e, err := b.src.Locate(b.ctx, id)
+	e, err := b.locate(id)
 	if err != nil {
-		return 0, false, refuse("object "+id.String(), err)
+		return 0, false, err
 	}
 	keep := false
 	defer func() {
@@ -230,20 +361,17 @@ func (b *builder) add(id packfile.ID, want packfile.Type) (idx int32, added bool
 			e.Close()
 		}
 	}()
-	if e.ID != id {
-		return 0, false, refuse("object "+id.String()+" located as another", packfile.ErrCorrupt)
-	}
 	r := rec{id: id, base: -1, size: e.Size, result: e.ResultSize, kind: uint8(e.Kind)}
 	switch e.Kind {
 	case odb.KindCommit, odb.KindTree, odb.KindBlob, odb.KindTag:
 		r.typ = uint8(e.Kind)
 		r.result = e.Size
 	case odb.KindOfsDelta, odb.KindRefDelta:
-		t, found, err := b.src.Type(b.ctx, id)
-		if err != nil || !found {
-			return 0, false, refuse("object "+id.String(), orErr(err, packfile.ErrNotFound))
+		s, err := b.chainOf(e)
+		if err != nil {
+			return 0, false, err
 		}
-		r.typ = uint8(t)
+		r.typ = uint8(s.typ)
 	default:
 		return 0, false, refuse("object "+id.String()+" has an unknown kind", packfile.ErrCorrupt)
 	}
@@ -269,7 +397,7 @@ func (b *builder) add(id packfile.ID, want packfile.Type) (idx int32, added bool
 			keep = true
 		}
 		r.pack, r.off, r.dataLen, r.hdrLen, r.crc = pi, e.Offset, e.DataLen, uint8(e.HeaderLen), e.CRC
-		if e.Kind == odb.KindOfsDelta || e.Kind == odb.KindRefDelta {
+		if isDelta(e.Kind) {
 			r.mode = modeDelta
 			r.base = -2 // to resolve
 			if err := b.charge(72); err != nil {
@@ -384,7 +512,7 @@ func (b *builder) finish() error {
 			}
 		}
 	}
-	var work int64
+	work := uint64(b.lim.MaxDeltaWork) // what is left of it
 	st := &p.stats
 	st.Objects = len(p.recs)
 	for i := range p.recs {
@@ -405,10 +533,24 @@ func (b *builder) finish() error {
 			}
 			st.Materialised++
 			st.MaterialisedBytes += int64(r.result)
-			if r.kind == uint8(odb.KindOfsDelta) || r.kind == uint8(odb.KindRefDelta) {
-				work += int64(r.result)
-				if work > b.lim.MaxDeltaWork {
+			if isDelta(int(r.kind)) {
+				s := b.chains[r.id]
+				if s.max > uint64(b.lim.MaxObjectBytes) {
+					return limitErr("the delta chain of object " + r.id.String() + " exceeds MaxObjectBytes")
+				}
+				if s.work > work {
 					return limitErr("delta work exceeds MaxDeltaWork")
+				}
+				work -= s.work
+				// The source has limits of its own (the length of a chain), and
+				// Write is too late to meet them. The walk this costs is paid for
+				// by the work just counted.
+				t, err := b.typeOf(r.id)
+				if err != nil {
+					return err
+				}
+				if uint8(t) != r.typ {
+					return refuse("object "+r.id.String()+" has two types", packfile.ErrCorrupt)
 				}
 			}
 			continue
@@ -432,15 +574,16 @@ func (b *builder) finish() error {
 }
 
 // NewPlan reads what the request reaches and decides how each object is
-// written. Every refusal is returned here, wrapping ErrRefused, before Write
-// has produced a byte.
+// written. Every refusal of the plan is returned here, wrapping ErrRefused,
+// before Write has produced a byte; the package doc says what Write can still
+// fail for.
 func NewPlan(ctx context.Context, src Source, req Request) (*Plan, error) {
 	lim, err := req.Limits.norm()
 	if err != nil {
 		return nil, err
 	}
 	p := &Plan{src: src, lim: lim, ofs: req.OfsDelta}
-	b := &builder{ctx: ctx, src: src, lim: lim, p: p, seen: map[packfile.ID]int32{}, packs: map[packKey]uint16{}}
+	b := newBuilder(ctx, src, lim, p)
 	if err := b.build(req); err != nil {
 		p.Close()
 		return nil, err
