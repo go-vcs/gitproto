@@ -6,6 +6,7 @@ import (
 	"errors"
 	"hash/crc32"
 	"io"
+	"strings"
 	"testing"
 	"testing/iotest"
 	"time"
@@ -19,11 +20,44 @@ type fnReader func([]byte) (int, error)
 
 func (f fnReader) Read(p []byte) (int, error) { return f(p) }
 
-// drainWithin drains v, failing the test (rather than hanging it) when the
-// drain does not end: a drain that loses its exit loops for ever.
+// drainWithin drains v as an entry of at most 1 MiB, failing the test (rather
+// than hanging it) when the drain does not end.
 func drainWithin(t *testing.T, v *vreader) error {
 	t.Helper()
-	return within(t, v.drain)
+	return within(t, func() error { return v.rest(1<<20, false) })
+}
+
+func TestRestIsBounded(t *testing.T) {
+	// a source that never ends is refused after dataLen+1 bytes, in both modes
+	for _, keep := range []bool{false, true} {
+		calls := 0
+		endless := fnReader(func(p []byte) (int, error) { calls++; return copy(p, "z"), nil })
+		v := newVR(context.Background(), endless, io.Discard)
+		err := within(t, func() error { return v.rest(10, keep) })
+		if err == nil || !strings.Contains(err.Error(), "more than 10 stored bytes") {
+			t.Fatalf("keep %v: rest over an endless source = %v", keep, err)
+		}
+		if calls != 11 || v.n != 11 {
+			t.Fatalf("keep %v: %d reads, %d bytes, want 11 of each", keep, calls, v.n)
+		}
+	}
+}
+
+func TestRestKeepCopiesEverything(t *testing.T) {
+	const data = "abcdefghij"
+	var out bytes.Buffer
+	v := newVR(context.Background(), iotest.OneByteReader(bytes.NewReader([]byte(data))), &out)
+	if err := within(t, func() error { return v.rest(int64(len(data)), true) }); err != nil {
+		t.Fatalf("rest: %v", err)
+	}
+	if out.String() != data || v.n != int64(len(data)) || v.crc != crc32.ChecksumIEEE([]byte(data)) {
+		t.Fatalf("copied %q, n %d, crc %08x", out.String(), v.n, v.crc)
+	}
+	// an error ends it too, and is reported
+	v = newVR(context.Background(), fnReader(func([]byte) (int, error) { return 0, errBoom }), io.Discard)
+	if err := within(t, func() error { return v.rest(10, true) }); !errors.Is(err, errBoom) {
+		t.Fatalf("rest over a failing source = %v", err)
+	}
 }
 
 // within runs f, failing the test when it does not return.

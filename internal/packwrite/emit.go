@@ -2,6 +2,7 @@ package packwrite
 
 import (
 	"bufio"
+	"bytes"
 	"compress/zlib"
 	"context"
 	"crypto/sha1"
@@ -10,18 +11,22 @@ import (
 	"hash"
 	"hash/crc32"
 	"io"
+	"sync"
 
 	"github.com/go-vcs/gitproto/odb"
 	"github.com/go-vcs/gitproto/packfile"
 )
 
-// deflater is the zlib writer the pack uses for what it deflates; a test seam.
-type deflater interface {
-	io.WriteCloser
-	Reset(io.Writer)
-}
-
-var newDeflater = func(w io.Writer) deflater { return zlib.NewWriter(w) }
+// The zlib writers and readers are pooled: their state is large (hundreds of
+// KiB for a writer), and a pool has no "not made yet" branch to get wrong.
+var (
+	deflaters = sync.Pool{New: func() any { return zlib.NewWriter(io.Discard) }}
+	inflaters = sync.Pool{New: func() any {
+		// the empty zlib stream: NewReader reads a header, and this one is valid
+		zr, _ := zlib.NewReader(bytes.NewReader([]byte{0x78, 0x9c, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01}))
+		return zr
+	}}
+)
 
 // appendHeader appends a pack entry header: the type and the size.
 func appendHeader(dst []byte, kind int, size uint64) []byte {
@@ -140,11 +145,18 @@ func (v *vreader) ReadByte() (byte, error) {
 	return c, nil
 }
 
-// drain reads the rest of the entry into the CRC, writing nothing more.
-func (v *vreader) drain() error {
-	v.flush(v.pos)
-	v.pos, v.flushed = v.end, v.end // what is left is not copied
-	for {
+// rest reads the rest of the entry, of dataLen stored bytes, into the CRC. It
+// copies it to out when keep is set, and writes nothing more otherwise.
+//
+// The loop is bounded: each fill that succeeds reads a byte at least, and the
+// source is a section of dataLen bytes, so dataLen-n+1 fills reach its end. A
+// source still giving bytes after that is not the entry.
+func (v *vreader) rest(dataLen int64, keep bool) error {
+	if !keep {
+		v.flush(v.pos)
+		v.pos, v.flushed = v.end, v.end
+	}
+	for left := dataLen - v.n + 1; left > 0; left-- {
 		// fill reports an output error itself.
 		if err := v.fill(); err != nil {
 			if err == io.EOF {
@@ -152,17 +164,18 @@ func (v *vreader) drain() error {
 			}
 			return err
 		}
-		v.pos = v.end
-		v.flushed = v.end // not copied
+		v.pos = v.end // the next fill writes it, and reports a write error
+		if !keep {
+			v.flushed = v.end
+		}
 	}
+	return fmt.Errorf("the source gives more than %d stored bytes", dataLen)
 }
 
 type emitter struct {
 	ctx context.Context
 	p   *Plan
 	cw  *counter
-	zr  io.ReadCloser
-	zw  deflater
 	buf []byte
 	hdr []byte
 	// work is what is left of MaxDeltaWork. The plan counted the chains as they
@@ -240,13 +253,11 @@ func (em *emitter) deflate(r *rec) error {
 	em.hdr = appendHeader(em.hdr[:0], int(t), uint64(len(data)))
 	// A write error is sticky in the buffer and in the deflater: Close reports it.
 	em.cw.Write(em.hdr)
-	if em.zw == nil {
-		em.zw = newDeflater(em.cw)
-	} else {
-		em.zw.Reset(em.cw)
-	}
-	em.zw.Write(data)
-	return em.zw.Close()
+	zw := deflaters.Get().(*zlib.Writer)
+	defer deflaters.Put(zw)
+	zw.Reset(em.cw)
+	zw.Write(data)
+	return zw.Close()
 }
 
 // reuse copies the stored bytes of an entry, with the header rewritten when
@@ -280,23 +291,14 @@ func (em *emitter) reuse(i int32, r *rec) error {
 	}
 	em.cw.Write(em.hdr) // a write error is sticky: the copy below reports it
 	v := &vreader{ctx: em.ctx, src: sec, out: em.cw, buf: em.buf, crc: crc}
-	if p.lim.SkipStreamCheck {
-		for {
-			if err := v.fill(); err != nil {
-				if err == io.EOF {
-					break
-				}
-				return em.fail(r, v, err)
-			}
-			v.pos = v.end // the next fill writes it, and reports a write error
-		}
-	} else {
+	if !p.lim.SkipStreamCheck {
 		if err := em.inflate(v, r.size); err != nil {
 			return em.fail(r, v, err)
 		}
-		if err := v.drain(); err != nil {
-			return em.fail(r, v, err)
-		}
+	}
+	// after the stream check, only the bytes it consumed are copied
+	if err := v.rest(r.dataLen, p.lim.SkipStreamCheck); err != nil {
+		return em.fail(r, v, err)
 	}
 	if v.n != r.dataLen {
 		return em.fail(r, v, fmt.Errorf("read %d of %d stored bytes", v.n, r.dataLen))
@@ -309,17 +311,11 @@ func (em *emitter) reuse(i int32, r *rec) error {
 
 // inflate checks that the stored stream is a zlib stream of exactly size bytes.
 func (em *emitter) inflate(v *vreader, size uint64) error {
-	if em.zr == nil {
-		zr, err := zlib.NewReader(v)
-		if err != nil {
-			return err
-		}
-		em.zr = zr
-	} else {
-		// A bad header is the reader's sticky error: the copy below returns it.
-		em.zr.(zlib.Resetter).Reset(v, nil)
-	}
-	n, err := io.Copy(io.Discard, io.LimitReader(em.zr, int64(min(size, 1<<62))+1))
+	zr := inflaters.Get().(io.ReadCloser)
+	defer inflaters.Put(zr)
+	// A bad header is the reader's sticky error: the copy below returns it.
+	zr.(zlib.Resetter).Reset(v, nil)
+	n, err := io.Copy(io.Discard, io.LimitReader(zr, int64(min(size, 1<<62))+1))
 	if err != nil {
 		return err
 	}
