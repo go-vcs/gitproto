@@ -78,6 +78,11 @@ func (p *Plan) Len() int { return len(p.recs) }
 // produced from the outside.
 var closeEntry = (*odb.Entry).Close
 
+// parseHaveTree is packfile.ParseObject, for the trees of the client's commits.
+// A test replaces it: ParseObject returns no link with an error today, so the
+// rule that a tree which does not parse marks nothing cannot be shown otherwise.
+var parseHaveTree = packfile.ParseObject
+
 // Close releases the packs the plan holds open. It is safe to call twice, and
 // Write calls it.
 func (p *Plan) Close() error {
@@ -211,7 +216,7 @@ func (b *builder) markTree(root packfile.ID) error {
 		if t != packfile.Tree {
 			continue
 		}
-		links, err := packfile.ParseObject(packfile.Tree, data)
+		links, err := parseHaveTree(packfile.Tree, data)
 		if err != nil {
 			continue
 		}

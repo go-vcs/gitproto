@@ -6,9 +6,12 @@ package packwrite
 // fault crash the binary.
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/go-vcs/gitproto/odb"
@@ -275,5 +278,51 @@ func TestPlanClosesEveryEntry(t *testing.T) {
 		if n := e.Raw().Size(); n != 0 {
 			t.Errorf("entry %d (%s at %d) still holds its pack after Close (%d bytes readable)", i, e.ID, e.Offset, n)
 		}
+	}
+}
+
+// TestHaveTreeThatDoesNotParseMarksNothing: a tree of the client's that the
+// parser refuses marks none of the links it may have read before the error.
+// The control run, with the real parser, shows the tree does reach the walk.
+func TestHaveTreeThatDoesNotParseMarksNothing(t *testing.T) {
+	f := newFake()
+	x := f.put(packfile.Blob, []byte("x\n"))
+	tree := f.put(packfile.Tree, treeBody(ent{"f", x}))
+	w := f.commitOf([]packfile.ID{x})
+	req := Request{Want: []packfile.ID{w}, Have: []packfile.ID{tree}, Limits: noLimit()}
+
+	p := newPlan(t, f, req)
+	held := !inPlan(p, x)
+	p.Close()
+	if !held {
+		t.Fatalf("control: blob X is in the plan although the client's tree names it")
+	}
+
+	t.Cleanup(func() { parseHaveTree = packfile.ParseObject })
+	parseHaveTree = func(ty packfile.Type, data []byte) ([]packfile.Link, error) {
+		links, _ := packfile.ParseObject(ty, data)
+		return links, errors.New("truncated entry")
+	}
+	p = newPlan(t, f, req)
+	defer p.Close()
+	if !inPlan(p, x) {
+		t.Errorf("blob X is not in the plan: a tree that did not parse marked what it named")
+	}
+}
+
+// TestRestFlushesWhatWasConsumed: rest writes the bytes already read before it
+// skips the rest, even when the source is longer than the entry and rest fails.
+func TestRestFlushesWhatWasConsumed(t *testing.T) {
+	var out bytes.Buffer
+	v := newVR(context.Background(), bytes.NewReader([]byte("abcdefgh")), &out)
+	if c, err := rb(t, v); err != nil || c != 'a' {
+		t.Fatalf("ReadByte = %q, %v", c, err)
+	}
+	err := within(t, func() error { return v.rest(2, false) })
+	if err == nil || !strings.Contains(err.Error(), "more than 2 stored bytes") {
+		t.Fatalf("rest = %v, want the source refused as longer than the entry", err)
+	}
+	if out.String() != "a" {
+		t.Errorf("out = %q, want %q: the byte read before rest was not written", out.String(), "a")
 	}
 }

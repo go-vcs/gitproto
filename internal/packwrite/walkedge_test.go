@@ -108,15 +108,15 @@ func TestHaveNotFoundIsIgnored(t *testing.T) {
 func TestHaveTreeThatReadsAsABlob(t *testing.T) {
 	f := newFake()
 	x := f.put(packfile.Blob, []byte("x\n"))
-	fake := f.put(packfile.Blob, treeBody(ent{"f", x}))
+	posing := f.put(packfile.Blob, treeBody(ent{"f", x}))
 	w := f.commitOf([]packfile.ID{x})
 	c := &chaos{fake: f, fixType: func(id packfile.ID, ty packfile.Type, ok bool) (packfile.Type, bool) {
-		if id == fake {
+		if id == posing {
 			return packfile.Tree, true
 		}
 		return ty, ok
 	}}
-	p := newPlan(t, c, Request{Want: []packfile.ID{w}, Have: []packfile.ID{fake}, Limits: noLimit()})
+	p := newPlan(t, c, Request{Want: []packfile.ID{w}, Have: []packfile.ID{posing}, Limits: noLimit()})
 	defer p.Close()
 	if !inPlan(p, x) {
 		t.Errorf("blob X is not in the plan: a blob read as a tree marked what it seemed to name")
