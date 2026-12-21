@@ -138,15 +138,27 @@ func TestConnectivityRefusesWhenItsTablesDoNotFit(t *testing.T) {
 
 // Round 3, C2: the checks run under the push's deadline (Limits.Timeout counted
 // from Index's start), whatever context they are given.
+//
+// The test does not race the wall clock: a 100 ms Timeout was exceeded by the
+// first check alone under -race on a loaded runner. It indexes with a Timeout
+// no run reaches, pins that the stored deadline is counted from Index's start,
+// then moves that deadline into the past.
 func TestConnectivityChecksApplyTheTimeout(t *testing.T) {
+	const timeout = time.Hour
 	pack, tip := chainPack(5)
-	res := mustIndex(t, pack, nil, Limits{Timeout: 100 * time.Millisecond})
+	before := time.Now()
+	res := mustIndex(t, pack, nil, Limits{Timeout: timeout})
+	after := time.Now()
+	if d := res.ix.deadline; d.Before(before.Add(timeout)) || d.After(after.Add(timeout)) {
+		t.Fatalf("deadline %v, want within [%v, %v] (Timeout counted from Index's start)",
+			d, before.Add(timeout), after.Add(timeout))
+	}
 	tips := []Tip{{ID: tip, Want: Commit}}
 	ctx := context.Background()
 	if err := CheckReferenced(ctx, res, tips); err != nil {
 		t.Fatalf("inside the Timeout: %v", err)
 	}
-	time.Sleep(150 * time.Millisecond)
+	res.ix.deadline = time.Now().Add(-time.Second)
 	if err := CheckReferenced(ctx, res, tips); !errors.Is(err, ErrLimit) {
 		t.Errorf("CheckReferenced after the push's Timeout: %v, want ErrLimit", err)
 	}
