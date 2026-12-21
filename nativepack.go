@@ -83,11 +83,10 @@ func (g *GitRepo) gitAvailable() bool {
 // reader does not honour (or the store was opened before it appeared), which
 // git must decide.
 func (g *GitRepo) nativePackBlocked() bool {
-	if g.NoNativePack || g.NoNativeObjects {
+	// NoNativeObjects and the config refusal (a promisor remote, a partial clone,
+	// a remote helper) are storeHolder.get's: it answers nil and git decides.
+	if g.NoNativePack {
 		return true
-	}
-	if g.checkConfig() != nil {
-		return true // a promisor remote, a partial clone, a remote helper: git refuses
 	}
 	od, err := g.objectsDir()
 	if err != nil {
@@ -115,22 +114,37 @@ func (g *GitRepo) nativePackBlocked() bool {
 // to w, when git must write the pack (it then also reports an invalid id or an
 // alternates refusal, as before); otherwise err is the native result.
 func (g *GitRepo) writePackNative(ctx context.Context, req PackRequest, w io.Writer) (done bool, err error) {
-	if g.NoNativePack || g.NoNativeObjects {
-		return false, nil
-	}
-	for _, id := range append(append([]string(nil), req.Wants...), req.Common...) {
-		if !ValidOID(id) {
-			return false, nil // the git path names the id
-		}
-	}
-	if g.checkAlternates() != nil {
-		return false, nil // the git path refuses it
-	}
 	err = g.packNative(ctx, req, w)
 	if errors.Is(err, errPackFallback) {
 		return false, nil
 	}
 	return true, err
+}
+
+// parseIDs parses object names, refusing the first that is not one.
+func parseIDs(ids []string) ([]packfile.ID, error) {
+	out := make([]packfile.ID, 0, len(ids))
+	for _, s := range ids {
+		v, err := packfile.ParseID(s)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+	}
+	return out, nil
+}
+
+// declined is the answer when the native writer cannot go on before a byte is
+// written: the caller's context error when that context has ended (git would
+// only fail the same way), else errPackFallback carrying the cause.
+func declined(ctx context.Context, cause error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if cause == nil {
+		return errPackFallback
+	}
+	return fmt.Errorf("%w: %v", errPackFallback, cause)
 }
 
 // packNative writes the pack natively. It returns errPackFallback, having
@@ -140,19 +154,12 @@ func (g *GitRepo) packNative(ctx context.Context, req PackRequest, w io.Writer) 
 		return errPackFallback
 	}
 	rq := packwrite.Request{Thin: req.Thin, OfsDelta: req.OfsDelta, IncludeTag: req.IncludeTag}
-	for _, id := range req.Wants {
-		v, err := packfile.ParseID(id)
-		if err != nil {
-			return errPackFallback
-		}
-		rq.Want = append(rq.Want, v)
+	var err error
+	if rq.Want, err = parseIDs(req.Wants); err != nil {
+		return errPackFallback // the git path names the id
 	}
-	for _, id := range req.Common {
-		v, err := packfile.ParseID(id)
-		if err != nil {
-			return errPackFallback
-		}
-		rq.Have = append(rq.Have, v)
+	if rq.Have, err = parseIDs(req.Common); err != nil {
+		return errPackFallback
 	}
 	hasGit := g.gitAvailable()
 	if !hasGit {
@@ -171,18 +178,12 @@ func (g *GitRepo) packNative(ctx context.Context, req PackRequest, w io.Writer) 
 	s := h.get(octx)
 	cancel()
 	if s == nil {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		return errPackFallback
+		return declined(ctx, nil)
 	}
 	if req.IncludeTag {
 		refs, err := g.Refs(ctx)
 		if err != nil {
-			if cerr := ctx.Err(); cerr != nil {
-				return cerr
-			}
-			return errPackFallback
+			return declined(ctx, err)
 		}
 		type pair struct{ tag, peeled packfile.ID }
 		var tags []pair
@@ -190,11 +191,10 @@ func (g *GitRepo) packNative(ctx context.Context, req PackRequest, w io.Writer) 
 			if r.Peeled == "" || !strings.HasPrefix(r.Name, "refs/tags/") {
 				continue
 			}
-			t, e1 := packfile.ParseID(r.ID)
-			p, e2 := packfile.ParseID(r.Peeled)
-			if e1 != nil || e2 != nil {
-				return errPackFallback
-			}
+			// Refs listed these ids as object names; a malformed one parses to the
+			// zero id, which names no object of the plan and so tags nothing.
+			t, _ := packfile.ParseID(r.ID)
+			p, _ := packfile.ParseID(r.Peeled)
 			tags = append(tags, pair{t, p})
 		}
 		rq.TagRefs = func(yield func(tag, peeled packfile.ID) bool) {
@@ -207,10 +207,7 @@ func (g *GitRepo) packNative(ctx context.Context, req PackRequest, w io.Writer) 
 	}
 	plan, err := packwrite.NewPlan(ctx, s, rq)
 	if err != nil {
-		if cerr := ctx.Err(); cerr != nil {
-			return cerr
-		}
-		return fmt.Errorf("%w: %v", errPackFallback, err)
+		return declined(ctx, err)
 	}
 	// From here on nothing falls back: the first byte may be written.
 	_, err = plan.Write(ctx, w)

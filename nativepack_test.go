@@ -241,6 +241,23 @@ func TestNativePackFallsBackToGit(t *testing.T) {
 			write(t, filepath.Join(f.Bare, "shallow"), f.Main+"\n")
 			return gitproto.PackRequest{Wants: []string{f.Main}}
 		}},
+		{name: "not-a-git-dir", refused: true, setup: func(t *testing.T, f *fixture, g *gitproto.GitRepo) gitproto.PackRequest {
+			g.Dir = t.TempDir()
+			return gitproto.PackRequest{Wants: []string{f.Main}}
+		}},
+		{name: "grafts-not-provably-absent", setup: func(t *testing.T, f *fixture, g *gitproto.GitRepo) gitproto.PackRequest {
+			// info/grafts cannot be looked up (ENOTDIR): not provably absent.
+			if err := os.RemoveAll(filepath.Join(f.Bare, "info")); err != nil {
+				t.Fatal(err)
+			}
+			write(t, filepath.Join(f.Bare, "info"), "a file")
+			return gitproto.PackRequest{Wants: []string{f.Main}}
+		}},
+		{name: "refs-unreadable-with-include-tag", setup: func(t *testing.T, f *fixture, g *gitproto.GitRepo) gitproto.PackRequest {
+			npRepack(t, f)
+			write(t, filepath.Join(f.Bare, "refs", "heads", "bad"), "not an object id\n")
+			return gitproto.PackRequest{Wants: []string{f.Main}, IncludeTag: true}
+		}},
 		{name: "promisor-file", setup: func(t *testing.T, f *fixture, g *gitproto.GitRepo) gitproto.PackRequest {
 			npRepack(t, f)
 			m, err := filepath.Glob(filepath.Join(f.Bare, "objects", "pack", "*.pack"))
@@ -419,20 +436,37 @@ func TestNativePackConcurrent(t *testing.T) {
 	}
 }
 
-// TestNativePackCancelledContext: a context that is already cancelled is that
-// context's error, not a fallback to git.
-func TestNativePackCancelledContext(t *testing.T) {
+// endedCtx reports Canceled from Err but has no Done channel, so that the code
+// before the decision to fall back runs normally and only the check of the
+// context at that decision sees the end.
+type endedCtx struct{ context.Context }
+
+func (endedCtx) Err() error { return context.Canceled }
+
+// TestNativePackDeclinedUnderEndedContext: when the native writer declines and
+// the caller's context has ended, that context's error is the answer; git is
+// not started to fail the same way.
+func TestNativePackDeclinedUnderEndedContext(t *testing.T) {
 	f := newFixture(t)
 	npRepack(t, f)
 	g, calls := npFake(t, f)
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
+	g.NoNativeObjects = true // the native store declines
 	var b bytes.Buffer
-	err := g.WritePack(ctx, gitproto.PackRequest{Wants: []string{f.Main}}, &b)
-	if err == nil {
-		t.Fatal("want an error")
+	err := g.WritePack(endedCtx{context.Background()}, gitproto.PackRequest{Wants: []string{f.Main}}, &b)
+	if !errors.Is(err, context.Canceled) || b.Len() != 0 {
+		t.Fatalf("want Canceled and no bytes, got %v and %d bytes (git calls %q)", err, b.Len(), calls())
 	}
-	if b.String() == npSentinel {
-		t.Fatalf("git wrote the pack under a cancelled context (calls %q)", calls())
+}
+
+// TestNativePackBadCommonIsGits: a have that is not an object name is not
+// silently dropped by the native writer: git names it.
+func TestNativePackBadCommonIsGits(t *testing.T) {
+	f := newFixture(t)
+	npRepack(t, f)
+	g := f.repo()
+	g.Git = noGit(t)
+	pack, err := npWrite(g, gitproto.PackRequest{Wants: []string{f.Main}, Common: []string{"not-an-id"}})
+	if err == nil || len(pack) != 0 {
+		t.Fatalf("want an error and no bytes, got %v and %d bytes", err, len(pack))
 	}
 }
