@@ -213,3 +213,40 @@ iteration; the git side is one `cat-file --batch` process fed the same ids.
 harness was written (limit 8), so the run is deferred, not skipped silently;
 the numbers go here when it is run. If odb is slower than git, that is an open
 defect.
+
+## Native pack writer versus `git pack-objects` (2026-12-22)
+
+`GitRepo.WritePack` writes the pack with `internal/packwrite` first and falls
+back to `git pack-objects` before the first byte when the native path declines
+(refusal or plan bound, store not readable, `NoNativePack` or `NoNativeObjects`,
+alternates, grafts, shallow, promisor, or a reuse ratio under 0.5 with a git
+binary configured). `PackThreads` only feeds git.
+
+`TestBenchNativePackAgainstGit` (`GITPROTO_BENCH=1 GITPROTO_BENCH_REPO=<bare repo>`)
+runs 7 ABBA rounds (native, git, git, native) on one core against
+`git pack-objects --revs --stdout --quiet --threads=1 --delta-base-offset`; the
+two native slots are an A/A control. It defers when the 1-minute load exceeds
+`GITPROTO_BENCH_MAXLOAD` (default 8), waiting up to `GITPROTO_BENCH_WAIT` seconds.
+
+Repository: a bare, fully repacked clone, 8672 packed objects, one 11.8 MB pack.
+macOS, 1-minute load 5.5 to 5.7 (below the limit of 8):
+
+| Writer                  | median ms | pack bytes |
+|-------------------------|----------:|-----------:|
+| native `WritePack`      |    295.4  | 10,337,889 |
+| `git pack-objects`      |    102.8  |  8,600,526 |
+
+Ratio 2.87 (second run 2.96). The A/A control (first versus last native slot)
+differs by 0.7 ms. The native writer is therefore about 2.9 times SLOWER than
+git and its pack is about 20 percent larger on this repository: an open defect,
+not a result to advertise. On the small fixture of the test suite both packs are
+824 bytes.
+
+A CPU profile of the native run attributes about 60 percent to `pread` calls in
+`emitter.reuse` (one small unbuffered read per reused entry), 37 percent to the
+plan (`odb` re-checks the pack directory on every object lookup) and 20 percent
+to deflating materialised objects. The deflater is reset twice per materialised
+object (`emit.go` `deflate`: once to start the entry, once in `putDeflater` to
+release the previous destination). These live in `internal/packwrite` and `odb`,
+not in the wiring; they are the follow-up work. Until then `NoNativePack` keeps
+git as the writer.

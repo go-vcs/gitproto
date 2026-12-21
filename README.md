@@ -72,7 +72,14 @@ pack the first call allocates about 865 632 B (the idx load), later calls about
 reftable (`for-each-ref`, `symbolic-ref`), alternates, a non-SHA-1 object
 format or anything else `odb` refuses, a tag over 1 MiB, a corrupt object, a tag
 chain deeper than 64, and a tag git would refuse (one `cat-file` for the refs
-concerned). Packs come from `pack-objects --revs --stdout`. Every command line is fixed in
+concerned). Packs are written natively by `internal/packwrite` first, with
+`git pack-objects --revs --stdout` as the fallback, chosen before the first byte
+(`GitRepo.NoNativePack` forces git; `MaxPackWriters`, default GOMAXPROCS, bounds
+concurrent native writers; `PackThreads` only feeds git). The fallback applies on
+a refusal or plan bound, an unreadable store, alternates, grafts, shallow, a
+promisor, or a reuse ratio under 0.5 when git is configured. Measured on an
+8672-object repository (2026-12-22, load 5.6), the native writer is about 2.9
+times slower than git and 20 percent larger: see BENCHMARK.md. Every command line is fixed in
 `gitrepo.go`; no wire input reaches argv (object ids are validated as 40
 lowercase hex digits and written to stdin), no shell is involved, and git runs
 with a minimal environment (`GIT_DIR`, no user or system config, no replace

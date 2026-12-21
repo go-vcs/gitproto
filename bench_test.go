@@ -106,15 +106,30 @@ func BenchmarkRefs(b *testing.B) {
 	}
 }
 
-// BenchmarkWritePack times pack generation alone.
+// BenchmarkWritePack times pack generation alone: "native" is the native writer
+// (no git binary configured, so no fallback whatever the reuse ratio), "git" is
+// `git pack-objects` (NoNativePack). Run each with -cpu 1; the ABBA comparison
+// under the load guard is TestBenchNativePackAgainstGit.
 func BenchmarkWritePack(b *testing.B) {
 	g, tip := benchRepo(b)
-	b.ReportAllocs()
-	for i := 0; i < b.N; i++ {
-		var o countingDiscard
-		if err := g.WritePack(context.Background(), gitproto.PackRequest{Wants: []string{tip}, OfsDelta: true}, &o); err != nil {
-			b.Fatal(err)
-		}
+	for _, c := range []struct {
+		name string
+		prep func(*gitproto.GitRepo)
+	}{
+		{"native", func(g *gitproto.GitRepo) { g.Git = noGit(b) }},
+		{"git", func(g *gitproto.GitRepo) { g.NoNativePack = true }},
+	} {
+		b.Run(c.name, func(b *testing.B) {
+			r := *g
+			c.prep(&r)
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				var o countingDiscard
+				if err := r.WritePack(context.Background(), gitproto.PackRequest{Wants: []string{tip}, OfsDelta: true}, &o); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }
 
