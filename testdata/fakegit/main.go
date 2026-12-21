@@ -33,6 +33,12 @@ func main() {
 		}
 		k = "rev-parse." + b.String()
 	}
+	// Every start is recorded in calls.log next to the executable, so a test can
+	// assert that git was (or was not) spawned.
+	if f, err := os.OpenFile(filepath.Join(dir, "calls.log"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644); err == nil {
+		_, _ = f.WriteString(strings.Join(args, " ") + "\n")
+		_ = f.Close()
+	}
 	_, _ = io.Copy(io.Discard, os.Stdin)
 	if out, err := os.ReadFile(filepath.Join(dir, k+".out")); err == nil {
 		_, _ = os.Stdout.Write(out)
