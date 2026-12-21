@@ -141,9 +141,6 @@ func declined(ctx context.Context, cause error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if cause == nil {
-		return errPackFallback
-	}
 	return fmt.Errorf("%w: %v", errPackFallback, cause)
 }
 
@@ -178,7 +175,7 @@ func (g *GitRepo) packNative(ctx context.Context, req PackRequest, w io.Writer) 
 	s := h.get(octx)
 	cancel()
 	if s == nil {
-		return declined(ctx, nil)
+		return declined(ctx, errors.New("object store not readable natively"))
 	}
 	if req.IncludeTag {
 		refs, err := g.Refs(ctx)

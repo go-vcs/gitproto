@@ -289,6 +289,11 @@ func TestNativePackFallsBackToGit(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFixture(t)
 			g, calls := npFake(t, f)
+			if tc.name != "low-reuse-with-git" {
+				// Repacked, so the native writer would otherwise succeed: only the
+				// condition under test can send the pack to git.
+				npRepack(t, f)
+			}
 			req := tc.setup(t, f, g)
 			pack, err := npWrite(g, req)
 			if tc.refused {
