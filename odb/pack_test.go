@@ -179,7 +179,10 @@ func TestCraftedRefDeltas(t *testing.T) {
 func TestReadWithin(t *testing.T) {
 	ctx := context.Background()
 	dir := newObjects(t)
-	v := func(i int) []byte { return []byte(strings.Repeat(string(rune('a'+i)), 50+i)) }
+	// Sizes far apart: where one charge is larger than all that follow, or
+	// smaller, no later charge refuses in its place.
+	sizes := []int{400, 200, 100, 90, 400, 50, 10, 20}
+	v := func(i int) []byte { return []byte(strings.Repeat(string(rune('a'+i)), sizes[i])) }
 	id := func(i int) packfile.ID { return oid(packfile.Blob, v(i)) }
 	link := func(from, to int) int64 { return int64(len(insertDelta(len(v(from)), v(to))) + len(v(to)) + LinkWork) }
 	p := newPB()
@@ -189,6 +192,8 @@ func TestReadWithin(t *testing.T) {
 	p.ref(packfile.Blob, id(0), len(v(0)), v(3))
 	writeLoose(t, dir, id(4), looseRaw("blob", v(4)))
 	p.ref(packfile.Blob, id(4), len(v(4)), v(5))
+	six := p.base(packfile.Blob, v(6))
+	p.ofs(packfile.Blob, six, len(v(6)), v(7))
 	p.install(t, dir)
 	s := mustOpen(t, dir, Limits{})
 	for _, tc := range []struct {
@@ -198,10 +203,11 @@ func TestReadWithin(t *testing.T) {
 	}{
 		{"stored whole", 0, 0},
 		{"loose", 4, 0},
-		{"one OFS_DELTA", 1, 50 + link(0, 1)},
-		{"two OFS_DELTA", 2, 50 + link(0, 1) + link(1, 2)},
-		{"a REF_DELTA", 3, 50 + link(0, 3)},
-		{"a REF_DELTA over a loose object", 5, 54 + link(4, 5)},
+		{"one OFS_DELTA", 1, 400 + link(0, 1)},
+		{"two OFS_DELTA", 2, 400 + link(0, 1) + link(1, 2)},
+		{"a REF_DELTA", 3, 400 + link(0, 3)},
+		{"a REF_DELTA over a loose object", 5, 400 + link(4, 5)},
+		{"smaller than a link", 7, 10 + link(6, 7)},
 	} {
 		work := tc.work
 		if _, got, err := s.ReadWithin(ctx, id(tc.obj), 1000, &work); err != nil || !bytes.Equal(got, v(tc.obj)) || work != 0 {
@@ -219,7 +225,7 @@ func TestReadWithin(t *testing.T) {
 		}
 	}
 	// the calls share what is left
-	work := 2*(50+link(0, 1)) - 1
+	work := 2*(400+link(0, 1)) - 1
 	if _, _, err := s.ReadWithin(ctx, id(1), 1000, &work); err != nil {
 		t.Fatal(err)
 	}
@@ -245,6 +251,17 @@ func TestTakeShared(t *testing.T) {
 			t.Errorf("%d: %v, %d left", tc.n, err, left)
 		}
 	}
+	// a call that names no shared budget is not bounded by one
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				t.Errorf("no shared budget: panic %v", r)
+			}
+		}()
+		if err := (&budget{}).takeShared(math.MaxUint64); err != nil {
+			t.Errorf("no shared budget: %v", err)
+		}
+	}()
 }
 
 func TestCraftedCycles(t *testing.T) {

@@ -835,7 +835,8 @@ func (s *Store) Read(ctx context.Context, id packfile.ID, max int) (packfile.Typ
 // together. *work is what is left of it. An object that is stored as a delta is
 // charged, along its chain, the size of every delta, of every result and of the
 // object the chain ends at, and LinkWork for each delta; any other is free. A
-// call that needs more than is left fails with packfile.ErrLimit. The charge is
+// call that needs more than is left fails with packfile.ErrLimit, and a call that
+// fails, for that or any other reason, keeps what it had charged. The charge is
 // for the chain this call goes through, which a pack installed since the object
 // was located can change. A nil work is no bound but the store's own limits,
 // which apply to each call in every case. Calls must not share work at the same

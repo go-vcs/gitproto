@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/go-vcs/gitproto/odb"
@@ -75,10 +76,11 @@ func TestChainIsFollowedOnce(t *testing.T) {
 func TestChainIsCharged(t *testing.T) {
 	f := newFake()
 	top := chainOver(f, 1000)
+	const all = 1001*chainBytes + recBytes + seenBytes + 72 // 72: the base of the delta, to resolve
 	for _, tc := range []struct {
 		max int64
 		ok  bool
-	}{{1001*chainBytes + recBytes + seenBytes + 72, true}, {1001*chainBytes - 1, false}} {
+	}{{all, true}, {all - 1, false}, {1001*chainBytes - 1, false}} {
 		lim := noLimit()
 		lim.MaxPlanBytes = tc.max
 		b, err := chBuilder(context.Background(), &chaos{fake: f}, Request{Limits: lim})
@@ -199,6 +201,10 @@ func TestChainThatGoesRound(t *testing.T) {
 		c := &chaos{fake: f}
 		_, err := addOf(t, c, blobID(0), 0)
 		wantCorrupt(t, name, err)
+		// and it says so, not that the object has the wrong type
+		if err != nil && !strings.Contains(err.Error(), "goes round") {
+			t.Errorf("%s: %v", name, err)
+		}
 		if c.nl != len(links)+1 || c.nt != 0 || c.nr != 0 {
 			t.Errorf("%s: %d Locate, %d Type, %d Read calls", name, c.nl, c.nt, c.nr)
 		}

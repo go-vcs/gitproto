@@ -450,6 +450,10 @@ func TestCommitTime(t *testing.T) {
 		{"no newline", "tree x\ncommitter A <a@e> 77 +0000", 77},
 		{"negative", "tree x\ncommitter A <a@e> -5 +0000\n", -5},
 		{"after author", "tree x\nauthor A <a@e> 9 +0000\ncommitter A <a@e> 8 +0000\n\nm", 8},
+		// the author's time is not the committer's
+		{"author only", "tree x\nauthor A <a@e> 9 +0000\n\nm", 0},
+		// ParseInt answers the largest int64 with its error, not 0
+		{"out of range", "tree x\ncommitter A <a@e> 99999999999999999999 +0000\n", 0},
 	} {
 		if got := commitTime([]byte(tc.body)); got != tc.want {
 			t.Errorf("%s: %d, want %d", tc.name, got, tc.want)

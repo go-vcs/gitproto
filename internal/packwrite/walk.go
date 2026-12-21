@@ -159,15 +159,12 @@ func commitTime(data []byte) int64 {
 	if j := bytes.IndexByte(line, '\n'); j >= 0 {
 		line = line[:j]
 	}
+	// With no '>', k is -1 and the word read is "committer"; with nothing
+	// after it, the word is empty. Neither parses: the commit sorts as time
+	// 0, as with any other bad time.
 	k := bytes.LastIndexByte(line, '>')
-	if k < 0 {
-		return 0
-	}
-	f := bytes.Fields(line[k+1:])
-	if len(f) == 0 {
-		return 0
-	}
-	n, err := strconv.ParseInt(string(f[0]), 10, 64)
+	word, _, _ := bytes.Cut(bytes.TrimLeft(line[k+1:], " "), []byte(" "))
+	n, err := strconv.ParseInt(string(word), 10, 64)
 	if err != nil {
 		return 0
 	}

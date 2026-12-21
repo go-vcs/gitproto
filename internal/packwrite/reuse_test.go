@@ -256,6 +256,39 @@ func TestLimitsRefuse(t *testing.T) {
 	}
 }
 
+// Limits that make no sense are refused whatever is asked for: with nothing
+// wanted, no other refusal can stand in for this one.
+func TestBadLimitsAreRefusedFirst(t *testing.T) {
+	for _, lim := range []Limits{{MaxObjects: -1}, {MinReuseRatio: 1.5}} {
+		if _, err := NewPlan(context.Background(), newFake(), Request{Limits: lim}); !errors.Is(err, ErrRefused) {
+			t.Errorf("%+v: got %v", lim, err)
+		}
+	}
+	p, err := NewPlan(context.Background(), newFake(), Request{})
+	if err != nil {
+		t.Fatalf("the same request with good limits: %v", err)
+	}
+	p.Close()
+}
+
+// A blob asked for by its id that cannot be added ends the plan: it is not left
+// out of the pack in silence.
+func TestWantedBlobOverTheLimit(t *testing.T) {
+	f := newFake()
+	want := []packfile.ID{f.put(packfile.Blob, []byte("one")), f.put(packfile.Blob, []byte("two"))}
+	for n, ok := range map[int]bool{2: true, 1: false} {
+		p, err := NewPlan(context.Background(), f, Request{Want: want, Limits: Limits{MaxObjects: n, MinReuseRatio: -1}})
+		if ok {
+			if err != nil || p.Len() != 2 {
+				t.Fatalf("MaxObjects %d: %v", n, err)
+			}
+			p.Close()
+		} else if !errors.Is(err, ErrRefused) || !errors.Is(err, packfile.ErrLimit) {
+			t.Errorf("MaxObjects %d: got %v, want a refusal for a limit", n, err)
+		}
+	}
+}
+
 func TestDeltaWorkLimit(t *testing.T) {
 	f := newFake()
 	base, d := blobID(0), blobID(1)
