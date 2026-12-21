@@ -2,6 +2,7 @@ package packwrite
 
 import (
 	"bytes"
+	"compress/zlib"
 	"context"
 	"errors"
 	"hash/crc32"
@@ -57,6 +58,29 @@ func TestRestKeepCopiesEverything(t *testing.T) {
 	v = newVR(context.Background(), fnReader(func([]byte) (int, error) { return 0, errBoom }), io.Discard)
 	if err := within(t, func() error { return v.rest(10, true) }); !errors.Is(err, errBoom) {
 		t.Fatalf("rest over a failing source = %v", err)
+	}
+}
+
+func TestIdleStreamsHoldNoCallerState(t *testing.T) {
+	var out bytes.Buffer
+	zw := idleDeflater(zlib.NewWriter(&out))
+	zw.Write([]byte("after release"))
+	zw.Close()
+	if out.Len() != 0 {
+		t.Fatalf("a released deflater still writes to its last writer: %d bytes", out.Len())
+	}
+
+	reads := 0
+	src := fnReader(func(p []byte) (int, error) { reads++; return 0, io.EOF })
+	zr, err := zlib.NewReader(bytes.NewReader(emptyZlib))
+	if err != nil {
+		t.Fatal(err)
+	}
+	zr.(zlib.Resetter).Reset(src, nil)
+	reads = 0
+	n, err := io.Copy(io.Discard, idleInflater(zr))
+	if err != nil || n != 0 || reads != 0 {
+		t.Fatalf("a released inflater: %d bytes, %v, %d reads of its last source", n, err, reads)
 	}
 }
 

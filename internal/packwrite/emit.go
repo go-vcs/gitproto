@@ -18,15 +18,32 @@ import (
 )
 
 // The zlib writers and readers are pooled: their state is large (hundreds of
-// KiB for a writer), and a pool has no "not made yet" branch to get wrong.
+// KiB for a writer), and a pool has no "not made yet" branch to get wrong. A
+// stream goes back to its pool reset onto a dummy, so an idle one holds no
+// caller's writer, pack or buffer.
 var (
 	deflaters = sync.Pool{New: func() any { return zlib.NewWriter(io.Discard) }}
 	inflaters = sync.Pool{New: func() any {
-		// the empty zlib stream: NewReader reads a header, and this one is valid
-		zr, _ := zlib.NewReader(bytes.NewReader([]byte{0x78, 0x9c, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01}))
+		// NewReader reads a header, and the empty stream has a valid one
+		zr, _ := zlib.NewReader(bytes.NewReader(emptyZlib))
 		return zr
 	}}
+	emptyZlib = []byte{0x78, 0x9c, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01}
 )
+
+func putDeflater(zw *zlib.Writer) { deflaters.Put(idleDeflater(zw)) }
+
+func putInflater(zr io.ReadCloser) { inflaters.Put(idleInflater(zr)) }
+
+func idleDeflater(zw *zlib.Writer) *zlib.Writer {
+	zw.Reset(io.Discard)
+	return zw
+}
+
+func idleInflater(zr io.ReadCloser) io.ReadCloser {
+	zr.(zlib.Resetter).Reset(bytes.NewReader(emptyZlib), nil)
+	return zr
+}
 
 // appendHeader appends a pack entry header: the type and the size.
 func appendHeader(dst []byte, kind int, size uint64) []byte {
@@ -254,7 +271,7 @@ func (em *emitter) deflate(r *rec) error {
 	// A write error is sticky in the buffer and in the deflater: Close reports it.
 	em.cw.Write(em.hdr)
 	zw := deflaters.Get().(*zlib.Writer)
-	defer deflaters.Put(zw)
+	defer putDeflater(zw)
 	zw.Reset(em.cw)
 	zw.Write(data)
 	return zw.Close()
@@ -312,7 +329,7 @@ func (em *emitter) reuse(i int32, r *rec) error {
 // inflate checks that the stored stream is a zlib stream of exactly size bytes.
 func (em *emitter) inflate(v *vreader, size uint64) error {
 	zr := inflaters.Get().(io.ReadCloser)
-	defer inflaters.Put(zr)
+	defer putInflater(zr)
 	// A bad header is the reader's sticky error: the copy below returns it.
 	zr.(zlib.Resetter).Reset(v, nil)
 	n, err := io.Copy(io.Discard, io.LimitReader(zr, int64(min(size, 1<<62))+1))
