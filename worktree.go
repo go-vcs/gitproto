@@ -119,8 +119,30 @@ type WorktreeOptions struct {
 	// directory, everything under it out of the report. A tracked file is
 	// always compared.
 	IgnoreUntracked func(rel string) bool
+	// MaxTotalBytes bounds everything read and hashed in one call: the index
+	// files, every tracked file at its reported size (a sparse file counts in
+	// full) and every symlink target, submodules included, in one shared budget
+	// (4 GiB). Passing it is an error. A context deadline is still advised: this
+	// bounds the volume, not the time a slow disk takes.
+	MaxTotalBytes int64
 	// Objects bounds the object store; the zero value takes its defaults.
 	Objects odb.Limits
+	// Repo is what r was opened with. Every submodule is opened with the same
+	// Limits, ownership and NoHops policy; its WorkTree is the submodule's, its
+	// Confine is the work tree of r (a .git file or link that leaves it is
+	// refused), and its CommonDir and ObjectsDir are cleared.
+	Repo repo.Options
+
+	spent *int64 // bytes charged to MaxTotalBytes, shared by the submodules
+}
+
+// charge spends n bytes of the shared budget.
+func (o WorktreeOptions) charge(what string, n int64) error {
+	if n < 0 || *o.spent > o.MaxTotalBytes-n {
+		return fmt.Errorf("gitproto: worktree: reading %s would pass the total of %d bytes (MaxTotalBytes)", what, o.MaxTotalBytes)
+	}
+	*o.spent += n
+	return nil
 }
 
 func (o WorktreeOptions) withDefaults() WorktreeOptions {
@@ -141,6 +163,10 @@ func (o WorktreeOptions) withDefaults() WorktreeOptions {
 	def(&o.MaxWalk, 4<<20)
 	def(&o.MaxDifferences, 4096)
 	def(&o.MaxGitlinkDepth, 4)
+	def64(&o.MaxTotalBytes, 4<<30)
+	if o.spent == nil {
+		o.spent = new(int64)
+	}
 	return o
 }
 
@@ -420,6 +446,9 @@ func readIndex(r *repo.Repository, opt WorktreeOptions) ([]index.Entry, error) {
 	case err != nil:
 		return nil, fmt.Errorf("gitproto: worktree: reading the index: %w", err)
 	}
+	if err := opt.charge("the index", int64(len(b))); err != nil {
+		return nil, err
+	}
 	es, err := index.Parse(b, index.Limits{MaxEntries: opt.MaxTracked, MaxPath: maxWorktreePath})
 	if err != nil {
 		return nil, fmt.Errorf("gitproto: worktree: %w", err)
@@ -532,7 +561,9 @@ var wtSeam = struct {
 	newHasher   func(objects.Algo, objects.Type, int64) (*objects.Hasher, error)
 	body        func(io.Reader) io.Reader
 	readNames   func(*os.File, int) ([]string, error)
+	openRepo    func(string, repo.Options) (*repo.Repository, error)
 }{
+	openRepo:    repo.Open,
 	decodeTree:  objects.DecodeTree,
 	lstat:       func(r *os.Root, p string) (fs.FileInfo, error) { return r.Lstat(p) },
 	readlink:    func(r *os.Root, p string) (string, error) { return r.Readlink(p) },
@@ -606,6 +637,9 @@ func (c *wtCheck) disk(p string, mode objects.Mode, id objects.ID) error {
 		if int64(len(target)) > c.opt.MaxFileBytes {
 			return fmt.Errorf("gitproto: worktree: symlink %q target over %d bytes", p, c.opt.MaxFileBytes)
 		}
+		if err := c.opt.charge("a symlink target", int64(len(target))); err != nil {
+			return err
+		}
 		got, err := wtSeam.computeHash(objects.SHA1, packfile.Blob, []byte(target))
 		if err != nil {
 			return err
@@ -655,6 +689,9 @@ func (c *wtCheck) hashFile(p string, lst fs.FileInfo) (objects.ID, error) {
 	if size > c.opt.MaxFileBytes {
 		return objects.ID{}, fmt.Errorf("gitproto: worktree: %q is %d bytes, over %d", p, size, c.opt.MaxFileBytes)
 	}
+	if err := c.opt.charge(fmt.Sprintf("%q", p), size); err != nil {
+		return objects.ID{}, err
+	}
 	h, err := wtSeam.newHasher(objects.SHA1, packfile.Blob, size)
 	if err != nil {
 		return objects.ID{}, err
@@ -698,23 +735,31 @@ func (c *wtCheck) gitlink(p string, id objects.ID) error {
 	if len(names) == 0 {
 		return nil
 	}
-	if _, err := c.root.Lstat(p + "/.git"); err != nil {
+	gi, err := c.root.Lstat(p + "/.git")
+	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			c.add(p, DiffGitlink, "the directory has content but is not a repository")
 			return nil
 		}
 		return fmt.Errorf("gitproto: worktree: %w", err)
 	}
+	if gi.Mode()&fs.ModeSymlink != 0 {
+		return fmt.Errorf("gitproto: worktree: submodule %q: .git is a symbolic link", p)
+	}
 	if c.depth >= c.opt.MaxGitlinkDepth {
 		return fmt.Errorf("gitproto: worktree: submodules nested deeper than %d", c.opt.MaxGitlinkDepth)
 	}
-	dir := filepath.Join(c.r.WorkTree, filepath.FromSlash(p))
-	sub, err := repo.Open(filepath.Join(dir, ".git"), repo.Options{WorkTree: dir})
+	sub, err := c.openSubmodule(p)
 	if err != nil {
-		return fmt.Errorf("gitproto: worktree: submodule %q: %w", p, err)
+		return err
 	}
 	defer sub.Close()
-	st, err := checkWorktree(c.ctx, sub, c.opt, c.depth+1)
+	subOpt := c.opt
+	if ignore := c.opt.IgnoreUntracked; ignore != nil {
+		// the callback is documented to see paths relative to the top work tree
+		subOpt.IgnoreUntracked = func(rel string) bool { return ignore(p + "/" + rel) }
+	}
+	st, err := checkWorktree(c.ctx, sub, subOpt, c.depth+1)
 	if err != nil {
 		return fmt.Errorf("submodule %q: %w", p, err)
 	}
@@ -731,6 +776,44 @@ func (c *wtCheck) gitlink(p string, id objects.ID) error {
 	return nil
 }
 
+// openSubmodule opens the repository of the submodule at p with the caller's
+// options, confined to the top work tree. The path is opened by name, so it
+// must not pass through a link (a directory swapped for one is refused), and it
+// must still be the directory that was seen once the repository is open.
+func (c *wtCheck) openSubmodule(p string) (*repo.Repository, error) {
+	top, err := filepath.EvalSymlinks(c.r.WorkTree)
+	if err != nil {
+		return nil, fmt.Errorf("gitproto: worktree: %w", err)
+	}
+	dir := filepath.Join(top, filepath.FromSlash(p))
+	real, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return nil, fmt.Errorf("gitproto: worktree: submodule %q: %w", p, err)
+	}
+	if real != dir {
+		return nil, fmt.Errorf("gitproto: worktree: submodule %q is reached through a symbolic link", p)
+	}
+	seen, err := c.root.Lstat(p)
+	if err != nil {
+		return nil, fmt.Errorf("gitproto: worktree: %w", err)
+	}
+	o := c.opt.Repo
+	o.WorkTree = dir
+	o.Confine = top
+	o.CommonDir = ""
+	o.ObjectsDir = ""
+	sub, err := wtSeam.openRepo(filepath.Join(dir, ".git"), o)
+	if err != nil {
+		return nil, fmt.Errorf("gitproto: worktree: submodule %q: %w", p, err)
+	}
+	now, err := os.Lstat(dir)
+	if err != nil || !os.SameFile(seen, now) {
+		sub.Close()
+		return nil, fmt.Errorf("gitproto: worktree: submodule %q changed while it was opened", p)
+	}
+	return sub, nil
+}
+
 // ---- untracked files ----
 
 // untracked walks the work tree and reports every file that is not in the
@@ -742,8 +825,12 @@ func (c *wtCheck) untracked(have []index.Entry) error {
 		files[e.Path] = true
 	}
 	visited := 0
-	var walk func(dir string) error
-	walk = func(dir string) error {
+	var walk func(dir string, level int) error
+	walk = func(dir string, level int) error {
+		// one descriptor stays open per level, so the depth is bounded
+		if level > maxTreeDepth {
+			return fmt.Errorf("gitproto: worktree: directories nested deeper than %d", maxTreeDepth)
+		}
 		name := dir
 		if name == "" {
 			name = "."
@@ -784,7 +871,7 @@ func (c *wtCheck) untracked(have []index.Entry) error {
 					continue
 				}
 				if e.Type()&fs.ModeSymlink == 0 && e.IsDir() {
-					if err := walk(p); err != nil {
+					if err := walk(p, level+1); err != nil {
 						return err
 					}
 					continue
@@ -800,5 +887,5 @@ func (c *wtCheck) untracked(have []index.Entry) error {
 		}
 		return nil
 	}
-	return walk("")
+	return walk("", 0)
 }

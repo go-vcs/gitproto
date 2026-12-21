@@ -111,6 +111,10 @@ func Parse(b []byte, lim Limits) ([]Entry, error) {
 				return nil, errors.New("index: truncated extended flags")
 			}
 			ext := uint32(binary.BigEndian.Uint16(body[62:64]))
+			if ext&^(extSkipWorktree|extIntentToAdd) != 0 {
+				// git dies on these too ("Unknown index entry format")
+				return nil, fmt.Errorf("index: unknown extended flags %#04x", ext)
+			}
 			fixed = 64
 			e.SkipWorktree = ext&extSkipWorktree != 0
 			e.IntentToAdd = ext&extIntentToAdd != 0
@@ -129,6 +133,9 @@ func Parse(b []byte, lim Limits) ([]Entry, error) {
 			nul := bytes.IndexByte(rest, 0)
 			if nul < 0 {
 				return nil, errors.New("index: unterminated v4 path")
+			}
+			if uint64(len(prev))-strip+uint64(nul) > uint64(lim.MaxPath) {
+				return nil, errors.New("index: v4 path longer than the limit")
 			}
 			path = append(append([]byte{}, prev[:uint64(len(prev))-strip]...), rest[:nul]...)
 			body = rest[nul+1:]
@@ -158,7 +165,10 @@ func Parse(b []byte, lim Limits) ([]Entry, error) {
 			}
 			body = body[padded:]
 		}
-		if len(path) == 0 || len(path) > lim.MaxPath || bytes.IndexByte(path, 0) >= 0 {
+		if len(path) == 0 {
+			return nil, errors.New("index: empty path (git writes one for an entry of a split index, which is refused)")
+		}
+		if len(path) > lim.MaxPath || bytes.IndexByte(path, 0) >= 0 {
 			return nil, errors.New("index: bad path")
 		}
 		e.Path = string(path)

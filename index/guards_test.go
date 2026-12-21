@@ -32,6 +32,38 @@ func fixed(flags uint16) []byte {
 
 func cat(parts ...[]byte) []byte { return bytes.Join(parts, nil) }
 
+// TestParseNewRefusals pins the refusals of the review of step 4, each by its
+// own message.
+func TestParseNewRefusals(t *testing.T) {
+	cases := []struct {
+		name string
+		b    []byte
+		lim  Limits
+		want string
+	}{
+		{"reserved extended bit", raw(3, 1, cat(fixed(flagExtended|1), []byte{0x80, 0})), Limits{}, "unknown extended flags"},
+		{"low reserved extended bit", raw(3, 1, cat(fixed(flagExtended|1), []byte{0, 1})), Limits{}, "unknown extended flags"},
+		{"v4 path over the limit before it is built", raw(4, 1, cat(fixed(0), []byte{0}, []byte("abcd"), []byte{0})), Limits{MaxPath: 3}, "v4 path longer than the limit"},
+		{"v4 prefix and suffix over the limit", raw(4, 2, cat(fixed(1), []byte{0}, []byte("ab\x00"), fixed(1), []byte{0}, []byte("c\x00"))), Limits{MaxPath: 2}, "v4 path longer than the limit"},
+		{"an empty path is a split index's", raw(2, 1, cat(fixed(0), make([]byte, 2))), Limits{}, "split index"},
+	}
+	for _, c := range cases {
+		_, err := Parse(c.b, c.lim)
+		if err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: got %v, want an error containing %q", c.name, err, c.want)
+		}
+	}
+	// the flags git writes are still read, and a path at the limit is read
+	ok := raw(3, 1, cat(fixed(flagExtended|1), []byte{0x60, 0}, []byte("a\x00\x00\x00\x00\x00\x00\x00")))
+	if es, err := Parse(ok, Limits{}); err != nil || len(es) != 1 || !es[0].SkipWorktree || !es[0].IntentToAdd {
+		t.Fatalf("%v %+v", err, es)
+	}
+	at := raw(4, 1, cat(fixed(0), []byte{0}, []byte("abc"), []byte{0}))
+	if _, err := Parse(at, Limits{MaxPath: 3}); err != nil {
+		t.Fatalf("a path of exactly MaxPath: %v", err)
+	}
+}
+
 // TestParseGuardMessages pins each truncation guard by its own message: every
 // case reaches exactly one refusal, so removing that guard changes the error.
 func TestParseGuardMessages(t *testing.T) {

@@ -38,15 +38,6 @@ func mustFail(t *testing.T, dir string, opt gitproto.WorktreeOptions, want strin
 	}
 }
 
-func submoduleRepo(t *testing.T) string {
-	t.Helper()
-	dir := wtRepo(t)
-	subsrc := wtRepo(t)
-	git(t, dir, "-c", "protocol.file.allow=always", "submodule", "add", "-q", subsrc, "mod")
-	git(t, dir, "commit", "-qam", "add submodule")
-	return dir
-}
-
 func TestWorktreeUnreadableParent(t *testing.T) {
 	dir := wtRepo(t)
 	denied(t, filepath.Join(dir, "sub"), 0)

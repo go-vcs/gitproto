@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/go-vcs/gitproto/objects"
+	"github.com/go-vcs/gitproto/repo"
 )
 
 // The setters below replace one call of the work-tree check by a test, and put
@@ -62,6 +63,28 @@ func SeamBody(t *testing.T, f func(io.Reader) io.Reader) {
 	old := wtSeam.body
 	wtSeam.body = f
 	t.Cleanup(func() { wtSeam.body = old })
+}
+
+func SeamOpenRepo(t *testing.T, f func(string, repo.Options) (*repo.Repository, error)) {
+	t.Helper()
+	old := wtSeam.openRepo
+	wtSeam.openRepo = f
+	t.Cleanup(func() { wtSeam.openRepo = old })
+}
+
+// OpenSubmodule runs the opening step of a submodule check on p.
+func OpenSubmodule(r *repo.Repository, opt WorktreeOptions, p string) error {
+	root, err := os.OpenRoot(r.WorkTree)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	c := &wtCheck{r: r, root: root, opt: opt.withDefaults()}
+	sub, err := c.openSubmodule(p)
+	if err == nil {
+		sub.Close()
+	}
+	return err
 }
 
 func SeamReadNames(t *testing.T, f func(*os.File, int) ([]string, error)) {

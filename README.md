@@ -590,6 +590,25 @@ An error is no answer and must not be read as clean. Bounds: `MaxTracked`,
 refused), `MaxIndexBytes`, `MaxFileBytes`, `MaxWalk`, `MaxDifferences`, plus the
 `odb` limits (inflate, delta depth and work, cycle detection).
 
+"Clean" means the bytes on disk equal HEAD. It is not the same as an empty
+`git status`: a clean filter (or `core.autocrlf`) can make `git status` call a
+file unchanged whose bytes differ, and this check reports that file.
+
+A submodule is opened with the caller's `WorktreeOptions.Repo` (ownership,
+`Confine`, `NoHops`, `Limits`), set to the submodule's work tree and confined to
+the top work tree. Its `.git` must be a directory or a gitdir file that stays
+inside the top work tree, never a symbolic link; a directory reached through a
+symbolic link is refused, and so is a top repository whose git directory lies
+outside its work tree when it has submodules.
+
+`MaxTotalBytes` (default 4 GiB) bounds the bytes hashed or read in one call,
+shared by every submodule (the index bytes and symlink targets count too);
+the per-file `MaxFileBytes` alone does not bound the sum. A `ctx` deadline is
+still recommended: hashing a large tree takes time. Directory nesting in the
+untracked walk is capped at 256 levels (one open descriptor per level).
+`IgnoreUntracked` always receives paths relative to the top work tree, a
+submodule's included.
+
 ## Benchmark
 
 See [BENCHMARK.md](BENCHMARK.md).
