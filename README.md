@@ -598,10 +598,12 @@ A submodule is opened with the caller's `WorktreeOptions.Repo` (ownership,
 `Confine`, `NoHops`, `Limits`), set to the submodule's work tree and confined to
 the top work tree, at any nesting depth: git's layout of a submodule inside a
 submodule (its git directory under the top `.git/modules`) is supported. Its
-`.git` must be a directory or a gitdir file that stays inside the top work
-tree, never a symbolic link; a directory reached through a symbolic link is
-refused, and so is a top repository whose git directory lies outside its work
-tree when it has submodules. `MaxSubmodules` (default 4096) bounds the
+`.git` must be a directory or a gitdir file, never a symbolic link, naming a
+git directory inside the top work tree or, when the top repository's git
+directory lies outside its work tree (`--separate-git-dir`, a linked worktree),
+inside that top git directory (its `modules/`, nested ones included); a git
+directory anywhere else is refused with `ErrConfined`, and so is a directory
+reached through a symbolic link. `MaxSubmodules` (default 4096) bounds the
 submodules opened in one call, nested ones included.
 
 `MaxTotalBytes` (default 4 GiB) bounds the bytes hashed or read in one call,

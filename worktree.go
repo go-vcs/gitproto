@@ -137,12 +137,18 @@ type WorktreeOptions struct {
 	// Confine is the work tree of the top repository r, for submodules of any
 	// depth (a .git file or link that leaves it is refused: git keeps a nested
 	// submodule's git directory under the top .git/modules), and its CommonDir
-	// and ObjectsDir are cleared.
+	// and ObjectsDir are cleared. When the top git directory lies outside the
+	// top work tree (--separate-git-dir, a linked worktree), a submodule whose
+	// own git directory is not inside the work tree is confined to the top git
+	// directory instead (its modules/ are there); never to anything wider.
 	Repo repo.Options
 
 	spent   *int64 // bytes charged to MaxTotalBytes, shared by the submodules
 	opened  *int   // submodules opened, shared likewise
 	confine string // the top work tree, resolved; set by the first call
+	// confineGit is the top git directory, resolved, when it lies outside the
+	// top work tree (--separate-git-dir, a linked worktree); else empty.
+	confineGit string
 }
 
 // charge spends n bytes of the shared budget.
@@ -822,6 +828,13 @@ func (c *wtCheck) openSubmodule(p string) (*repo.Repository, *os.Root, error) {
 	}
 	if c.opt.confine == "" {
 		c.opt.confine = base // the top repository
+		gd, err := filepath.EvalSymlinks(c.r.GitDir)
+		if err != nil {
+			return nil, nil, fmt.Errorf("gitproto: worktree: %w", err)
+		}
+		if rel, err := filepath.Rel(base, gd); err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+			c.opt.confineGit = gd
+		}
 	}
 	dir := filepath.Join(base, filepath.FromSlash(p))
 	real, err := filepath.EvalSymlinks(dir)
@@ -850,6 +863,29 @@ func (c *wtCheck) openSubmodule(p string) (*repo.Repository, *os.Root, error) {
 	o.CommonDir = ""
 	o.ObjectsDir = ""
 	sub, err := wtSeam.openRepo(filepath.Join(dir, ".git"), o)
+	if err != nil && c.opt.confineGit != "" && errors.Is(err, repo.ErrConfined) {
+		// The git directory is not inside the work tree: it may be under the top
+		// git directory, which is then the whole confinement. The gitfile itself
+		// is read through the handle held on the submodule (so it cannot leave
+		// the work tree) and the directory it names is opened under the narrower
+		// confinement.
+		//
+		// The work tree lies outside that confinement, so it is not named to the
+		// repository package: the git directory is opened as its own common
+		// directory (which also keeps core.worktree from being followed out of
+		// the confinement), and the work tree, already held through sroot, is
+		// set on the result.
+		if gd, gerr := c.gitfileTarget(sroot, dir); gerr == nil {
+			o.Confine = c.opt.confineGit
+			o.WorkTree = ""
+			o.CommonDir = gd
+			sub, err = wtSeam.openRepo(gd, o)
+			if err == nil {
+				sub.WorkTree = dir
+				sub.Bare = false
+			}
+		}
+	}
 	if err != nil {
 		sroot.Close()
 		return nil, nil, fmt.Errorf("gitproto: worktree: submodule %q: %w", p, err)
@@ -861,6 +897,41 @@ func (c *wtCheck) openSubmodule(p string) (*repo.Repository, *os.Root, error) {
 		return nil, nil, fmt.Errorf("gitproto: worktree: submodule %q changed while it was opened", p)
 	}
 	return sub, sroot, nil
+}
+
+// gitfileTarget reads the `.git` gitfile of the submodule held by sroot, at
+// most 4 KiB of it, and returns the directory it names, made absolute against
+// dir. A `.git` that is not a regular gitfile is an error.
+func (c *wtCheck) gitfileTarget(sroot *os.Root, dir string) (string, error) {
+	f, err := sroot.Open(".git")
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return "", err
+	}
+	if !fi.Mode().IsRegular() {
+		return "", errors.New("not a gitfile")
+	}
+	b, err := io.ReadAll(io.LimitReader(f, 4096))
+	if err != nil {
+		return "", err
+	}
+	s := strings.TrimRight(string(b), "\r\n")
+	const prefix = "gitdir: "
+	if !strings.HasPrefix(s, prefix) || strings.ContainsRune(s, 0) || strings.ContainsAny(s, "\r\n") {
+		return "", errors.New("not a gitfile")
+	}
+	t := s[len(prefix):]
+	if t == "" {
+		return "", errors.New("empty gitfile")
+	}
+	if !filepath.IsAbs(t) {
+		t = filepath.Join(dir, t)
+	}
+	return filepath.Clean(t), nil
 }
 
 // ---- untracked files ----
