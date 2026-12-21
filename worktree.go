@@ -121,19 +121,28 @@ type WorktreeOptions struct {
 	IgnoreUntracked func(rel string) bool
 	// MaxTotalBytes bounds everything read and hashed in one call: the index
 	// files, every tracked file at its reported size (a sparse file counts in
-	// full) and every symlink target, submodules included, in one shared budget
-	// (4 GiB). Passing it is an error. A context deadline is still advised: this
-	// bounds the volume, not the time a slow disk takes.
+	// full), every symlink target and every commit and tree read from an object
+	// store, submodules included, in one shared budget (4 GiB). Passing it is an
+	// error. A context deadline is still advised: this bounds the volume, not the
+	// time a slow disk takes.
 	MaxTotalBytes int64
+	// MaxSubmodules bounds the submodules opened in one call, nested ones
+	// included (4096): each one costs a repository open and a HEAD read even
+	// when it is small.
+	MaxSubmodules int
 	// Objects bounds the object store; the zero value takes its defaults.
 	Objects odb.Limits
 	// Repo is what r was opened with. Every submodule is opened with the same
 	// Limits, ownership and NoHops policy; its WorkTree is the submodule's, its
-	// Confine is the work tree of r (a .git file or link that leaves it is
-	// refused), and its CommonDir and ObjectsDir are cleared.
+	// Confine is the work tree of the top repository r, for submodules of any
+	// depth (a .git file or link that leaves it is refused: git keeps a nested
+	// submodule's git directory under the top .git/modules), and its CommonDir
+	// and ObjectsDir are cleared.
 	Repo repo.Options
 
-	spent *int64 // bytes charged to MaxTotalBytes, shared by the submodules
+	spent   *int64 // bytes charged to MaxTotalBytes, shared by the submodules
+	opened  *int   // submodules opened, shared likewise
+	confine string // the top work tree, resolved; set by the first call
 }
 
 // charge spends n bytes of the shared budget.
@@ -164,8 +173,12 @@ func (o WorktreeOptions) withDefaults() WorktreeOptions {
 	def(&o.MaxDifferences, 4096)
 	def(&o.MaxGitlinkDepth, 4)
 	def64(&o.MaxTotalBytes, 4<<30)
+	def(&o.MaxSubmodules, 4096)
 	if o.spent == nil {
 		o.spent = new(int64)
+	}
+	if o.opened == nil {
+		o.opened = new(int)
 	}
 	return o
 }
@@ -185,10 +198,15 @@ const (
 // format (repo.Open refuses SHA-256). An error means no answer: the caller must
 // not treat it as clean.
 func CheckWorktree(ctx context.Context, r *repo.Repository, opt WorktreeOptions) (*WorktreeStatus, error) {
-	return checkWorktree(ctx, r, opt.withDefaults(), 0)
+	return checkWorktree(ctx, r, opt.withDefaults(), 0, nil)
 }
 
-func checkWorktree(ctx context.Context, r *repo.Repository, opt WorktreeOptions, depth int) (*WorktreeStatus, error) {
+// checkWorktree checks r. sub, when not nil, is the handle on r's work tree that
+// the caller already holds (opened beneath the parent's); it is closed here.
+func checkWorktree(ctx context.Context, r *repo.Repository, opt WorktreeOptions, depth int, sub *os.Root) (*WorktreeStatus, error) {
+	if sub != nil {
+		defer sub.Close()
+	}
 	if r.WorkTree == "" || r.Bare {
 		return nil, errors.New("gitproto: worktree: the repository has no work tree")
 	}
@@ -218,11 +236,14 @@ func checkWorktree(ctx context.Context, r *repo.Repository, opt WorktreeOptions,
 		return nil, err
 	}
 
-	root, err := os.OpenRoot(r.WorkTree)
-	if err != nil {
-		return nil, fmt.Errorf("gitproto: worktree: %w", err)
+	root := sub
+	if root == nil {
+		root, err = os.OpenRoot(r.WorkTree)
+		if err != nil {
+			return nil, fmt.Errorf("gitproto: worktree: %w", err)
+		}
+		defer root.Close()
 	}
-	defer root.Close()
 	c := &wtCheck{ctx: ctx, r: r, root: root, opt: opt, depth: depth, okDirs: map[string]bool{"": true}}
 	c.st.Head = head
 	if err := c.compare(want, have); err != nil {
@@ -293,6 +314,9 @@ func commitTree(ctx context.Context, s *odb.Store, id objects.ID, opt WorktreeOp
 	if err != nil {
 		return objects.ID{}, fmt.Errorf("gitproto: worktree: commit %s: %w", id, err)
 	}
+	if err := opt.charge("a commit", int64(len(data))); err != nil {
+		return objects.ID{}, err
+	}
 	if t != packfile.Commit {
 		return objects.ID{}, fmt.Errorf("gitproto: worktree: HEAD %s is a %s, not a commit", id, t)
 	}
@@ -333,6 +357,9 @@ func flattenTree(ctx context.Context, s *odb.Store, root objects.ID, opt Worktre
 			t, data, err := s.Read(ctx, id, readAll)
 			if err != nil {
 				return fmt.Errorf("gitproto: worktree: tree %s: %w", id, err)
+			}
+			if err := opt.charge("a tree", int64(len(data))); err != nil {
+				return err
 			}
 			if t != packfile.Tree {
 				return fmt.Errorf("gitproto: worktree: object %s is a %s, not a tree", id, t)
@@ -749,17 +776,21 @@ func (c *wtCheck) gitlink(p string, id objects.ID) error {
 	if c.depth >= c.opt.MaxGitlinkDepth {
 		return fmt.Errorf("gitproto: worktree: submodules nested deeper than %d", c.opt.MaxGitlinkDepth)
 	}
-	sub, err := c.openSubmodule(p)
+	if *c.opt.opened >= c.opt.MaxSubmodules {
+		return fmt.Errorf("gitproto: worktree: more than %d submodules (MaxSubmodules)", c.opt.MaxSubmodules)
+	}
+	*c.opt.opened++
+	sub, subRoot, err := c.openSubmodule(p)
 	if err != nil {
 		return err
 	}
 	defer sub.Close()
-	subOpt := c.opt
+	subOpt := c.opt // openSubmodule has set its confine
 	if ignore := c.opt.IgnoreUntracked; ignore != nil {
 		// the callback is documented to see paths relative to the top work tree
 		subOpt.IgnoreUntracked = func(rel string) bool { return ignore(p + "/" + rel) }
 	}
-	st, err := checkWorktree(c.ctx, sub, subOpt, c.depth+1)
+	st, err := checkWorktree(c.ctx, sub, subOpt, c.depth+1, subRoot)
 	if err != nil {
 		return fmt.Errorf("submodule %q: %w", p, err)
 	}
@@ -777,41 +808,59 @@ func (c *wtCheck) gitlink(p string, id objects.ID) error {
 }
 
 // openSubmodule opens the repository of the submodule at p with the caller's
-// options, confined to the top work tree. The path is opened by name, so it
-// must not pass through a link (a directory swapped for one is refused), and it
-// must still be the directory that was seen once the repository is open.
-func (c *wtCheck) openSubmodule(p string) (*repo.Repository, error) {
-	top, err := filepath.EvalSymlinks(c.r.WorkTree)
+// options, confined to the top work tree (whatever the nesting: git keeps the
+// git directory of a nested submodule under the top .git/modules). The path is
+// opened by name, so it must not pass through a link (a directory swapped for
+// one is refused). The work tree is held through a handle opened beneath the
+// parent's, which is checked to be the directory that was seen, and the path
+// must still name that directory once the repository is open. The caller owns
+// both results.
+func (c *wtCheck) openSubmodule(p string) (*repo.Repository, *os.Root, error) {
+	base, err := filepath.EvalSymlinks(c.r.WorkTree)
 	if err != nil {
-		return nil, fmt.Errorf("gitproto: worktree: %w", err)
+		return nil, nil, fmt.Errorf("gitproto: worktree: %w", err)
 	}
-	dir := filepath.Join(top, filepath.FromSlash(p))
+	if c.opt.confine == "" {
+		c.opt.confine = base // the top repository
+	}
+	dir := filepath.Join(base, filepath.FromSlash(p))
 	real, err := filepath.EvalSymlinks(dir)
 	if err != nil {
-		return nil, fmt.Errorf("gitproto: worktree: submodule %q: %w", p, err)
+		return nil, nil, fmt.Errorf("gitproto: worktree: submodule %q: %w", p, err)
 	}
 	if real != dir {
-		return nil, fmt.Errorf("gitproto: worktree: submodule %q is reached through a symbolic link", p)
+		return nil, nil, fmt.Errorf("gitproto: worktree: submodule %q is reached through a symbolic link", p)
 	}
 	seen, err := c.root.Lstat(p)
 	if err != nil {
-		return nil, fmt.Errorf("gitproto: worktree: %w", err)
+		return nil, nil, fmt.Errorf("gitproto: worktree: %w", err)
+	}
+	sroot, err := c.root.OpenRoot(p)
+	if err != nil {
+		return nil, nil, fmt.Errorf("gitproto: worktree: submodule %q: %w", p, err)
+	}
+	held, err := sroot.Stat(".")
+	if err != nil || !os.SameFile(seen, held) {
+		sroot.Close()
+		return nil, nil, fmt.Errorf("gitproto: worktree: submodule %q changed while it was opened", p)
 	}
 	o := c.opt.Repo
 	o.WorkTree = dir
-	o.Confine = top
+	o.Confine = c.opt.confine
 	o.CommonDir = ""
 	o.ObjectsDir = ""
 	sub, err := wtSeam.openRepo(filepath.Join(dir, ".git"), o)
 	if err != nil {
-		return nil, fmt.Errorf("gitproto: worktree: submodule %q: %w", p, err)
+		sroot.Close()
+		return nil, nil, fmt.Errorf("gitproto: worktree: submodule %q: %w", p, err)
 	}
 	now, err := os.Lstat(dir)
 	if err != nil || !os.SameFile(seen, now) {
 		sub.Close()
-		return nil, fmt.Errorf("gitproto: worktree: submodule %q changed while it was opened", p)
+		sroot.Close()
+		return nil, nil, fmt.Errorf("gitproto: worktree: submodule %q changed while it was opened", p)
 	}
-	return sub, nil
+	return sub, sroot, nil
 }
 
 // ---- untracked files ----

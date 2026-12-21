@@ -74,7 +74,7 @@ func TestWorktreeSymlinkTargetCountsAgainstTheTotal(t *testing.T) {
 	}
 	git(t, dir, "add", "-A")
 	git(t, dir, "commit", "-q", "-m", "c")
-	idx := fileSize(t, filepath.Join(dir, ".git", "index"))
+	idx := objectBytes(t, dir) + fileSize(t, filepath.Join(dir, ".git", "index"))
 	if _, err := wtCheck(t, dir, gitproto.WorktreeOptions{MaxTotalBytes: idx + int64(len("a-long-target"))}); err != nil {
 		t.Fatal(err)
 	}

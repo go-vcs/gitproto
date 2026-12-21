@@ -596,14 +596,18 @@ file unchanged whose bytes differ, and this check reports that file.
 
 A submodule is opened with the caller's `WorktreeOptions.Repo` (ownership,
 `Confine`, `NoHops`, `Limits`), set to the submodule's work tree and confined to
-the top work tree. Its `.git` must be a directory or a gitdir file that stays
-inside the top work tree, never a symbolic link; a directory reached through a
-symbolic link is refused, and so is a top repository whose git directory lies
-outside its work tree when it has submodules.
+the top work tree, at any nesting depth: git's layout of a submodule inside a
+submodule (its git directory under the top `.git/modules`) is supported. Its
+`.git` must be a directory or a gitdir file that stays inside the top work
+tree, never a symbolic link; a directory reached through a symbolic link is
+refused, and so is a top repository whose git directory lies outside its work
+tree when it has submodules. `MaxSubmodules` (default 4096) bounds the
+submodules opened in one call, nested ones included.
 
 `MaxTotalBytes` (default 4 GiB) bounds the bytes hashed or read in one call,
-shared by every submodule (the index bytes and symlink targets count too);
-the per-file `MaxFileBytes` alone does not bound the sum. A `ctx` deadline is
+shared by every submodule (the index bytes, symlink targets and every commit
+and tree read from an object store count too); the per-file `MaxFileBytes`
+alone does not bound the sum. A `ctx` deadline is
 still recommended: hashing a large tree takes time. Directory nesting in the
 untracked walk is capped at 256 levels (one open descriptor per level).
 `IgnoreUntracked` always receives paths relative to the top work tree, a

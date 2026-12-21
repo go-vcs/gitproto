@@ -200,7 +200,7 @@ func TestWorktreeIgnoreUntrackedSeesTopRelativePaths(t *testing.T) {
 
 func TestWorktreeTotalBytesBudget(t *testing.T) {
 	dir := wtRepo(t)
-	need := fileSize(t, filepath.Join(dir, ".git", "index")) + wtFilesBytes()
+	need := objectBytes(t, dir) + fileSize(t, filepath.Join(dir, ".git", "index")) + wtFilesBytes()
 	// the exact total is enough, one byte less is not
 	st, err := wtCheck(t, dir, gitproto.WorktreeOptions{MaxTotalBytes: need})
 	if err != nil || !st.Clean() {
@@ -209,7 +209,7 @@ func TestWorktreeTotalBytesBudget(t *testing.T) {
 	_, err = wtCheck(t, dir, gitproto.WorktreeOptions{MaxTotalBytes: need - 1})
 	wantErr(t, err, "MaxTotalBytes")
 	// the index counts: a total below its size is refused before any file
-	_, err = wtCheck(t, dir, gitproto.WorktreeOptions{MaxTotalBytes: 100})
+	_, err = wtCheck(t, dir, gitproto.WorktreeOptions{MaxTotalBytes: objectBytes(t, dir) + 100})
 	wantErr(t, err, "the index")
 }
 
@@ -235,8 +235,9 @@ func TestWorktreeTotalBytesIsSharedWithSubmodules(t *testing.T) {
 	dir := submoduleRepo(t)
 	// both repositories together: the top index, its files (and .gitmodules),
 	// the submodule index and its files
-	need := fileSize(t, filepath.Join(dir, ".git", "index")) +
+	need := objectBytes(t, dir) + fileSize(t, filepath.Join(dir, ".git", "index")) +
 		fileSize(t, filepath.Join(dir, ".gitmodules")) + wtFilesBytes() +
+		objectBytes(t, filepath.Join(dir, "mod")) +
 		fileSize(t, filepath.Join(dir, ".git", "modules", "mod", "index")) + wtFilesBytes()
 	st, err := wtCheck(t, dir, gitproto.WorktreeOptions{MaxTotalBytes: need})
 	if err != nil || !st.Clean() {

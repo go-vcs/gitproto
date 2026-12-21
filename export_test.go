@@ -80,9 +80,10 @@ func OpenSubmodule(r *repo.Repository, opt WorktreeOptions, p string) error {
 	}
 	defer root.Close()
 	c := &wtCheck{r: r, root: root, opt: opt.withDefaults()}
-	sub, err := c.openSubmodule(p)
+	sub, sroot, err := c.openSubmodule(p)
 	if err == nil {
 		sub.Close()
+		sroot.Close()
 	}
 	return err
 }
@@ -96,9 +97,10 @@ func OpenSubmoduleOfMissingTop(rootDir, missing string, p string) error {
 	}
 	defer root.Close()
 	c := &wtCheck{r: &repo.Repository{WorkTree: missing}, root: root, opt: WorktreeOptions{}.withDefaults()}
-	sub, err := c.openSubmodule(p)
+	sub, sroot, err := c.openSubmodule(p)
 	if err == nil {
 		sub.Close()
+		sroot.Close()
 	}
 	return err
 }
