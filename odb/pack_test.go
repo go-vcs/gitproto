@@ -252,16 +252,9 @@ func TestTakeShared(t *testing.T) {
 		}
 	}
 	// a call that names no shared budget is not bounded by one
-	func() {
-		defer func() {
-			if r := recover(); r != nil {
-				t.Errorf("no shared budget: panic %v", r)
-			}
-		}()
-		if err := (&budget{}).takeShared(math.MaxUint64); err != nil {
-			t.Errorf("no shared budget: %v", err)
-		}
-	}()
+	if err := (&budget{}).takeShared(math.MaxUint64); err != nil {
+		t.Errorf("no shared budget: %v", err)
+	}
 }
 
 func TestCraftedCycles(t *testing.T) {

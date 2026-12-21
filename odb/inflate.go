@@ -37,13 +37,12 @@ const LinkWork = 64
 
 // takeShared charges n bytes to what the caller has left, if it said.
 func (b *budget) takeShared(n uint64) error {
-	if b.shared == nil {
-		return nil
+	if b.shared != nil {
+		if n > uint64(math.MaxInt64) || int64(n) > *b.shared {
+			return limitf("the caller has %d bytes of delta work left", *b.shared)
+		}
+		*b.shared -= int64(n)
 	}
-	if n > uint64(math.MaxInt64) || int64(n) > *b.shared {
-		return limitf("the caller has %d bytes of delta work left", *b.shared)
-	}
-	*b.shared -= int64(n)
 	return nil
 }
 
