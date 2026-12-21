@@ -1,0 +1,72 @@
+// SPDX-License-Identifier: BSD-3-Clause
+
+package gitproto
+
+import (
+	"io"
+	"io/fs"
+	"os"
+	"testing"
+
+	"github.com/go-vcs/gitproto/objects"
+)
+
+// The setters below replace one call of the work-tree check by a test, and put
+// the real one back when the test ends. A test that uses one must not run in
+// parallel with another that reads the same call.
+
+func SeamDecodeTree(t *testing.T, f func([]byte) (*objects.TreeObject, error)) {
+	t.Helper()
+	old := wtSeam.decodeTree
+	wtSeam.decodeTree = f
+	t.Cleanup(func() { wtSeam.decodeTree = old })
+}
+
+func SeamLstat(t *testing.T, f func(*os.Root, string) (fs.FileInfo, error)) {
+	t.Helper()
+	old := wtSeam.lstat
+	wtSeam.lstat = f
+	t.Cleanup(func() { wtSeam.lstat = old })
+}
+
+func SeamReadlink(t *testing.T, f func(*os.Root, string) (string, error)) {
+	t.Helper()
+	old := wtSeam.readlink
+	wtSeam.readlink = f
+	t.Cleanup(func() { wtSeam.readlink = old })
+}
+
+func SeamComputeHash(t *testing.T, f func(objects.Algo, objects.Type, []byte) (objects.ID, error)) {
+	t.Helper()
+	old := wtSeam.computeHash
+	wtSeam.computeHash = f
+	t.Cleanup(func() { wtSeam.computeHash = old })
+}
+
+func SeamStatFile(t *testing.T, f func(*os.File) (fs.FileInfo, error)) {
+	t.Helper()
+	old := wtSeam.statFile
+	wtSeam.statFile = f
+	t.Cleanup(func() { wtSeam.statFile = old })
+}
+
+func SeamNewHasher(t *testing.T, f func(objects.Algo, objects.Type, int64) (*objects.Hasher, error)) {
+	t.Helper()
+	old := wtSeam.newHasher
+	wtSeam.newHasher = f
+	t.Cleanup(func() { wtSeam.newHasher = old })
+}
+
+func SeamBody(t *testing.T, f func(io.Reader) io.Reader) {
+	t.Helper()
+	old := wtSeam.body
+	wtSeam.body = f
+	t.Cleanup(func() { wtSeam.body = old })
+}
+
+func SeamReadNames(t *testing.T, f func(*os.File, int) ([]string, error)) {
+	t.Helper()
+	old := wtSeam.readNames
+	wtSeam.readNames = f
+	t.Cleanup(func() { wtSeam.readNames = old })
+}

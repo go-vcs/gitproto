@@ -317,7 +317,7 @@ func flattenTree(ctx context.Context, s *odb.Store, root objects.ID, opt Worktre
 			if _, err := packfile.ParseObject(t, data); err != nil {
 				return fmt.Errorf("gitproto: worktree: tree %s: %w", id, err)
 			}
-			tr, err := objects.DecodeTree(data)
+			tr, err := wtSeam.decodeTree(data)
 			if err != nil {
 				return fmt.Errorf("gitproto: worktree: tree %s: %w", id, err)
 			}
@@ -520,6 +520,29 @@ func (c *wtCheck) compare(want map[string]wtEntry, have []index.Entry) error {
 	return nil
 }
 
+// wtSeam holds the calls a test replaces to make an I/O error happen where a
+// real file system produces one only by a race or a hardware fault. Production
+// code never changes it.
+var wtSeam = struct {
+	decodeTree  func([]byte) (*objects.TreeObject, error)
+	lstat       func(*os.Root, string) (fs.FileInfo, error)
+	readlink    func(*os.Root, string) (string, error)
+	computeHash func(objects.Algo, objects.Type, []byte) (objects.ID, error)
+	statFile    func(*os.File) (fs.FileInfo, error)
+	newHasher   func(objects.Algo, objects.Type, int64) (*objects.Hasher, error)
+	body        func(io.Reader) io.Reader
+	readNames   func(*os.File, int) ([]string, error)
+}{
+	decodeTree:  objects.DecodeTree,
+	lstat:       func(r *os.Root, p string) (fs.FileInfo, error) { return r.Lstat(p) },
+	readlink:    func(r *os.Root, p string) (string, error) { return r.Readlink(p) },
+	computeHash: objects.ComputeHash,
+	statFile:    func(f *os.File) (fs.FileInfo, error) { return f.Stat() },
+	newHasher:   objects.NewHasher,
+	body:        func(r io.Reader) io.Reader { return r },
+	readNames:   func(f *os.File, n int) ([]string, error) { return f.Readdirnames(n) },
+}
+
 // parentsOK reports whether every parent directory of p is a real directory:
 // not a symlink, which would make a read "of p" a read of its target.
 func (c *wtCheck) parentsOK(p string) (bool, error) {
@@ -531,7 +554,7 @@ func (c *wtCheck) parentsOK(p string) (bool, error) {
 		if c.okDirs[dir] {
 			continue
 		}
-		fi, err := c.root.Lstat(dir)
+		fi, err := wtSeam.lstat(c.root, dir)
 		if err != nil {
 			if errors.Is(err, fs.ErrNotExist) {
 				return false, nil
@@ -576,14 +599,14 @@ func (c *wtCheck) disk(p string, mode objects.Mode, id objects.ID) error {
 			c.add(p, DiffType, "a symlink where a file is tracked")
 			return nil
 		}
-		target, err := c.root.Readlink(p)
+		target, err := wtSeam.readlink(c.root, p)
 		if err != nil {
 			return fmt.Errorf("gitproto: worktree: %w", err)
 		}
 		if int64(len(target)) > c.opt.MaxFileBytes {
 			return fmt.Errorf("gitproto: worktree: symlink %q target over %d bytes", p, c.opt.MaxFileBytes)
 		}
-		got, err := objects.ComputeHash(objects.SHA1, packfile.Blob, []byte(target))
+		got, err := wtSeam.computeHash(objects.SHA1, packfile.Blob, []byte(target))
 		if err != nil {
 			return err
 		}
@@ -621,7 +644,7 @@ func (c *wtCheck) hashFile(p string, lst fs.FileInfo) (objects.ID, error) {
 		return objects.ID{}, fmt.Errorf("gitproto: worktree: %w", err)
 	}
 	defer f.Close()
-	fi, err := f.Stat()
+	fi, err := wtSeam.statFile(f)
 	if err != nil {
 		return objects.ID{}, fmt.Errorf("gitproto: worktree: %w", err)
 	}
@@ -632,11 +655,11 @@ func (c *wtCheck) hashFile(p string, lst fs.FileInfo) (objects.ID, error) {
 	if size > c.opt.MaxFileBytes {
 		return objects.ID{}, fmt.Errorf("gitproto: worktree: %q is %d bytes, over %d", p, size, c.opt.MaxFileBytes)
 	}
-	h, err := objects.NewHasher(objects.SHA1, packfile.Blob, size)
+	h, err := wtSeam.newHasher(objects.SHA1, packfile.Blob, size)
 	if err != nil {
 		return objects.ID{}, err
 	}
-	n, err := io.Copy(h, io.LimitReader(&ctxReader{c.ctx, f}, size+1))
+	n, err := io.Copy(h, io.LimitReader(&ctxReader{c.ctx, wtSeam.body(f)}, size+1))
 	if err != nil {
 		return objects.ID{}, fmt.Errorf("gitproto: worktree: %q: %w", p, err)
 	}
@@ -667,7 +690,7 @@ func (c *wtCheck) gitlink(p string, id objects.ID) error {
 	if err != nil {
 		return fmt.Errorf("gitproto: worktree: %w", err)
 	}
-	names, err := f.Readdirnames(2)
+	names, err := wtSeam.readNames(f, 2)
 	f.Close()
 	if err != nil && err != io.EOF {
 		return fmt.Errorf("gitproto: worktree: %w", err)

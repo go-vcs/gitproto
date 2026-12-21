@@ -279,7 +279,17 @@ func TestWorktreeGitlinkGuards(t *testing.T) {
 			t.Fatal(err)
 		}
 		git(t, filepath.Join(dir, "sm"), "init", "-q", "-b", "main") // no commit: HEAD is unborn
-		_, err := wtCheck(t, dir, gitproto.WorktreeOptions{})
+		var err error
+		func() {
+			// A deleted guard leaves a nil status behind: say so, by an
+			// assertion, rather than by a crash.
+			defer func() {
+				if p := recover(); p != nil {
+					t.Fatalf("the failure of the submodule was not returned: panic %v", p)
+				}
+			}()
+			_, err = wtCheck(t, dir, gitproto.WorktreeOptions{})
+		}()
 		wantErr(t, err, `submodule "sm":`)
 		if !errors.Is(err, gitproto.ErrUnbornHead) {
 			t.Fatalf("the cause is lost: %v", err)
