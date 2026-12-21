@@ -600,13 +600,22 @@ func TestBase(t *testing.T) {
 		if e, err := s.Base(ctx, w); err == nil || e != nil {
 			t.Errorf("pack %d: the base of a whole object: %+v", i, e)
 		}
+		// a whole object is refused by its kind, even with a base offset that
+		// points at a real entry of its pack
+		forged := *w
+		forged.BaseOffset, forged.BaseID = off1, id1
+		if e, err := s.Base(ctx, &forged); err == nil || e != nil || !strings.Contains(err.Error(), "not stored as a delta") {
+			t.Errorf("pack %d: the base of a whole object with a base offset: %+v, %v", i, e, err)
+		}
 		// Base takes a reference of its own, and leaves e open
 		must(t, ofs.VerifyCRC(ctx))
 		must(t, ofs.Close())
 		must(t, b.VerifyCRC(ctx))
-		if _, err := s.Base(ctx, ofs); !errors.Is(err, ErrClosed) {
-			t.Errorf("pack %d: Base of a closed Entry: %v", i, err)
-		}
+		noPanic(t, "Base of a closed Entry", func() {
+			if e, err := s.Base(ctx, ofs); !errors.Is(err, ErrClosed) || e != nil {
+				t.Errorf("pack %d: Base of a closed Entry: %+v, %v", i, e, err)
+			}
+		})
 		gone, cancel := context.WithCancel(ctx)
 		cancel()
 		for _, e := range []*Entry{b, ref} {
@@ -633,9 +642,12 @@ func TestBase(t *testing.T) {
 		t.Errorf("a missing base: %v", err)
 	}
 	s.Close()
-	if _, err := s.Base(ctx, e); !errors.Is(err, ErrClosed) {
-		t.Errorf("Base after Close: %v", err)
-	}
+	// e is still open, so its pack is held: only the store's flag refuses
+	noPanic(t, "Base after Close", func() {
+		if b, err := s.Base(ctx, e); !errors.Is(err, ErrClosed) || b != nil {
+			t.Errorf("Base after Close: %+v, %v", b, err)
+		}
+	})
 }
 
 func FuzzRevIndex(f *testing.F) {
