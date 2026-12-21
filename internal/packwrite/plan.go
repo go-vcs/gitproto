@@ -73,6 +73,11 @@ func (p *Plan) Stats() Stats { return p.stats }
 // Len is the number of objects of the pack.
 func (p *Plan) Len() int { return len(p.recs) }
 
+// closeEntry is (*odb.Entry).Close. A test replaces it: closing a pack file the
+// store opened does not fail otherwise, so the error Close reports cannot be
+// produced from the outside.
+var closeEntry = (*odb.Entry).Close
+
 // Close releases the packs the plan holds open. It is safe to call twice, and
 // Write calls it.
 func (p *Plan) Close() error {
@@ -82,7 +87,7 @@ func (p *Plan) Close() error {
 		if e == nil {
 			continue
 		}
-		if err := e.Close(); err != nil && first == nil {
+		if err := closeEntry(e); err != nil && first == nil {
 			first = err
 		}
 		p.anchors[i] = nil

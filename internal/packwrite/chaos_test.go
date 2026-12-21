@@ -455,6 +455,9 @@ func TestCommitTime(t *testing.T) {
 		{"author only", "author A <a@e> 9 +0000\n\nm", 0},
 		// ParseInt answers the largest int64 with its error, not 0
 		{"out of range", "tree x\ncommitter A <a@e> 99999999999999999999 +0000\n", 0},
+		// the line ends at its newline: a '>' in the message is not the
+		// committer's
+		{"angle in message", "tree x\ncommitter A <a@e> 1700 +0000\n\nif a > 5 b\n", 1700},
 	} {
 		if got := commitTime([]byte(tc.body)); got != tc.want {
 			t.Errorf("%s: %d, want %d", tc.name, got, tc.want)
