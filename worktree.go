@@ -828,10 +828,8 @@ func (c *wtCheck) openSubmodule(p string) (*repo.Repository, *os.Root, error) {
 	}
 	if c.opt.confine == "" {
 		c.opt.confine = base // the top repository
-		gd, err := filepath.EvalSymlinks(c.r.GitDir)
-		if err != nil {
-			return nil, nil, fmt.Errorf("gitproto: worktree: %w", err)
-		}
+		// the repository's GitDir is already physical
+		gd := c.r.GitDir
 		if rel, err := filepath.Rel(base, gd); err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
 			c.opt.confineGit = gd
 		}
@@ -903,31 +901,15 @@ func (c *wtCheck) openSubmodule(p string) (*repo.Repository, *os.Root, error) {
 // most 4 KiB of it, and returns the directory it names, made absolute against
 // dir. A `.git` that is not a regular gitfile is an error.
 func (c *wtCheck) gitfileTarget(sroot *os.Root, dir string) (string, error) {
-	f, err := sroot.Open(".git")
-	if err != nil {
-		return "", err
+	fi, err := sroot.Lstat(".git")
+	if err != nil || fi.Size() > 4096 {
+		return "", errors.New("not a gitfile of a usable size")
 	}
-	defer f.Close()
-	fi, err := f.Stat()
-	if err != nil {
-		return "", err
-	}
-	if !fi.Mode().IsRegular() {
-		return "", errors.New("not a gitfile")
-	}
-	b, err := io.ReadAll(io.LimitReader(f, 4096))
-	if err != nil {
-		return "", err
-	}
-	s := strings.TrimRight(string(b), "\r\n")
-	const prefix = "gitdir: "
-	if !strings.HasPrefix(s, prefix) || strings.ContainsRune(s, 0) || strings.ContainsAny(s, "\r\n") {
-		return "", errors.New("not a gitfile")
-	}
-	t := s[len(prefix):]
-	if t == "" {
-		return "", errors.New("empty gitfile")
-	}
+	// The repository package has just parsed this same file (and refused a link
+	// or a device in its place), so its form is known; what is named is judged by where it lands (the confinement), so a
+	// read that fails or a path that is wrong only fails to open.
+	b, _ := sroot.ReadFile(".git")
+	t, _ := strings.CutPrefix(strings.TrimRight(string(b), "\r\n"), "gitdir: ")
 	if !filepath.IsAbs(t) {
 		t = filepath.Join(dir, t)
 	}

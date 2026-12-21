@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/go-vcs/gitproto"
@@ -112,5 +113,36 @@ func TestWorktreeSeparateGitDirRefusesAGitDirElsewhere(t *testing.T) {
 	_, err := wtCheck(t, wt, gitproto.WorktreeOptions{})
 	if !errors.Is(err, repo.ErrConfined) {
 		t.Fatalf("a git directory outside both the work tree and the git dir: %v", err)
+	}
+}
+
+// separateTop is a top repository with its git directory outside its work tree
+// and one submodule, "sub", whose gitfile names a directory of gd/modules.
+func separateTop(t *testing.T) (wt, gd string) {
+	t.Helper()
+	c := subRepo(t)
+	base := t.TempDir()
+	wt, gd = filepath.Join(base, "wt"), filepath.Join(base, "gd")
+	git(t, base, "init", "-q", "--separate-git-dir", gd, wt)
+	write(t, filepath.Join(wt, "f.txt"), "f")
+	git(t, wt, "add", "f.txt")
+	git(t, wt, "-c", "protocol.file.allow=always", "submodule", "add", "-q", c, "sub")
+	git(t, wt, "commit", "-qm", "top")
+	return wt, gd
+}
+
+// The gitfile read for the narrower confinement is bounded: one of an unusual
+// size is refused.
+func TestWorktreeSeparateGitDirRefusesALargeGitfile(t *testing.T) {
+	wt, _ := separateTop(t)
+	gitfile := filepath.Join(wt, "sub", ".git")
+	b, err := os.ReadFile(gitfile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, gitfile, string(b)+strings.Repeat("\n", 5000))
+	_, err = wtCheck(t, wt, gitproto.WorktreeOptions{})
+	if !errors.Is(err, repo.ErrConfined) {
+		t.Fatalf("a 5000 byte gitfile: %v", err)
 	}
 }
