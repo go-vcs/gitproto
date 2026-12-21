@@ -83,14 +83,25 @@ func TestWorktreeSymlinkTargetCountsAgainstTheTotal(t *testing.T) {
 
 func TestOpenSubmoduleRefusesWhatIsMissing(t *testing.T) {
 	dir := t.TempDir()
-	if err := gitproto.OpenSubmoduleOfMissingTop(dir, filepath.Join(dir, "gone"), "mod"); err == nil ||
-		!strings.Contains(err.Error(), "gitproto: worktree") {
-		t.Fatalf("missing top: %v", err)
+	// each refusal is the one of its own step: the cause is named and no later
+	// step ran
+	want := func(what string, err error, has, not string) {
+		t.Helper()
+		if err == nil || !strings.Contains(err.Error(), has) || strings.Contains(err.Error(), not) {
+			t.Fatalf("%s: %v (want %q, not %q)", what, err, has, not)
+		}
 	}
-	if err := gitproto.OpenSubmoduleOfMissingTop(dir, dir, "mod"); err == nil ||
-		!strings.Contains(err.Error(), `submodule "mod"`) {
-		t.Fatalf("missing submodule directory: %v", err)
+	want("missing top", gitproto.OpenSubmoduleOfMissingTop(dir, filepath.Join(dir, "gone"), "mod"),
+		"no such file", "submodule")
+	want("missing submodule directory", gitproto.OpenSubmoduleOfMissingTop(dir, dir, "mod"),
+		"no such file", "symbolic link")
+	// the directory exists by name but not under the root that was opened
+	other := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "mod"), 0o755); err != nil {
+		t.Fatal(err)
 	}
+	want("missing under the root", gitproto.OpenSubmoduleOfMissingTop(other, dir, "mod"),
+		"no such file", "submodule \"mod\":")
 }
 
 func TestWorktreeDirectoryDepthIsBounded(t *testing.T) {
