@@ -66,6 +66,52 @@ func TestWorktreeSymlinkTargetOverBound(t *testing.T) {
 	mustFail(t, dir, gitproto.WorktreeOptions{MaxFileBytes: 3}, `symlink "ln" target over 3 bytes`)
 }
 
+func TestWorktreeSymlinkTargetCountsAgainstTheTotal(t *testing.T) {
+	dir := t.TempDir()
+	git(t, dir, "init", "-q", "-b", "main")
+	if err := os.Symlink("a-long-target", filepath.Join(dir, "ln")); err != nil {
+		t.Fatal(err)
+	}
+	git(t, dir, "add", "-A")
+	git(t, dir, "commit", "-q", "-m", "c")
+	idx := fileSize(t, filepath.Join(dir, ".git", "index"))
+	if _, err := wtCheck(t, dir, gitproto.WorktreeOptions{MaxTotalBytes: idx + int64(len("a-long-target"))}); err != nil {
+		t.Fatal(err)
+	}
+	mustFail(t, dir, gitproto.WorktreeOptions{MaxTotalBytes: idx + int64(len("a-long-target")) - 1}, "a symlink target")
+}
+
+func TestOpenSubmoduleRefusesWhatIsMissing(t *testing.T) {
+	dir := t.TempDir()
+	if err := gitproto.OpenSubmoduleOfMissingTop(dir, filepath.Join(dir, "gone"), "mod"); err == nil ||
+		!strings.Contains(err.Error(), "gitproto: worktree") {
+		t.Fatalf("missing top: %v", err)
+	}
+	if err := gitproto.OpenSubmoduleOfMissingTop(dir, dir, "mod"); err == nil ||
+		!strings.Contains(err.Error(), `submodule "mod"`) {
+		t.Fatalf("missing submodule directory: %v", err)
+	}
+}
+
+func TestWorktreeDirectoryDepthIsBounded(t *testing.T) {
+	nest := func(n int) string {
+		dir := wtRepo(t)
+		p := dir
+		for i := 0; i < n; i++ {
+			p = filepath.Join(p, "d")
+		}
+		if err := os.MkdirAll(p, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+	opt := gitproto.WorktreeOptions{}
+	if _, err := wtCheck(t, nest(256), opt); err != nil {
+		t.Fatalf("256 levels: %v", err)
+	}
+	mustFail(t, nest(257), opt, "nested deeper than 256")
+}
+
 func TestWorktreeSubmoduleUnreadable(t *testing.T) {
 	dir := submoduleRepo(t)
 	denied(t, filepath.Join(dir, "mod"), 0)

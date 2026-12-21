@@ -32,7 +32,7 @@ func TestHashFileRefusesWhatIsNotTheLstatedFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer root.Close()
-	c := &wtCheck{ctx: context.Background(), root: root, opt: WorktreeOptions{MaxFileBytes: 1 << 20}}
+	c := &wtCheck{ctx: context.Background(), root: root, opt: WorktreeOptions{MaxFileBytes: 1 << 20}.withDefaults()}
 	lst := func(n string) os.FileInfo {
 		fi, err := root.Lstat(n)
 		if err != nil {

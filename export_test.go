@@ -87,6 +87,22 @@ func OpenSubmodule(r *repo.Repository, opt WorktreeOptions, p string) error {
 	return err
 }
 
+// OpenSubmoduleOfMissingTop calls openSubmodule for a repository whose work
+// tree does not exist (rootDir stands for the root that was opened earlier).
+func OpenSubmoduleOfMissingTop(rootDir, missing string, p string) error {
+	root, err := os.OpenRoot(rootDir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	c := &wtCheck{r: &repo.Repository{WorkTree: missing}, root: root, opt: WorktreeOptions{}.withDefaults()}
+	sub, err := c.openSubmodule(p)
+	if err == nil {
+		sub.Close()
+	}
+	return err
+}
+
 func SeamReadNames(t *testing.T, f func(*os.File, int) ([]string, error)) {
 	t.Helper()
 	old := wtSeam.readNames
