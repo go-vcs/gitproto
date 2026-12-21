@@ -88,10 +88,10 @@ func (g *GitRepo) nativePackBlocked() bool {
 	if g.NoNativePack {
 		return true
 	}
-	od, err := g.objectsDir()
-	if err != nil {
-		return true
-	}
+	// A directory that is not a git one gives no od: the paths below are then
+	// relative and name nothing, and storeHolder.get cannot open a store there
+	// (nil, so git decides and refuses).
+	od, _ := g.objectsDir()
 	common := filepath.Dir(od)
 	for _, p := range []string{
 		filepath.Join(od, "info", "alternates"),
