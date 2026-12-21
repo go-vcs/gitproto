@@ -90,6 +90,9 @@ func TestWorktreeGuardMessages(t *testing.T) {
 // The work tree directory may vanish between opening the repository and
 // reading it; that is an error, not an empty tree.
 func TestWorktreeWorkTreeVanishes(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("windows refuses to remove a directory that the open repository holds")
+	}
 	dir := emptyHead(t)
 	wt := filepath.Join(t.TempDir(), "wt")
 	if err := os.Mkdir(wt, 0o755); err != nil {
