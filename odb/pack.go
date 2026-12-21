@@ -287,11 +287,23 @@ func (s *Store) readPacked(ctx context.Context, l *lease, p *pack, off int64, ma
 	var t packfile.Type
 	var cur []byte
 	if c.baseLoose {
+		// Charged once the base is there: without it, read starts again.
 		t, cur, err = s.readLooseBase(ctx, c.baseID, b)
 		if err != nil {
 			return 0, nil, err
 		}
+		if err := b.takeShared(uint64(len(cur))); err != nil {
+			return 0, nil, err
+		}
+		if err := b.takeChain(c); err != nil {
+			return 0, nil, err
+		}
 	} else {
+		if len(c.steps) > 1 { // an object stored whole costs no delta work
+			if err := b.takeChain(c); err != nil {
+				return 0, nil, err
+			}
+		}
 		base := c.steps[len(c.steps)-1]
 		deltas = c.steps[:len(c.steps)-1]
 		t = packfile.Type(base.h.kind)
@@ -322,6 +334,9 @@ func (s *Store) readPacked(ctx context.Context, l *lease, p *pack, off int64, ma
 			return 0, nil, err
 		}
 		if err := b.takeWork(uint64(len(cur))); err != nil {
+			return 0, nil, err
+		}
+		if err := b.takeShared(uint64(len(cur))); err != nil {
 			return 0, nil, err
 		}
 	}

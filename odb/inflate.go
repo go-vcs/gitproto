@@ -23,7 +23,44 @@ import (
 // bytes materialised by applying deltas (the size of each intermediate result),
 // which grows with depth x size on an ordinary chain and bounds the copying a
 // hostile chain of tiny deltas over one big base can make a call do.
-type budget struct{ left, work int64 }
+//
+// shared, when it is not nil, is what the caller of ReadWithin has left for the
+// delta chains of several calls.
+type budget struct {
+	left, work int64
+	shared     *int64
+}
+
+// LinkWork is what a link of a delta chain counts for in ReadWithin, on top of
+// its bytes: finding the entry and reading its header.
+const LinkWork = 64
+
+// takeShared charges n bytes to what the caller has left, if it said.
+func (b *budget) takeShared(n uint64) error {
+	if b.shared != nil {
+		if n > uint64(math.MaxInt64) || int64(n) > *b.shared {
+			return limitf("the caller has %d bytes of delta work left", *b.shared)
+		}
+		*b.shared -= int64(n)
+	}
+	return nil
+}
+
+// takeChain charges the stored side of a chain, known from its headers: the
+// size of every entry, and LinkWork for each delta.
+func (b *budget) takeChain(c chain) error {
+	for _, st := range c.steps {
+		if err := b.takeShared(st.h.size); err != nil {
+			return err
+		}
+		if st.h.kind == kindOfsDelta || st.h.kind == kindRefDelta {
+			if err := b.takeShared(LinkWork); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
 
 func (b *budget) take(n uint64) error {
 	if n > uint64(math.MaxInt64) || int64(n) > b.left {

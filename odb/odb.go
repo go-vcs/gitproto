@@ -828,11 +828,25 @@ func (s *Store) lookupType(ctx context.Context, l *lease, id packfile.ID) (packf
 // objects/pack before it answers, so packs installed after Open (by a gc, a
 // push) are found.
 func (s *Store) Read(ctx context.Context, id packfile.ID, max int) (packfile.Type, []byte, error) {
-	t, d, err := s.read(ctx, id, max)
+	return s.ReadWithin(ctx, id, max, nil)
+}
+
+// ReadWithin is Read for a caller that bounds the delta work of several calls
+// together. *work is what is left of it. An object that is stored as a delta is
+// charged, along its chain, the size of every delta, of every result and of the
+// object the chain ends at, and LinkWork for each delta; any other is free. A
+// call that needs more than is left fails with packfile.ErrLimit, and a call that
+// fails, for that or any other reason, keeps what it had charged. The charge is
+// for the chain this call goes through, which a pack installed since the object
+// was located can change. A nil work is no bound but the store's own limits,
+// which apply to each call in every case. Calls must not share work at the same
+// time.
+func (s *Store) ReadWithin(ctx context.Context, id packfile.ID, max int, work *int64) (packfile.Type, []byte, error) {
+	t, d, err := s.read(ctx, id, max, work)
 	return t, d, s.mapClosed(err)
 }
 
-func (s *Store) read(ctx context.Context, id packfile.ID, max int) (packfile.Type, []byte, error) {
+func (s *Store) read(ctx context.Context, id packfile.ID, max int, work *int64) (packfile.Type, []byte, error) {
 	if max < 0 {
 		return 0, nil, errors.New("odb: negative max")
 	}
@@ -844,25 +858,25 @@ func (s *Store) read(ctx context.Context, id packfile.ID, max int) (packfile.Typ
 	}
 	l := &lease{}
 	defer l.release()
-	t, d, ok, err := s.lookupRead(ctx, l, id, max)
+	t, d, ok, err := s.lookupRead(ctx, l, id, max, work)
 	if ok || !retry(err) {
 		return t, d, err
 	}
 	if err := s.missRescan(ctx); err != nil {
 		return 0, nil, err
 	}
-	t, d, ok, err = s.lookupRead(ctx, l, id, max)
+	t, d, ok, err = s.lookupRead(ctx, l, id, max, work)
 	if err != nil || ok {
 		return t, d, err
 	}
 	return 0, nil, wrapf(packfile.ErrNotFound, "%s", id)
 }
 
-func (s *Store) lookupRead(ctx context.Context, l *lease, id packfile.ID, max int) (packfile.Type, []byte, bool, error) {
+func (s *Store) lookupRead(ctx context.Context, l *lease, id packfile.ID, max int, work *int64) (packfile.Type, []byte, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, nil, false, err
 	}
-	b := &budget{left: s.lim.MaxInflateBytes, work: s.lim.MaxDeltaWork}
+	b := &budget{left: s.lim.MaxInflateBytes, work: s.lim.MaxDeltaWork, shared: work}
 	if p, off, ok := s.findPacked(l, id); ok {
 		t, d, err := s.readPacked(ctx, l, p, off, max, b)
 		if err != nil {
