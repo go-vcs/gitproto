@@ -150,6 +150,9 @@ type Request struct {
 	// and the object at the end of its chain. Used with IncludeTag.
 	TagRefs func(yield func(tag, peeled packfile.ID) bool)
 	Limits  Limits
+
+	// parseHaveTree is a test seam, see Plan.parseHaveTree.
+	parseHaveTree func(packfile.Type, []byte) ([]packfile.Link, error)
 }
 
 // Stats describes a plan; Bytes is set once Write has finished.

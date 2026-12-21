@@ -118,10 +118,8 @@ func TestPlanCloseReportsTheFirstError(t *testing.T) {
 		t.Fatalf("%d anchors, want 2", len(p.anchors))
 	}
 	firstPack := p.anchors[0].Pack
-	saved := closeEntry
-	t.Cleanup(func() { closeEntry = saved })
 	var closed []string
-	closeEntry = func(e *odb.Entry) error {
+	p.closeEntry = func(e *odb.Entry) error {
 		closed = append(closed, e.Pack)
 		return fmt.Errorf("closing %s failed", e.Pack)
 	}
@@ -298,8 +296,7 @@ func TestHaveTreeThatDoesNotParseMarksNothing(t *testing.T) {
 		t.Fatalf("control: blob X is in the plan although the client's tree names it")
 	}
 
-	t.Cleanup(func() { parseHaveTree = packfile.ParseObject })
-	parseHaveTree = func(ty packfile.Type, data []byte) ([]packfile.Link, error) {
+	req.parseHaveTree = func(ty packfile.Type, data []byte) ([]packfile.Link, error) {
 		links, _ := packfile.ParseObject(ty, data)
 		return links, errors.New("truncated entry")
 	}
