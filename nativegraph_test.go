@@ -41,6 +41,16 @@ func TestNativePackCommitGraph(t *testing.T) {
 			t.Errorf("%s: with the graph the pack differs (%d bytes, %d without)", name, len(got), len(want))
 		}
 	}
+	// core.commitGraph=false: git does not read the graph, and neither does the
+	// native writer; the pack is the same (TestCommitGraphDisabled checks the switch).
+	git(t, f.Bare, "config", "core.commitGraph", "false")
+	for name, req := range reqs {
+		want := write(req, true)
+		if got := write(req, false); !bytes.Equal(got, want) {
+			t.Errorf("%s: with core.commitGraph=false the pack differs", name)
+		}
+	}
+	git(t, f.Bare, "config", "--unset", "core.commitGraph")
 	// The graph is damaged: the trailer no longer matches.
 	orig, err := os.ReadFile(graph)
 	if err != nil {

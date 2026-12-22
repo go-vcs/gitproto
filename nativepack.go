@@ -214,7 +214,7 @@ func (g *GitRepo) packNative(ctx context.Context, req PackRequest, w io.Writer) 
 	// A plan looks an object up once per object: look at each pack file at most
 	// once in nativePackRecheck, not at every lookup (see odb.WithPackRecheck).
 	ctx = odb.WithPackRecheck(ctx, nativePackRecheck)
-	if !g.NoCommitGraph {
+	if !g.NoCommitGraph && !g.commitGraphDisabled() {
 		od, _ := g.objectsDir()
 		if cg := g.nativeStore().graph.get(od); cg != nil {
 			rq.CommitInfo = commitInfo(cg)

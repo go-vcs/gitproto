@@ -368,6 +368,19 @@ func TestLayerRefusals(t *testing.T) {
 	refuses(t, "base list too long", withBase(append(bytes.Clone(bases[0]), 7)), bases, "base list of")
 	refuses(t, "no base list", build(synth(two, none, nil), 1), bases, "base list of")
 	refuses(t, "base is another", withBase(bytes.Repeat([]byte{8}, hashLen)), bases, "not the chain's")
+
+	// Documentation/technical/commit-graph.adoc ("File Layout", git v2.56.1):
+	// a layer holds the hashes of ALL the layers below it, lowest first.
+	b0, b1 := bytes.Repeat([]byte{7}, hashLen), bytes.Repeat([]byte{9}, hashLen)
+	two2 := [][]byte{b0, b1}
+	layer3 := func(list []byte) []byte {
+		return build(append(synth(two, none, nil), chunk{chunkBASE, list}), 2)
+	}
+	if _, _, err := parseLayer(layer3(append(bytes.Clone(b0), b1...)), two2); err != nil {
+		t.Fatalf("a layer with two bases in order: %v", err)
+	}
+	refuses(t, "bases in the wrong order", layer3(append(bytes.Clone(b1), b0...)), two2, "not the chain's")
+	refuses(t, "only the nearest base listed", layer3(b1), two2, "base list of")
 }
 
 func chainOf(t *testing.T, obj string) (path string, names []string) {

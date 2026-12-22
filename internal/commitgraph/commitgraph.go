@@ -3,13 +3,16 @@
 // the commit.
 //
 // The format is gitformat-commit-graph(5) (git v2.56.1,
-// Documentation/gitformat-commit-graph.txt): a header, a chunk table, the
+// Documentation/gitformat-commit-graph.adoc): a header, a chunk table, the
 // chunks OIDF (fanout), OIDL (sorted ids), CDAT (tree, two parents, generation
 // and date), EDGE (the parents past the second, optional) and BASE (the ids of
 // the lower layers of a split chain), and a SHA-1 trailer of everything before.
 // A split chain is objects/info/commit-graphs/commit-graph-chain, one graph id
 // per line, lowest layer first; a parent position counts the commits of the
-// lower layers first.
+// lower layers first (Documentation/technical/commit-graph.adoc, "Commit-Graphs
+// Chains / File Layout", git v2.56.1). Each layer above the first lists the ids
+// of all the layers below it, in order, in its BASE chunk; Open checks that list
+// against the chain file.
 //
 // A graph is an index of what the object store holds, never an authority over
 // it: Open checks the whole file once (the trailer, the chunk table, the fanout,

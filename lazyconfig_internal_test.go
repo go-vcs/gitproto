@@ -89,6 +89,47 @@ func TestScanConfigRefusesAnUnparsableFile(t *testing.T) {
 	wantRefused(t, scanConfig(p), nil)
 }
 
+// core.commitGraph=false in the repository's config turns the commit-graph off
+// (git does not read it then); the last value wins, across config and
+// config.worktree; fetch.writeCommitGraph does not matter; a value that is not a
+// boolean turns it off, never on.
+func TestCommitGraphDisabled(t *testing.T) {
+	cases := []struct {
+		name, cfg, wt string
+		want          bool
+	}{
+		{"unset", "[core]\n\tbare = true\n", "", false},
+		{"false", "[core]\n\tcommitGraph = false\n", "", true},
+		{"no", "[core]\n\tCOMMITGRAPH = No\n", "", true},
+		{"zero", "[core]\n\tcommitgraph = 0\n", "", true},
+		{"true", "[core]\n\tcommitGraph = true\n", "", false},
+		{"bare name is true", "[core]\n\tcommitGraph\n", "", false},
+		{"last wins, on", "[core]\n\tcommitGraph = false\n\tcommitGraph = true\n", "", false},
+		{"last wins, off", "[core]\n\tcommitGraph = true\n\tcommitGraph = off\n", "", true},
+		{"worktree turns it off", "[core]\n\tcommitGraph = true\n", "[core]\n\tcommitGraph = false\n", true},
+		{"worktree turns it on", "[core]\n\tcommitGraph = false\n", "[core]\n\tcommitGraph = true\n", false},
+		{"not a boolean", "[core]\n\tcommitGraph = maybe\n", "", true},
+		{"fetch.writeCommitGraph is not read", "[fetch]\n\twriteCommitGraph = false\n", "", false},
+		{"another section", "[gc]\n\tcommitGraph = false\n", "", false},
+	}
+	for _, c := range cases {
+		dir := t.TempDir()
+		writeCfg(t, dir, c.cfg)
+		if c.wt != "" {
+			if err := os.WriteFile(filepath.Join(dir, "config.worktree"), []byte(c.wt), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got := (&GitRepo{Dir: dir}).commitGraphDisabled(); got != c.want {
+			t.Errorf("%s: commitGraphDisabled = %v, want %v", c.name, got, c.want)
+		}
+	}
+	// No config at all: the graph stays on.
+	if (&GitRepo{Dir: t.TempDir()}).commitGraphDisabled() {
+		t.Error("no config: commitGraphDisabled = true, want false")
+	}
+}
+
 // run refuses before it starts git, and says so by assertion.
 func TestRunReturnsTheConfigRefusal(t *testing.T) {
 	dir := t.TempDir()
