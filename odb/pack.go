@@ -287,7 +287,10 @@ func (s *Store) inflateAt(ctx context.Context, st step, bound uint64, b *budget)
 // readPacked reconstructs the object at (p, off).
 func (s *Store) readPacked(ctx context.Context, l *lease, p *pack, off int64, max int, b *budget) (packfile.Type, []byte, error) {
 	if s.dcache != nil {
-		if t, d, ok := s.dcache.get(p, off); ok && len(d) <= max {
+		if t, d, ok := s.dcache.get(p, off); ok {
+			if len(d) > max {
+				return 0, nil, limitf("object at %d is %d bytes, the limit is %d", off, len(d), max)
+			}
 			if err := b.takeShared(uint64(len(d))); err != nil {
 				return 0, nil, err
 			}
@@ -332,9 +335,6 @@ func (s *Store) readPacked(ctx context.Context, l *lease, p *pack, off int64, ma
 			return 0, nil, err
 		}
 	}
-	if left == 0 && len(deltas) > 0 { // the object itself was cached
-		return t, append([]byte(nil), cur...), nil
-	}
 	if left >= 0 {
 		deltas = deltas[:left]
 	}
@@ -376,8 +376,9 @@ func (s *Store) readPacked(ctx context.Context, l *lease, p *pack, off int64, ma
 // link, else the inflated base (which it then caches).
 func (s *Store) baseFromCache(ctx context.Context, base step, deltas []step, max int, bound uint64, b *budget) ([]byte, int, error) {
 	if s.dcache != nil {
-		for i := range deltas {
-			if _, d, ok := s.dcache.get(deltas[i].p, deltas[i].off); ok && (i > 0 || len(d) <= max) {
+		// deltas[0] is the object itself, which readPacked asked the cache for.
+		for i := 1; i < len(deltas); i++ {
+			if _, d, ok := s.dcache.get(deltas[i].p, deltas[i].off); ok {
 				return d, i, nil
 			}
 		}
