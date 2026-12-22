@@ -126,7 +126,7 @@ func refuses(t *testing.T, name string, data []byte, bases [][]byte, want string
 	t.Helper()
 	defer func() {
 		if r := recover(); r != nil {
-			t.Errorf("%s: panic: %v", name, r)
+			t.Errorf("%s: crashed instead of refusing: %v", name, r)
 		}
 	}()
 	_, _, err := parseLayer(data, bases)
@@ -143,8 +143,8 @@ func openSafe(t *testing.T, obj string, max int64) (g *Graph, err error) {
 	t.Helper()
 	defer func() {
 		if r := recover(); r != nil {
-			t.Errorf("Open panicked: %v", r)
-			err = errors.New("panic")
+			t.Errorf("Open crashed instead of refusing: %v", r)
+			err = errors.New("crashed")
 		}
 	}()
 	return Open(obj, max)
@@ -207,7 +207,7 @@ func TestLookupUnknown(t *testing.T) {
 	func() {
 		defer func() {
 			if r := recover(); r != nil {
-				t.Errorf("Lookup of an unknown id panicked: %v", r)
+				t.Errorf("Lookup of an unknown id crashed instead of answering false: %v", r)
 			}
 		}()
 		for _, id := range []packfile.ID{{}, {1}, {0xff, 0xff}} {
