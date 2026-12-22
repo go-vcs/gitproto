@@ -33,6 +33,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"math"
 	"os"
 	"path/filepath"
@@ -186,6 +187,13 @@ func openChain(dir string, chain []byte, maxBytes int64) (*Graph, error) {
 	return g, nil
 }
 
+// Seams for the two steps a test cannot otherwise reach: a path that changes
+// between the stat and the open, and a stat of an open file that fails.
+var (
+	precheck   = nonblock.NotRegular
+	statOpened = func(f *os.File) (fs.FileInfo, error) { return f.Stat() }
+)
+
 // readLimited reads a regular file of at most max bytes.
 //
 // The open never blocks: a FIFO planted where the graph is expected would
@@ -193,21 +201,23 @@ func openChain(dir string, chain []byte, maxBytes int64) (*Graph, error) {
 // platforms without O_NONBLOCK the path is stat'ed first and a file that is not
 // regular is refused unopened (internal/nonblock, as gitrepo.go's openRegular).
 func readLimited(path string, max int64) ([]byte, error) {
-	if _, bad, err := nonblock.NotRegular(path); err != nil {
-		return nil, err
-	} else if bad {
-		return nil, invalid("%s is not a regular file", path)
+	// A path that cannot be stat'ed is left to the open below, which reports the
+	// same error (a missing graph stays fs.ErrNotExist).
+	if _, bad, _ := precheck(path); bad {
+		return nil, invalid("%s is not a regular file (refused unopened)", path)
 	}
 	f, err := os.OpenFile(path, os.O_RDONLY|nonblock.Flag, 0)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-	// A failed stat (the file is open: it does not fail) and a file that is not
-	// regular are one refusal. A negative max reads nothing and so is refused by
-	// the size test below.
-	if st, err := f.Stat(); err != nil || !nonblock.IsRegular(st) {
-		return nil, invalid("%s is not a regular file", path)
+	// What was opened may not be what was stat'ed: decide on the handle.
+	st, err := statOpened(f)
+	if err != nil {
+		return nil, invalid("%s: cannot stat the opened file: %v", path, err)
+	}
+	if !nonblock.IsRegular(st) {
+		return nil, invalid("%s is not a regular file (after open)", path)
 	}
 	// max+1 lets one byte past the bound show; at MaxInt64 it would wrap.
 	lim := max
