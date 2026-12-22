@@ -81,6 +81,24 @@ func TestReadLentSharesTheCacheAndNeverWritesIt(t *testing.T) {
 	}
 }
 
+// The first lent read of a cold object, the one that decodes it and puts it in
+// the cache, lends the cache's bytes too: the next lent read is the same memory.
+func TestReadLentOfAColdObjectLendsTheCachedBytes(t *testing.T) {
+	s, ids, want := chainStore(t, Limits{ReadCache: true})
+	ctx := context.Background()
+	_, first, err := s.ReadLent(ctx, ids[2], 1<<20, nil)
+	if err != nil || !bytes.Equal(first, want[2]) {
+		t.Fatalf("cold lent read: %v", err)
+	}
+	_, second, err := s.ReadLent(ctx, ids[2], 1<<20, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if &first[0] != &second[0] {
+		t.Fatal("the cold lent read returned a copy, not the cached bytes")
+	}
+}
+
 // Read and ReadWithin return bytes the caller owns even when the cache holds
 // the object: what they return is never the cache's memory.
 func TestReadStillReturnsAnOwnedCopy(t *testing.T) {

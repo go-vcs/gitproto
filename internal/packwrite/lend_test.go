@@ -3,8 +3,10 @@ package packwrite
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"hash/crc32"
+	"strings"
 	"testing"
 
 	"github.com/go-vcs/gitproto/packfile"
@@ -76,6 +78,20 @@ func TestPlannerLendsAndTheResultIsTheSame(t *testing.T) {
 	without := lendPack(t, f, c)
 	if !bytes.Equal(withLend, without) {
 		t.Fatal("the pack written from lent reads differs from the pack written from owned reads")
+	}
+}
+
+// A limit hit while the links of a tree are given is the limit's own error, as
+// the budget words it: not that error wrapped again as a fault of the tree.
+func TestWalkTreeReportsABudgetErrorAsItIs(t *testing.T) {
+	f := newFake()
+	c := lendRepo(f)
+	_, err := NewPlan(context.Background(), f, Request{Want: []packfile.ID{c}, Limits: Limits{MaxObjects: 8, MinReuseRatio: -1}})
+	if !errors.Is(err, packfile.ErrLimit) || !errors.Is(err, ErrRefused) {
+		t.Fatalf("error %v, want a refused limit", err)
+	}
+	if strings.Contains(err.Error(), "tree ") {
+		t.Fatalf("a budget error was worded as a fault of a tree: %v", err)
 	}
 }
 
