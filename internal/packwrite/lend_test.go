@@ -81,6 +81,52 @@ func TestPlannerLendsAndTheResultIsTheSame(t *testing.T) {
 	}
 }
 
+type hintFake struct {
+	*fake
+	n int
+}
+
+func (s *hintFake) ObjectCountHint() int { return s.n }
+
+// A Source that knows its object count gets the plan's table sized for it once
+// the plan is past presizeAt objects; never past MaxObjects, never past what
+// MaxPlanBytes would let the plan hold, and the pack is the same.
+func TestPlanIsPresizedFromTheObjectCount(t *testing.T) {
+	defer func(v int) { presizeAt = v }(presizeAt)
+	presizeAt = 8
+	f := newFake()
+	c := lendRepo(f)
+	plan := func(src Source, lim Limits) *Plan {
+		t.Helper()
+		lim.MinReuseRatio = -1
+		p, err := NewPlan(context.Background(), src, Request{Want: []packfile.ID{c}, Limits: lim})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { p.Close() })
+		return p
+	}
+	if got := cap(plan(&hintFake{f, 5000}, Limits{}).recs); got != 5000 {
+		t.Errorf("capacity %d, want the hint 5000", got)
+	}
+	if got := cap(plan(&hintFake{f, 5000}, Limits{MaxObjects: 300}).recs); got != 300 {
+		t.Errorf("capacity %d, want MaxObjects 300", got)
+	}
+	if got := cap(plan(&hintFake{f, 5000}, Limits{MaxPlanBytes: 200 * (recBytes + seenBytes)}).recs); got >= 5000 {
+		t.Errorf("capacity %d: the table outgrew MaxPlanBytes", got)
+	}
+	if got := cap(plan(&hintFake{f, 2}, Limits{}).recs); got >= 5000 || got < 2 {
+		t.Errorf("capacity %d for a hint below the plan", got)
+	}
+	if got := cap(plan(&hintFake{f, 5000}, Limits{}).recs); got < 5000 {
+		t.Errorf("capacity %d", got)
+	}
+	a, b := lendPack(t, &hintFake{f, 5000}, c), lendPack(t, f, c)
+	if !bytes.Equal(a, b) {
+		t.Error("a presized plan writes another pack")
+	}
+}
+
 // A limit hit while the links of a tree are given is the limit's own error, as
 // the budget words it: not that error wrapped again as a fault of the tree.
 func TestWalkTreeReportsABudgetErrorAsItIs(t *testing.T) {

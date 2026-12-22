@@ -408,6 +408,38 @@ func (b *builder) typeOf(id packfile.ID) (packfile.Type, error) {
 	return t, nil
 }
 
+// presizeAt is the plan size at which the records and the index are given room
+// for the whole repository at once: a request for a few objects never gets
+// there, a clone does, and growing both by doubling costs more than the walk.
+var presizeAt = 1024
+
+// countHinter is a Source that knows how many objects it holds.
+type countHinter interface{ ObjectCountHint() int }
+
+// presize makes room for the source's object count, never more than MaxObjects
+// and never more than MaxPlanBytes would allow once charged.
+func (b *builder) presize() {
+	c, ok := b.src.(countHinter)
+	if !ok {
+		return
+	}
+	n := c.ObjectCountHint()
+	if n > b.lim.MaxObjects {
+		n = b.lim.MaxObjects
+	}
+	if n <= len(b.p.recs) || int64(n)*(recBytes+seenBytes) > b.lim.MaxPlanBytes-b.bytes {
+		return
+	}
+	recs := make([]rec, len(b.p.recs), n)
+	copy(recs, b.p.recs)
+	b.p.recs = recs
+	seen := make(map[packfile.ID]int32, n)
+	for k, v := range b.seen {
+		seen[k] = v
+	}
+	b.seen = seen
+}
+
 // add puts an object in the pack: it finds how it is stored, checks its type
 // against want (0: any), and records it. An object already in the plan, or one
 // the client has, is not added again (added is false).
@@ -423,6 +455,9 @@ func (b *builder) add(id packfile.ID, want packfile.Type) (idx int32, added bool
 	}
 	if err := b.charge(recBytes + seenBytes); err != nil {
 		return 0, false, err
+	}
+	if len(b.p.recs) == presizeAt {
+		b.presize()
 	}
 	e, err := b.locate(id)
 	if err != nil {

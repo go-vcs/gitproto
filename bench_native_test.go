@@ -108,7 +108,7 @@ func TestBenchNativePackAgainstGit(t *testing.T) {
 	}
 	wait, _ := strconv.Atoi(os.Getenv("GITPROTO_BENCH_WAIT"))
 
-	var nativeBytes, gitBytes int
+	var nativeBytes, gitBytes, bmBytes int
 	runNative := func() time.Duration {
 		var o countingDiscard
 		t0 := time.Now()
@@ -119,9 +119,12 @@ func TestBenchNativePackAgainstGit(t *testing.T) {
 		nativeBytes = o.n
 		return d
 	}
-	runGit := func() time.Duration {
+	// bitmaps false: git walks the graph, as the native writer does (the
+	// comparison that matters); true: git answers from a .bitmap if the
+	// repository has one, without walking.
+	runGit := func(bitmaps bool) time.Duration {
 		var o countingDiscard
-		c := exec.Command("git", "-c", "pack.threads=1", "pack-objects", "--revs", "--stdout", "--quiet", "--threads=1", "--delta-base-offset")
+		c := exec.Command("git", "-c", "pack.threads=1", "-c", "pack.useBitmaps="+strconv.FormatBool(bitmaps), "pack-objects", "--revs", "--stdout", "--quiet", "--threads=1", "--delta-base-offset")
 		c.Dir = gitDir
 		c.Stdin = strings.NewReader(tip + "\n")
 		c.Stdout = &o
@@ -130,12 +133,16 @@ func TestBenchNativePackAgainstGit(t *testing.T) {
 			t.Fatal(err)
 		}
 		d := time.Since(t0)
-		gitBytes = o.n
+		if bitmaps {
+			bmBytes = o.n
+		} else {
+			gitBytes = o.n
+		}
 		return d
 	}
 
 	const rounds = 7
-	var ours, ours2, theirs []time.Duration
+	var ours, ours2, theirs, bitmap []time.Duration
 	skipped := 0
 	for r := 0; r < rounds; r++ {
 		one, five, err := benchLoadAverages()
@@ -151,12 +158,15 @@ func TestBenchNativePackAgainstGit(t *testing.T) {
 			continue
 		}
 		a := runNative()
-		g1 := runGit()
-		g2 := runGit()
+		g1 := runGit(false)
+		b1 := runGit(true)
+		b2 := runGit(true)
+		g2 := runGit(false)
 		a2 := runNative()
 		ours = append(ours, a)
 		ours2 = append(ours2, a2)
 		theirs = append(theirs, g1, g2)
+		bitmap = append(bitmap, b1, b2)
 	}
 	if len(ours) == 0 {
 		t.Logf("BENCH native pack: DEFERRED, load above %v in all %d rounds", maxLoad, rounds)
@@ -167,6 +177,11 @@ func TestBenchNativePackAgainstGit(t *testing.T) {
 	o, g := benchMedian(ours), benchMedian(theirs)
 	t.Logf("BENCH | native %v (%d bytes) | git pack-objects %v (%d bytes) | ratio %.2f | rounds %d, skipped %d |",
 		o, nativeBytes, g, gitBytes, float64(o)/float64(g), len(theirs)/2, skipped)
+	if bm := benchMedian(bitmap); bmBytes != gitBytes {
+		t.Logf("BENCH | native %v | git pack-objects with bitmaps %v (%d bytes) | ratio %.2f |", o, bm, bmBytes, float64(o)/float64(bm))
+	} else {
+		t.Logf("BENCH | native %v | git pack-objects with bitmaps (same bytes, or no bitmap in the repository) %v | ratio %.2f |", o, bm, float64(o)/float64(bm))
+	}
 }
 
 // gitIn runs git in dir and returns its stdout.

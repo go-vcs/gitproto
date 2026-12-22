@@ -256,19 +256,36 @@ After (every ref):
 | + no inflate of reused entries (`SkipStreamCheck`, CRC32 kept)    |     109.7 |   32.6 |  3.37 |
 | + delta-base cache (32 MiB), exact head-of-chain lookups          |      53.0 |   34.6 |  1.53 |
 
-The last run: native 53.0 ms, 11,764,202 bytes; git 34.6 ms, 11,762,000 bytes (size
-ratio 1.0002). Two further runs of the same build gave 51.1 / 30.9 ms (1.65). The
-native writer is still about 1.5 to 1.65 times SLOWER than git on this repository.
-The target (not slower than `git pack-objects --threads=1`) is NOT met.
+The fixture repository carries a reachability bitmap (`pack-*.bitmap`), so a plain
+`git pack-objects --revs` answers from the bitmap WITHOUT walking the graph, while
+the native writer walks. The bench therefore times two references in the same ABBA
+rounds (native, git walk, git bitmap, git bitmap, git walk, native): git with
+`-c pack.useBitmaps=false` (walk against walk, the comparison that decides) and git
+with the bitmap (the gap there belongs to a bitmap reader, a follow-up).
 
-CPU profile of the last build (790 ms of samples over the rounds): 73 percent in the
-plan walk (`NewPlan`: reading every commit and tree to decide what is reachable),
-and 52 percent of all samples in `runtime.memclrNoHeapPointers`, that is allocation
-churn: `ApplyDelta` allocates 74 MB of the 130 MB allocated by one plan, and the
-cache hands out copies. Git does the same walk without allocating. Closing the
-gap means a tree walk that reads into reused buffers, which is a change of the
-`odb` and `packfile` APIs, not of this wiring; it is the follow-up. `NoNativePack`
-keeps git as the writer.
+Last build (head with the lending read path, the allocation-free tree walk and
+the plan tables sized from the pack's object count; load about 4, 7 rounds, 0
+skipped, A/A 46.0 and 45.4 ms):
+
+| Reference                                   | native ms | git ms | ratio |
+|---------------------------------------------|----------:|-------:|------:|
+| git, walk (`pack.useBitmaps=false`)         |      45.5 |   36.8 |  1.24 |
+| git, bitmap (as the fixture is)             |      45.5 |   30.2 |  1.50 |
+
+Pack bytes: native 11,764,202; git walk 11,761,612; git bitmap 11,762,000.
+`BenchmarkWritePack/native` (one core): 88.9 ms/op, 18,115,889 B/op, 58,666
+allocs/op. Before the table sizing the walk-against-walk ratio was 1.27 (native 47.1
+ms, git walk 37.2 ms), and before the lending read path and the tree walk the
+bitmap ratio was 1.68 (native 53.4 ms, git 31.8 ms). The native writer is still
+SLOWER than `git pack-objects --threads=1` in both columns: the target is NOT met.
+
+CPU profile before the table sizing (740 ms of samples): `NewPlan` 82 percent;
+`mallocgc` 66 percent, 40 percent of all samples in `runtime.memclrNoHeapPointers`
+(fresh heap pages: with `GOGC=400` native took 47.1 ms against git 30.5 ms);
+`walkTree` 43 percent (`ReadLent` 38, `EachTreeLink` 26); `builder.add` 32;
+`baseFromCache` and `inflateAt` 24. The buffers `readExact` allocates are the
+objects the delta cache then keeps and lends, so they cannot be pooled without
+tracking their lifetime; that is not done. `NoNativePack` keeps git as the writer.
 
 `SkipStreamCheck` is now the default of the native path: a reused entry is no
 longer inflated to prove its zlib stream, which is git's own behaviour when it

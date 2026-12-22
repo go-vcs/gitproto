@@ -79,8 +79,9 @@ concurrent native writers; `PackThreads` only feeds git). The fallback applies o
 a refusal or plan bound, an unreadable store, alternates, grafts, shallow, a
 promisor, or a reuse ratio under 0.5 when git is configured. Measured on an
 8672-object repository (2026-12-22, load 4.5), asked for every ref, the native
-pack is as large as git's (within 0.02 percent) and the native writer takes about 1.5
-times as long (53 ms against 35 ms); for one branch it stores deltas whose base is
+pack is as large as git's (within 0.02 percent) and the native writer takes 1.24
+times as long as `git pack-objects` walking the graph (45.5 ms against 36.8 ms) and
+1.50 times as long as git answering from a bitmap (30.2 ms); for one branch it stores deltas whose base is
 elsewhere whole and is larger: see BENCHMARK.md. Every command line is fixed in
 `gitrepo.go`; no wire input reaches argv (object ids are validated as 40
 lowercase hex digits and written to stdin), no shell is involved, and git runs

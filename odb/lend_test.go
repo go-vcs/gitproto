@@ -142,3 +142,16 @@ func TestReadLentHonoursLimitAndWork(t *testing.T) {
 		t.Fatal("a lent read over the work left succeeded")
 	}
 }
+
+// ObjectCountHint is the sum of the packs' object counts: what chainStore put
+// in, and zero for a store with no pack.
+func TestObjectCountHint(t *testing.T) {
+	s, ids, _ := chainStore(t, Limits{})
+	if got := s.ObjectCountHint(); got != len(ids) {
+		t.Errorf("hint %d, want %d", got, len(ids))
+	}
+	var empty Store
+	if got := empty.ObjectCountHint(); got != 0 {
+		t.Errorf("hint %d for a store that has not scanned", got)
+	}
+}

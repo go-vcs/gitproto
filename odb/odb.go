@@ -892,6 +892,21 @@ func (s *Store) ReadWithin(ctx context.Context, id packfile.ID, max int, work *i
 	return t, d, s.mapClosed(err)
 }
 
+// ObjectCountHint is the number of objects the store's packs list (loose
+// objects are not counted). It is a hint to size a table, not a bound: packs
+// overlap, and the store may rescan.
+func (s *Store) ObjectCountHint() int {
+	ps := s.packs.Load()
+	if ps == nil {
+		return 0
+	}
+	n := 0
+	for _, p := range *ps {
+		n += int(p.idx.n)
+	}
+	return n
+}
+
 // ReadLent is ReadWithin for a caller that only reads what it gets: when the
 // object is held by the delta cache, the cache's own bytes are returned, not a
 // copy. The caller MUST NOT modify them, ever: the cache and every other caller
