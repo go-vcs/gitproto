@@ -596,7 +596,9 @@ var wtSeam = struct {
 	readNames   func(*os.File, int) ([]string, error)
 	openRepo    func(string, repo.Options) (*repo.Repository, error)
 	openRoot    func(*os.Root, string) (*os.Root, error)
+	readDir     func(*os.File, int) ([]fs.DirEntry, error)
 }{
+	readDir:     func(f *os.File, n int) ([]fs.DirEntry, error) { return f.ReadDir(n) },
 	openRepo:    repo.Open,
 	openRoot:    func(r *os.Root, p string) (*os.Root, error) { return r.OpenRoot(p) },
 	decodeTree:  objects.DecodeTree,
@@ -947,7 +949,7 @@ func (c *wtCheck) untracked(have []index.Entry) error {
 		}
 		defer f.Close()
 		for !c.stop {
-			ents, err := f.ReadDir(256)
+			ents, err := wtSeam.readDir(f, 256)
 			for _, e := range ents {
 				if visited++; visited > c.opt.MaxWalk {
 					return fmt.Errorf("gitproto: worktree: more than %d directory entries", c.opt.MaxWalk)

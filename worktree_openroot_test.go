@@ -2,6 +2,7 @@ package gitproto_test
 
 import (
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"testing"
@@ -51,6 +52,25 @@ func TestWorktreeMissingTopGitDirIsAnError(t *testing.T) {
 	}
 	if !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("err = %v, want not-exist", err)
+	}
+}
+
+// A directory that cannot be listed is an error, never a clean walk. The
+// listing is cut off after a few calls so that ignoring the error ends the test
+// with a message instead of looping.
+func TestWorktreeDirectoryReadErrorIsAnError(t *testing.T) {
+	dir := wtRepo(t)
+	calls := 0
+	gitproto.SeamReadDir(t, func(f *os.File, n int) ([]fs.DirEntry, error) {
+		if calls++; calls > 3 {
+			t.Fatal("the listing was read again after it failed")
+		}
+		return nil, errors.New("injected listing failure")
+	})
+	st, err := wtCheck(t, dir, gitproto.WorktreeOptions{})
+	wantErr(t, err, "injected listing failure")
+	if st != nil {
+		t.Fatalf("a status came with the error: %+v", st)
 	}
 }
 

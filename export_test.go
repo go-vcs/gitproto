@@ -129,6 +129,13 @@ func OpenSubmoduleOfMissingGitDir(workTree, missing string, p string) error {
 	return err
 }
 
+func SeamReadDir(t *testing.T, f func(*os.File, int) ([]fs.DirEntry, error)) {
+	t.Helper()
+	old := wtSeam.readDir
+	wtSeam.readDir = f
+	t.Cleanup(func() { wtSeam.readDir = old })
+}
+
 func SeamReadNames(t *testing.T, f func(*os.File, int) ([]string, error)) {
 	t.Helper()
 	old := wtSeam.readNames
