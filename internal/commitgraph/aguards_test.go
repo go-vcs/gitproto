@@ -56,3 +56,39 @@ func TestNoEdgeChunkIsAccepted(t *testing.T) {
 		t.Errorf("a graph without edges was not accepted: %v", err)
 	}
 }
+
+// TestLookupUnknown: an id the graph does not hold is answered false.
+func TestLookupUnknown(t *testing.T) {
+	dir := repoWithGraph(t, true)
+	g, err := openSafe(t, filepath.Join(dir, ".git", "objects"), 1<<20)
+	if err != nil || g == nil {
+		t.Fatal(err)
+	}
+	func() {
+		defer func() {
+			if recover() != nil {
+				t.Errorf("Lookup of an unknown id crashed instead of answering false")
+			}
+		}()
+		for _, id := range []packfile.ID{{}, {1}, {0xff, 0xff}} {
+			if c, ok := g.Lookup(id); ok {
+				t.Errorf("%s was found: %+v", id, c)
+			}
+		}
+	}()
+}
+
+// TestEdgeListsAreChecked: an edge list that does not end, and an edge index
+// past the chunk, are refused before anything walks them.
+func TestEdgeListsAreChecked(t *testing.T) {
+	two := []packfile.ID{id2(1, 0), id2(2, 0), id2(3, 0)}
+	none := [][2]uint32{{noParent, noParent}, {noParent, noParent}, {noParent, noParent}}
+	refuses(t, "last edge open", build(synth(two, none, []uint32{1}), 0), nil, "does not end a list")
+	par := append([][2]uint32(nil), none...)
+	par[2] = [2]uint32{0, edgeMarker | 5}
+	refuses(t, "edge index out of the chunk", build(synth(two, par, []uint32{edgeMarker}), 0), nil, "edge index")
+	par[2] = [2]uint32{0, edgeMarker | 1}
+	refuses(t, "edge index one past the chunk", build(synth(two, par, []uint32{edgeMarker}), 0), nil, "edge index")
+	par[2] = [2]uint32{0, edgeMarker | 1}
+	refuses(t, "list runs on to the end", build(synth(two, par, []uint32{edgeMarker | 1, 1}), 0), nil, "does not end a list")
+}

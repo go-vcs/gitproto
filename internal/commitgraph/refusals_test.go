@@ -206,26 +206,6 @@ func TestOpenNoGraph(t *testing.T) {
 	}
 }
 
-func TestLookupUnknown(t *testing.T) {
-	dir := repoWithGraph(t, true)
-	g, err := openSafe(t, filepath.Join(dir, ".git", "objects"), 1<<20)
-	if err != nil || g == nil {
-		t.Fatal(err)
-	}
-	func() {
-		defer func() {
-			if recover() != nil {
-				t.Errorf("Lookup of an unknown id crashed instead of answering false")
-			}
-		}()
-		for _, id := range []packfile.ID{{}, {1}, {0xff, 0xff}} {
-			if c, ok := g.Lookup(id); ok {
-				t.Errorf("%s was found: %+v", id, c)
-			}
-		}
-	}()
-}
-
 func TestLayerRefusals(t *testing.T) {
 	dir := repoWithGraph(t, false)
 	orig, err := os.ReadFile(filepath.Join(dir, ".git", "objects", "info", "commit-graph"))
