@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -42,8 +44,59 @@ func npRepack(t *testing.T, f *fixture) { t.Helper(); git(t, f.Bare, "repack", "
 
 func npWrite(g *gitproto.GitRepo, req gitproto.PackRequest) ([]byte, error) {
 	var b bytes.Buffer
-	err := g.WritePack(context.Background(), req, &b)
+	err := npSafeWrite(context.Background(), g, req, &b)
 	return b.Bytes(), err
+}
+
+// npSafeWrite is WritePack with a crash turned into an error, so that a test
+// asserts what a guard answers instead of dying with the process.
+func npSafeWrite(ctx context.Context, g *gitproto.GitRepo, req gitproto.PackRequest, w io.Writer) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("WritePack crashed instead of answering: %v", r)
+		}
+	}()
+	return g.WritePack(ctx, req, w)
+}
+
+// stallWriter blocks its first Write until release is closed, and tells
+// started once it is there.
+type stallWriter struct {
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (s *stallWriter) Write(p []byte) (int, error) {
+	s.once.Do(func() { close(s.started) })
+	<-s.release
+	return len(p), nil
+}
+
+// TestNativePackWaitsForSlotUntilContextEnds: with the only writer slot taken,
+// a second pack waits, and when its context ends it answers that context's
+// error and writes nothing.
+func TestNativePackWaitsForSlotUntilContextEnds(t *testing.T) {
+	f := newFixture(t)
+	npRepack(t, f)
+	g, _ := npFake(t, f)
+	g.MaxPackWriters = 1
+	req := gitproto.PackRequest{Wants: []string{f.Main}}
+	sw := &stallWriter{started: make(chan struct{}), release: make(chan struct{})}
+	done := make(chan error, 1)
+	go func() { done <- npSafeWrite(context.Background(), g, req, sw) }()
+	<-sw.started
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	var b bytes.Buffer
+	err := npSafeWrite(ctx, g, req, &b)
+	close(sw.release)
+	if first := <-done; first != nil {
+		t.Fatalf("the first pack failed: %v", first)
+	}
+	if !errors.Is(err, context.Canceled) || b.Len() != 0 {
+		t.Fatalf("want Canceled and no bytes, got %v and %d bytes", err, b.Len())
+	}
 }
 
 // npGitPack is the oracle: git pack-objects as the fallback runs it.
@@ -457,7 +510,7 @@ func TestNativePackDeclinedUnderEndedContext(t *testing.T) {
 	g, calls := npFake(t, f)
 	g.NoNativeObjects = true // the native store declines
 	var b bytes.Buffer
-	err := g.WritePack(endedCtx{context.Background()}, gitproto.PackRequest{Wants: []string{f.Main}}, &b)
+	err := npSafeWrite(endedCtx{context.Background()}, g, gitproto.PackRequest{Wants: []string{f.Main}}, &b)
 	if !errors.Is(err, context.Canceled) || b.Len() != 0 {
 		t.Fatalf("want Canceled and no bytes, got %v and %d bytes (git calls %q)", err, b.Len(), calls())
 	}
