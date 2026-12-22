@@ -110,17 +110,71 @@ func TestRefusals(t *testing.T) {
 			return b
 		}(), 130),
 	}
+	// hand-built streams: nbits, words, then the position of the last RLW
+	raw := func(nbits uint32, rlwPos uint32, words ...uint64) []byte {
+		d := binary.BigEndian.AppendUint32(nil, nbits)
+		d = binary.BigEndian.AppendUint32(d, uint32(len(words)))
+		for _, w := range words {
+			d = binary.BigEndian.AppendUint64(d, w)
+		}
+		return binary.BigEndian.AppendUint32(d, rlwPos)
+	}
+	cases["literal past the words"] = raw(64, 0, 1<<33)
+	cases["ones fill past the count"] = raw(70, 0, 1|2<<1)
+	cases["no words, rlw at 1"] = raw(0, 1)
 	for name, d := range cases {
-		if _, err := Scan(d, 200); !errors.Is(err, ErrCorrupt) {
-			t.Errorf("%s: scan gave %v", name, err)
+		noPanic(t, name, func() {
+			if _, err := Scan(d, 200); !errors.Is(err, ErrCorrupt) {
+				t.Errorf("%s: scan gave %v", name, err)
+			}
+			if _, err := Decode(d, 200, NewBits(200)); !errors.Is(err, ErrCorrupt) {
+				t.Errorf("%s: decode gave %v", name, err)
+			}
+		})
+	}
+	noPanic(t, "wrong destination", func() {
+		if _, err := Decode(good, 200, NewBits(100)); !errors.Is(err, ErrCorrupt) {
+			t.Errorf("wrong destination: %v", err)
 		}
-		if _, err := Decode(d, 200, NewBits(200)); !errors.Is(err, ErrCorrupt) {
-			t.Errorf("%s: decode gave %v", name, err)
+	})
+	noPanic(t, "empty", func() {
+		if _, err := Scan(nil, 200); !errors.Is(err, ErrCorrupt) {
+			t.Errorf("empty: %v", err)
+		}
+	})
+	noPanic(t, "words past the bytes", func() {
+		d := raw(64, 0, 1<<33)
+		binary.BigEndian.PutUint32(d[4:], 3)
+		if _, err := Scan(d, 64); !errors.Is(err, ErrCorrupt) {
+			t.Errorf("words past the bytes: %v", err)
+		}
+	})
+	noPanic(t, "fill past capacity", func() {
+		if _, err := Scan(raw(64, 0, 2<<1), 64); !errors.Is(err, ErrCorrupt) {
+			t.Errorf("fill past capacity: %v", err)
+		}
+	})
+	// the same fills are fine when the bit count covers them
+	for name, d := range map[string][]byte{"ones": raw(128, 0, 1|2<<1), "zeros": raw(70, 0, 2<<1)} {
+		if _, err := Scan(d, 200); err != nil {
+			t.Errorf("%s: scan: %v", name, err)
+		}
+		if _, err := Decode(d, 200, NewBits(200)); err != nil {
+			t.Errorf("%s: decode: %v", name, err)
 		}
 	}
-	if _, err := Decode(good, 200, NewBits(100)); !errors.Is(err, ErrCorrupt) {
-		t.Errorf("wrong destination: %v", err)
-	}
+}
+
+// noPanic turns a panic into a failed assertion, so that a guard held only by
+// a crash is seen as unheld.
+func noPanic(t *testing.T, name string, f func()) {
+	t.Helper()
+	defer func() {
+		if r := recover(); r != nil {
+			t.Errorf("%s: panic: %v", name, r)
+		}
+	}()
+	f()
 }
 
 func FuzzEWAH(f *testing.F) {

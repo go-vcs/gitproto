@@ -106,19 +106,16 @@ func decode(data []byte, maxBits int, dst []uint64) (int, error) {
 	}
 	// no bit at or past the bit count
 	if r := nbits % 64; r != 0 && at == capWords {
-		if tail := lastWord(dst, words, at, uint64(nwords)); tail>>r != 0 {
+		if tail := lastWord(words, at, uint64(nwords)); tail>>r != 0 {
 			return 0, corrupt("a bit is set past the bit count %d", nbits)
 		}
 	}
 	return used, nil
 }
 
-// lastWord is the word at index at-1 of the decoded bitmap. With dst it is read
-// from there; for a scan it is found again from the stream (a scan has no dst).
-func lastWord(dst []uint64, words []byte, at, nwords uint64) uint64 {
-	if dst != nil {
-		return dst[at-1]
-	}
+// lastWord is the word at index at-1 of the decoded bitmap, found again from
+// the stream (a scan has no dst, and one path serves both).
+func lastWord(words []byte, at, nwords uint64) uint64 {
 	// walk the chunks again, keeping the word that falls on at-1
 	var pos uint64
 	for i := uint64(0); i < nwords; {
