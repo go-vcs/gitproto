@@ -986,10 +986,10 @@ func (c *wtCheck) untracked(have []index.Entry) error {
 				}
 				c.add(p, DiffUntracked, "")
 			}
+			if err == io.EOF {
+				return nil // the end of the directory
+			}
 			if err != nil {
-				if err == io.EOF {
-					return nil
-				}
 				return fmt.Errorf("gitproto: worktree: %w", err)
 			}
 		}
