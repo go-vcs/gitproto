@@ -27,8 +27,10 @@ func TestRawEntryInto(t *testing.T) {
 		t.Errorf("RawEntryInto allocates %v times", n)
 	}
 	must(t, e.Close())
-	e.RawEntryInto(&sec)
-	if n := len(readAll(t, &sec)); n != 0 {
-		t.Errorf("RawEntryInto after Close has %d bytes", n)
-	}
+	noPanic(t, "RawEntryInto after Close", func() {
+		e.RawEntryInto(&sec)
+		if n := len(readAll(t, &sec)); n != 0 {
+			t.Errorf("RawEntryInto after Close has %d bytes", n)
+		}
+	})
 }
