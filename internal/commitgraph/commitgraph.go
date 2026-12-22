@@ -48,14 +48,16 @@ const (
 
 	noParent   = 0x70000000
 	edgeMarker = 0x80000000 // second parent: an index into EDGE; an EDGE entry: the last parent
-	// maxCommits is the format's own bound: positions are below
-	// (1<<30)+(1<<29)+(1<<28).
-	maxCommits = 1<<30 + 1<<29 + 1<<28 - 1
 
 	// maxChain bounds the layers of a chain. Git merges layers to keep a chain
 	// short (about a dozen); a longer one is not read.
 	maxChain = 64
 )
+
+// maxCommits is the format's own bound: positions are below
+// (1<<30)+(1<<29)+(1<<28). It is a variable only so that a test can lower it:
+// the file size bound refuses a graph that large long before this does.
+var maxCommits uint32 = 1<<30 + 1<<29 + 1<<28 - 1
 
 // ErrInvalid is wrapped by every refusal of a graph that is not consistent.
 var ErrInvalid = errors.New("commitgraph: invalid")
@@ -151,7 +153,7 @@ func openChain(dir string, chain []byte, maxBytes int64) (*Graph, error) {
 		if !bytes.Equal(sum, id) {
 			return nil, invalid("layer %d is not the graph its name says", i)
 		}
-		if uint64(g.total)+uint64(l.n) > maxCommits {
+		if uint64(g.total)+uint64(l.n) > uint64(maxCommits) {
 			return nil, invalid("more than %d commits", maxCommits)
 		}
 		l.base = g.total
@@ -170,27 +172,20 @@ func openChain(dir string, chain []byte, maxBytes int64) (*Graph, error) {
 
 // readLimited reads a regular file of at most max bytes.
 func readLimited(path string, max int64) ([]byte, error) {
-	if max < 0 {
-		return nil, invalid("%s: over the size bound", path)
-	}
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-	st, err := f.Stat()
-	if err != nil {
-		return nil, err
-	}
-	if !st.Mode().IsRegular() {
+	// A failed stat (the file is open: it does not fail) and a file that is not
+	// regular are one refusal. A negative max reads nothing and so is refused by
+	// the size test below.
+	if st, err := f.Stat(); err != nil || !st.Mode().IsRegular() {
 		return nil, invalid("%s is not a regular file", path)
 	}
 	data, err := io.ReadAll(io.LimitReader(f, max+1))
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(data)) > max {
-		return nil, invalid("%s: over the size bound", path)
+	if err != nil || int64(len(data)) > max {
+		return nil, invalid("%s: unreadable or over the size bound", path)
 	}
 	return data, nil
 }
@@ -218,10 +213,10 @@ func parseLayer(data []byte, bases [][]byte) (*layer, []byte, error) {
 	if nbase != len(bases) {
 		return nil, nil, invalid("%d base graphs, the chain has %d below", nbase, len(bases))
 	}
+	// The table is cut short when its end is past the body: the first entry's
+	// offset test below refuses it (an offset is at least tableEnd and at most
+	// len(body)), and the data hold the header and one entry at least.
 	tableEnd := headerLen + (nchunks+1)*chunkLen
-	if tableEnd > len(body) {
-		return nil, nil, invalid("the chunk table is cut short")
-	}
 	chunks := map[uint32][]byte{}
 	prevOff := uint64(tableEnd)
 	for i := 0; i <= nchunks; i++ {
@@ -259,8 +254,8 @@ func parseLayer(data []byte, bases [][]byte) (*layer, []byte, error) {
 		}
 		last = f
 	}
-	if last > maxCommits {
-		return nil, nil, invalid("%d commits", last)
+	if last > maxCommits { // the format's bound, before the size is derived from it
+		return nil, nil, invalid("a layer of %d commits is over the bound", last)
 	}
 	l.n = last
 	if uint64(len(l.oidl)) != uint64(l.n)*hashLen || uint64(len(l.cdat)) != uint64(l.n)*cdatStride {
