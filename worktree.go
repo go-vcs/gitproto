@@ -595,8 +595,10 @@ var wtSeam = struct {
 	body        func(io.Reader) io.Reader
 	readNames   func(*os.File, int) ([]string, error)
 	openRepo    func(string, repo.Options) (*repo.Repository, error)
+	openRoot    func(*os.Root, string) (*os.Root, error)
 }{
 	openRepo:    repo.Open,
+	openRoot:    func(r *os.Root, p string) (*os.Root, error) { return r.OpenRoot(p) },
 	decodeTree:  objects.DecodeTree,
 	lstat:       func(r *os.Root, p string) (fs.FileInfo, error) { return r.Lstat(p) },
 	readlink:    func(r *os.Root, p string) (string, error) { return r.Readlink(p) },
@@ -846,7 +848,7 @@ func (c *wtCheck) openSubmodule(p string) (*repo.Repository, *os.Root, error) {
 	if err != nil {
 		return nil, nil, fmt.Errorf("gitproto: worktree: %w", err)
 	}
-	sroot, err := c.root.OpenRoot(p)
+	sroot, err := wtSeam.openRoot(c.root, p)
 	if err != nil {
 		return nil, nil, fmt.Errorf("gitproto: worktree: submodule %q: %w", p, err)
 	}

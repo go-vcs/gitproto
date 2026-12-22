@@ -105,6 +105,13 @@ func OpenSubmoduleOfMissingTop(rootDir, missing string, p string) error {
 	return err
 }
 
+func SeamOpenRoot(t *testing.T, f func(*os.Root, string) (*os.Root, error)) {
+	t.Helper()
+	old := wtSeam.openRoot
+	wtSeam.openRoot = f
+	t.Cleanup(func() { wtSeam.openRoot = old })
+}
+
 func SeamReadNames(t *testing.T, f func(*os.File, int) ([]string, error)) {
 	t.Helper()
 	old := wtSeam.readNames
