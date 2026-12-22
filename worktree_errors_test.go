@@ -233,7 +233,7 @@ func TestWorktreeNoWorkTree(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer r.Close()
-	_, err = gitproto.CheckWorktree(context.Background(), r, gitproto.WorktreeOptions{})
+	_, err = safeCheck(t, context.Background(), r, gitproto.WorktreeOptions{})
 	wantErr(t, err, "the repository has no work tree")
 }
 
@@ -246,7 +246,7 @@ func TestWorktreeMissingWorkTreeDirectory(t *testing.T) {
 		t.Skip("repo refuses a missing work tree already:", err)
 	}
 	defer r.Close()
-	_, err = gitproto.CheckWorktree(context.Background(), r, gitproto.WorktreeOptions{})
+	_, err = safeCheck(t, context.Background(), r, gitproto.WorktreeOptions{})
 	if err == nil || !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("a missing work tree directory: %v", err)
 	}
@@ -279,7 +279,7 @@ func TestWorktreeCancelledMidRead(t *testing.T) {
 	defer r.Close()
 	// Probe how many Err calls precede the compare loop, then cancel inside the read.
 	for n := 0; n < 64; n++ {
-		_, err = gitproto.CheckWorktree(&countCtx{context.Background(), n}, r, gitproto.WorktreeOptions{})
+		_, err = safeCheck(t, &countCtx{context.Background(), n}, r, gitproto.WorktreeOptions{})
 		if err != nil && strings.Contains(err.Error(), `"a.txt"`) {
 			return
 		}

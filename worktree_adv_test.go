@@ -209,7 +209,7 @@ func TestWorktreePackedRefsNoAmplification(t *testing.T) {
 	defer r.Close()
 	var m0, m1 runtime.MemStats
 	runtime.ReadMemStats(&m0)
-	_, err = gitproto.CheckWorktree(context.Background(), r, gitproto.WorktreeOptions{})
+	_, err = safeCheck(t, context.Background(), r, gitproto.WorktreeOptions{})
 	runtime.ReadMemStats(&m1)
 	if err == nil {
 		t.Fatal("a HEAD with no commit answered")

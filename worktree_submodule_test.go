@@ -88,14 +88,14 @@ func TestWorktreeSubmoduleRefusesEscapes(t *testing.T) {
 			t.Fatal(err)
 		}
 		r := openTop(t, dir, repo.Options{SkipOwnership: true})
-		wantErr(t, gitproto.OpenSubmodule(r, gitproto.WorktreeOptions{}, "d/mod"), "symbolic link")
+		wantErr(t, gitproto.OpenSubmodule(t, r, gitproto.WorktreeOptions{}, "d/mod"), "symbolic link")
 		// the top work tree itself may be a link: it is the caller's
 		link := filepath.Join(t.TempDir(), "top")
 		if err := os.Symlink(dir, link); err != nil {
 			t.Fatal(err)
 		}
 		r = openTop(t, link, repo.Options{SkipOwnership: true})
-		if err := gitproto.OpenSubmodule(r, gitproto.WorktreeOptions{}, "mod"); err != nil {
+		if err := gitproto.OpenSubmodule(t, r, gitproto.WorktreeOptions{}, "mod"); err != nil {
 			t.Fatalf("a work tree reached through a caller's link: %v", err)
 		}
 	})
@@ -145,7 +145,7 @@ func TestWorktreeSubmoduleKeepsTheCallersOptions(t *testing.T) {
 	topOpt := caller
 	topOpt.CommonDir, topOpt.ObjectsDir = "", ""
 	r := openTop(t, dir, topOpt)
-	st, err := gitproto.CheckWorktree(context.Background(), r, gitproto.WorktreeOptions{Repo: caller})
+	st, err := safeCheck(t, context.Background(), r, gitproto.WorktreeOptions{Repo: caller})
 	if err != nil || !st.Clean() {
 		t.Fatalf("%v %+v", err, st)
 	}
@@ -165,7 +165,7 @@ func TestWorktreeSubmoduleKeepsTheCallersOptions(t *testing.T) {
 // is refused there too.
 func TestWorktreeSubmoduleHonoursTheCallersLimits(t *testing.T) {
 	dir := submoduleRepo(t)
-	st, err := gitproto.CheckWorktree(context.Background(),
+	st, err := safeCheck(t, context.Background(),
 		openTop(t, dir, repo.Options{SkipOwnership: true}),
 		gitproto.WorktreeOptions{Repo: repo.Options{SkipOwnership: true, Limits: repo.Limits{MaxConfigBytes: 8}}})
 	if !errors.Is(err, packfile.ErrLimit) {

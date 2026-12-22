@@ -27,7 +27,7 @@ func TestWorktreeOpenRootFailureIsAnError(t *testing.T) {
 		return sroot, errors.New("injected open failure")
 	})
 	r := openTop(t, dir, repo.Options{SkipOwnership: true})
-	wantErr(t, gitproto.OpenSubmodule(r, gitproto.WorktreeOptions{}, "mod"), "injected open failure")
+	wantErr(t, gitproto.OpenSubmodule(t, r, gitproto.WorktreeOptions{}, "mod"), "injected open failure")
 }
 
 func TestWorktreeOpenRepoFailureIsAnError(t *testing.T) {
@@ -41,12 +41,12 @@ func TestWorktreeOpenRepoFailureIsAnError(t *testing.T) {
 		return sub, errors.New("injected repository failure")
 	})
 	r := openTop(t, dir, repo.Options{SkipOwnership: true})
-	wantErr(t, gitproto.OpenSubmodule(r, gitproto.WorktreeOptions{}, "mod"), "injected repository failure")
+	wantErr(t, gitproto.OpenSubmodule(t, r, gitproto.WorktreeOptions{}, "mod"), "injected repository failure")
 }
 
 func TestWorktreeMissingTopGitDirIsAnError(t *testing.T) {
 	dir := submoduleRepo(t)
-	err := gitproto.OpenSubmoduleOfMissingGitDir(dir, filepath.Join(t.TempDir(), "gone"), "mod")
+	err := gitproto.OpenSubmoduleOfMissingGitDir(t, dir, filepath.Join(t.TempDir(), "gone"), "mod")
 	if err == nil {
 		t.Fatal("a top repository without a git directory opened its submodule")
 	}
@@ -81,7 +81,7 @@ func TestWorktreeOpenRootOfAnotherDirectoryIsRefused(t *testing.T) {
 		return os.OpenRoot(other)
 	})
 	r := openTop(t, dir, repo.Options{SkipOwnership: true})
-	wantErr(t, gitproto.OpenSubmodule(r, gitproto.WorktreeOptions{}, "mod"), "changed while it was opened")
+	wantErr(t, gitproto.OpenSubmodule(t, r, gitproto.WorktreeOptions{}, "mod"), "changed while it was opened")
 }
 
 func TestWorktreeOpenRootHandleThatCannotBeReadIsRefused(t *testing.T) {
@@ -95,5 +95,5 @@ func TestWorktreeOpenRootHandleThatCannotBeReadIsRefused(t *testing.T) {
 		return sroot, nil
 	})
 	r := openTop(t, dir, repo.Options{SkipOwnership: true})
-	wantErr(t, gitproto.OpenSubmodule(r, gitproto.WorktreeOptions{}, "mod"), "changed while it was opened")
+	wantErr(t, gitproto.OpenSubmodule(t, r, gitproto.WorktreeOptions{}, "mod"), "changed while it was opened")
 }

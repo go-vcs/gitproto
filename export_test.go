@@ -73,7 +73,8 @@ func SeamOpenRepo(t *testing.T, f func(string, repo.Options) (*repo.Repository, 
 }
 
 // OpenSubmodule runs the opening step of a submodule check on p.
-func OpenSubmodule(r *repo.Repository, opt WorktreeOptions, p string) error {
+func OpenSubmodule(t *testing.T, r *repo.Repository, opt WorktreeOptions, p string) error {
+	defer failOnPanic(t)
 	root, err := os.OpenRoot(r.WorkTree)
 	if err != nil {
 		return err
@@ -90,7 +91,8 @@ func OpenSubmodule(r *repo.Repository, opt WorktreeOptions, p string) error {
 
 // OpenSubmoduleOfMissingTop calls openSubmodule for a repository whose work
 // tree does not exist (rootDir stands for the root that was opened earlier).
-func OpenSubmoduleOfMissingTop(rootDir, missing string, p string) error {
+func OpenSubmoduleOfMissingTop(t *testing.T, rootDir, missing string, p string) error {
+	defer failOnPanic(t)
 	root, err := os.OpenRoot(rootDir)
 	if err != nil {
 		return err
@@ -105,6 +107,14 @@ func OpenSubmoduleOfMissingTop(rootDir, missing string, p string) error {
 	return err
 }
 
+// failOnPanic turns a panic into a failed assertion (see safeCheck).
+func failOnPanic(t *testing.T) {
+	t.Helper()
+	if p := recover(); p != nil {
+		t.Fatalf("panicked instead of answering: %v", p)
+	}
+}
+
 func SeamOpenRoot(t *testing.T, f func(*os.Root, string) (*os.Root, error)) {
 	t.Helper()
 	old := wtSeam.openRoot
@@ -114,7 +124,8 @@ func SeamOpenRoot(t *testing.T, f func(*os.Root, string) (*os.Root, error)) {
 
 // OpenSubmoduleOfMissingGitDir calls openSubmodule for a repository whose git
 // directory does not exist, over a work tree that does.
-func OpenSubmoduleOfMissingGitDir(workTree, missing string, p string) error {
+func OpenSubmoduleOfMissingGitDir(t *testing.T, workTree, missing string, p string) error {
+	defer failOnPanic(t)
 	root, err := os.OpenRoot(workTree)
 	if err != nil {
 		return err

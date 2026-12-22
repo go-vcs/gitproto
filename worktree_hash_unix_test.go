@@ -40,10 +40,10 @@ func TestHashFileRefusesWhatIsNotTheLstatedFile(t *testing.T) {
 		}
 		return fi
 	}
-	if _, err := c.hashFile("a", lst("a")); err != nil {
+	if _, _, err := c.hashFile("a", lst("a")); err != nil {
 		t.Fatalf("the file that was lstat-ed: %v", err)
 	}
-	_, err = c.hashFile("b", lst("a"))
+	_, _, err = c.hashFile("b", lst("a"))
 	if err == nil || !strings.Contains(err.Error(), "changed while it was read") {
 		t.Fatalf("another regular file of the same size: %v", err)
 	}
@@ -52,7 +52,7 @@ func TestHashFileRefusesWhatIsNotTheLstatedFile(t *testing.T) {
 	pl := lst("p")
 	done := make(chan error, 1)
 	go func() {
-		_, err := c.hashFile("p", pl)
+		_, _, err := c.hashFile("p", pl)
 		done <- err
 	}()
 	select {

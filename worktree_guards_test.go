@@ -106,7 +106,7 @@ func TestWorktreeWorkTreeVanishes(t *testing.T) {
 	if err := os.Remove(wt); err != nil {
 		t.Fatal(err)
 	}
-	_, err = gitproto.CheckWorktree(context.Background(), r, gitproto.WorktreeOptions{})
+	_, err = safeCheck(t, context.Background(), r, gitproto.WorktreeOptions{})
 	wantErr(t, err, "gitproto: worktree:")
 	if !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("%v is not a does-not-exist error", err)
@@ -331,7 +331,7 @@ func TestWorktreeEveryContextCheckIsLive(t *testing.T) {
 	defer r.Close()
 	for n := 0; n < 2000; n++ {
 		ctx := &failAt{context.Background(), n}
-		_, err := gitproto.CheckWorktree(ctx, r, gitproto.WorktreeOptions{})
+		_, err := safeCheck(t, ctx, r, gitproto.WorktreeOptions{})
 		if ctx.n != -1 { // the cancellation never came: the run made fewer calls
 			if err != nil {
 				t.Fatalf("n=%d: no cancellation, yet %v", n, err)

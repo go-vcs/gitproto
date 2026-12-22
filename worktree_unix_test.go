@@ -91,16 +91,16 @@ func TestOpenSubmoduleRefusesWhatIsMissing(t *testing.T) {
 			t.Fatalf("%s: %v (want %q, not %q)", what, err, has, not)
 		}
 	}
-	want("missing top", gitproto.OpenSubmoduleOfMissingTop(dir, filepath.Join(dir, "gone"), "mod"),
+	want("missing top", gitproto.OpenSubmoduleOfMissingTop(t, dir, filepath.Join(dir, "gone"), "mod"),
 		"no such file", "submodule")
-	want("missing submodule directory", gitproto.OpenSubmoduleOfMissingTop(dir, dir, "mod"),
+	want("missing submodule directory", gitproto.OpenSubmoduleOfMissingTop(t, dir, dir, "mod"),
 		"no such file", "symbolic link")
 	// the directory exists by name but not under the root that was opened
 	other := t.TempDir()
 	if err := os.Mkdir(filepath.Join(dir, "mod"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	want("missing under the root", gitproto.OpenSubmoduleOfMissingTop(other, dir, "mod"),
+	want("missing under the root", gitproto.OpenSubmoduleOfMissingTop(t, other, dir, "mod"),
 		"no such file", "submodule \"mod\":")
 }
 
@@ -184,7 +184,7 @@ func TestWorktreeCancelledInWalk(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer r.Close()
-	if _, err := gitproto.CheckWorktree(ctx, r, opt); err == nil || !strings.Contains(err.Error(), "canceled") {
+	if _, err := safeCheck(t, ctx, r, opt); err == nil || !strings.Contains(err.Error(), "canceled") {
 		t.Fatalf("error %v", err)
 	}
 }

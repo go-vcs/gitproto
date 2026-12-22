@@ -48,7 +48,21 @@ func wtCheck(t *testing.T, dir string, opt gitproto.WorktreeOptions) (*gitproto.
 		t.Fatal(err)
 	}
 	defer r.Close()
-	return gitproto.CheckWorktree(context.Background(), r, opt)
+	return safeCheck(t, context.Background(), r, opt)
+}
+
+// safeCheck is CheckWorktree for a test, with a panic turned into a failed
+// assertion. A guard that is missing must show up as a wrong answer on the test
+// that exercises it: a crash after the guard is luck, and a crash ends the whole
+// test binary before any other assertion is reported.
+func safeCheck(t *testing.T, ctx context.Context, r *repo.Repository, opt gitproto.WorktreeOptions) (st *gitproto.WorktreeStatus, err error) {
+	t.Helper()
+	defer func() {
+		if p := recover(); p != nil {
+			t.Fatalf("CheckWorktree panicked instead of answering: %v", p)
+		}
+	}()
+	return gitproto.CheckWorktree(ctx, r, opt)
 }
 
 func wantKinds(t *testing.T, st *gitproto.WorktreeStatus, err error, want map[string]gitproto.DiffKind) {
@@ -252,7 +266,7 @@ func TestWorktreeHeadForms(t *testing.T) {
 			t.Skip("linked worktree not openable:", err)
 		}
 		defer r.Close()
-		st, err := gitproto.CheckWorktree(context.Background(), r, gitproto.WorktreeOptions{})
+		st, err := safeCheck(t, context.Background(), r, gitproto.WorktreeOptions{})
 		if err != nil || !st.Clean() {
 			t.Fatalf("%v %+v", err, st)
 		}
@@ -418,7 +432,7 @@ func TestWorktreeRefusesAlternates(t *testing.T) {
 			return nil, err
 		}
 		defer r.Close()
-		return gitproto.CheckWorktree(context.Background(), r, gitproto.WorktreeOptions{})
+		return safeCheck(t, context.Background(), r, gitproto.WorktreeOptions{})
 	}()
 	if err == nil {
 		t.Fatal("alternates accepted")
@@ -453,7 +467,7 @@ func TestWorktreeCancelled(t *testing.T) {
 	defer r.Close()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := gitproto.CheckWorktree(ctx, r, gitproto.WorktreeOptions{}); err == nil {
+	if _, err := safeCheck(t, ctx, r, gitproto.WorktreeOptions{}); err == nil {
 		t.Fatal("cancelled context ignored")
 	}
 }
@@ -465,7 +479,7 @@ func TestWorktreeBareRefused(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer r.Close()
-	if _, err := gitproto.CheckWorktree(context.Background(), r, gitproto.WorktreeOptions{}); err == nil {
+	if _, err := safeCheck(t, context.Background(), r, gitproto.WorktreeOptions{}); err == nil {
 		t.Fatal("no work tree accepted")
 	}
 }

@@ -689,12 +689,14 @@ func (c *wtCheck) disk(p string, mode objects.Mode, id objects.ID) error {
 			c.add(p, DiffType, "a file where a symlink is tracked")
 			return nil
 		}
-		if runtime.GOOS != "windows" && (m&0o100 != 0) != (mode == objects.ModeExecutable) {
-			c.add(p, DiffModified, "executable bit")
-		}
-		got, err := c.hashFile(p, fi)
+		// The lstat only chose the branch; what is compared is read from the
+		// handle that hashFile opened and verified to be that same file.
+		got, hm, err := c.hashFile(p, fi)
 		if err != nil {
 			return err
+		}
+		if runtime.GOOS != "windows" && (hm&0o100 != 0) != (mode == objects.ModeExecutable) {
+			c.add(p, DiffModified, "executable bit")
 		}
 		if got != id {
 			c.add(p, DiffModified, "content")
@@ -709,38 +711,45 @@ func (c *wtCheck) disk(p string, mode objects.Mode, id objects.ID) error {
 // blocking (a FIFO swapped in after the lstat opens at once and is refused),
 // must still be the file that was lstat-ed, and must be read to exactly the size
 // it reported.
-func (c *wtCheck) hashFile(p string, lst fs.FileInfo) (objects.ID, error) {
+//
+// It also returns the mode of the handle, which is what the caller must judge
+// (the executable bit), never the lstat taken before the open. The size charged
+// to the budget is the size read from the handle, and the read must deliver
+// exactly that many bytes, so on every answer the bytes charged are the bytes
+// read.
+func (c *wtCheck) hashFile(p string, lst fs.FileInfo) (objects.ID, fs.FileMode, error) {
 	f, err := c.root.OpenFile(p, os.O_RDONLY|nonblock.Flag, 0)
 	if err != nil {
-		return objects.ID{}, fmt.Errorf("gitproto: worktree: %w", err)
+		return objects.ID{}, 0, fmt.Errorf("gitproto: worktree: %w", err)
 	}
 	defer f.Close()
 	fi, err := wtSeam.statFile(f)
 	if err != nil {
-		return objects.ID{}, fmt.Errorf("gitproto: worktree: %w", err)
+		return objects.ID{}, 0, fmt.Errorf("gitproto: worktree: %w", err)
 	}
 	if !nonblock.IsRegular(fi) || !os.SameFile(fi, lst) {
-		return objects.ID{}, fmt.Errorf("gitproto: worktree: %q changed while it was read", p)
+		return objects.ID{}, 0, fmt.Errorf("gitproto: worktree: %q changed while it was read", p)
 	}
 	size := fi.Size()
 	if size > c.opt.MaxFileBytes {
-		return objects.ID{}, fmt.Errorf("gitproto: worktree: %q is %d bytes, over %d", p, size, c.opt.MaxFileBytes)
+		return objects.ID{}, 0, fmt.Errorf("gitproto: worktree: %q is %d bytes, over %d", p, size, c.opt.MaxFileBytes)
 	}
 	if err := c.opt.charge(fmt.Sprintf("%q", p), size); err != nil {
-		return objects.ID{}, err
+		return objects.ID{}, 0, err
 	}
 	h, err := wtSeam.newHasher(objects.SHA1, packfile.Blob, size)
 	if err != nil {
-		return objects.ID{}, err
+		return objects.ID{}, 0, err
 	}
 	n, err := io.Copy(h, io.LimitReader(&ctxReader{c.ctx, wtSeam.body(f)}, size+1))
 	if err != nil {
-		return objects.ID{}, fmt.Errorf("gitproto: worktree: %q: %w", p, err)
+		return objects.ID{}, 0, fmt.Errorf("gitproto: worktree: %q: %w", p, err)
 	}
 	if n != size {
-		return objects.ID{}, fmt.Errorf("gitproto: worktree: %q is not %d bytes any more", p, size)
+		return objects.ID{}, 0, fmt.Errorf("gitproto: worktree: %q is not %d bytes any more", p, size)
 	}
-	return h.Sum()
+	id, err := h.Sum()
+	return id, fi.Mode(), err
 }
 
 // ctxReader stops a long read when the context ends.
