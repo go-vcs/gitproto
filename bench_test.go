@@ -111,7 +111,11 @@ func BenchmarkRefs(b *testing.B) {
 // `git pack-objects` (NoNativePack). Run each with -cpu 1; the ABBA comparison
 // under the load guard is TestBenchNativePackAgainstGit.
 func BenchmarkWritePack(b *testing.B) {
-	g, tip := benchRepo(b)
+	g, _ := benchRepo(b)
+	// Every ref, as a clone asks and as TestBenchNativePackAgainstGit does: one
+	// tip alone would leave deltas whose base only another branch reaches to be
+	// inflated and deflated again, a cost git's own pack does not pay.
+	tips := benchTips(b, os.Getenv("GITPROTO_BENCH_REPO"))
 	for _, c := range []struct {
 		name string
 		prep func(*gitproto.GitRepo)
@@ -125,7 +129,7 @@ func BenchmarkWritePack(b *testing.B) {
 			b.ReportAllocs()
 			for i := 0; i < b.N; i++ {
 				var o countingDiscard
-				if err := r.WritePack(context.Background(), gitproto.PackRequest{Wants: []string{tip}, OfsDelta: true}, &o); err != nil {
+				if err := r.WritePack(context.Background(), gitproto.PackRequest{Wants: tips, OfsDelta: true}, &o); err != nil {
 					b.Fatal(err)
 				}
 			}
