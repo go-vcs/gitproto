@@ -5,6 +5,7 @@ package gitproto
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -704,7 +705,15 @@ func TestValidateHeadRefAcceptsGitsForms(t *testing.T) {
 // git directory instead of handing it to git.
 func TestWritePackRefusesAPlainDirectory(t *testing.T) {
 	g := &GitRepo{Dir: t.TempDir(), GitTimeout: 20 * time.Second}
-	err := g.WritePack(context.Background(), PackRequest{Wants: []string{oidA}}, io.Discard)
+	var err error
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				err = fmt.Errorf("crashed instead of refusing: %v", r)
+			}
+		}()
+		err = g.WritePack(context.Background(), PackRequest{Wants: []string{oidA}}, io.Discard)
+	}()
 	if err == nil || !strings.Contains(err.Error(), "not a git directory") {
 		t.Fatalf("got %v", err)
 	}
