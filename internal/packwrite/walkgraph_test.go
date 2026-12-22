@@ -12,12 +12,12 @@ import (
 //
 //	W: tree {x, y}, parent P     H: tree {x}, parent P     P: tree {x}
 type graphed struct {
-	f         *fake
-	x, y      packfile.ID
-	tw, tp    packfile.ID
-	w, h, p   packfile.ID
-	info      map[packfile.ID]gi
-	wantTrees map[packfile.ID]bool
+	f       *fake
+	x, y    packfile.ID
+	tw, tp  packfile.ID
+	w, h, p packfile.ID
+	info    map[packfile.ID]gi
+	src     Source
 }
 
 type gi struct {
@@ -56,8 +56,37 @@ func (g *graphed) plan(t *testing.T, req Request) (*Plan, error) {
 	t.Helper()
 	var p *Plan
 	var err error
-	noPanic(t, "NewPlan", func() { p, err = NewPlan(context.Background(), g.f, req) })
+	noPanic(t, "NewPlan", func() { p, err = NewPlan(context.Background(), g.source(), req) })
 	return p, err
+}
+
+func (g *graphed) source() Source {
+	if g.src != nil {
+		return g.src
+	}
+	return g.f
+}
+
+// unreadable is a store that says a commit is there and then cannot read it,
+// as a pack that went bad between the two would.
+type unreadable struct {
+	*fake
+	id packfile.ID
+}
+
+func (u *unreadable) Type(ctx context.Context, id packfile.ID) (packfile.Type, bool, error) {
+	if id == u.id {
+		return packfile.Commit, true, nil
+	}
+	return u.fake.Type(ctx, id)
+}
+
+func (u *unreadable) Read(ctx context.Context, id packfile.ID, max int) (packfile.Type, []byte, error) {
+	return u.fake.Read(ctx, id, max)
+}
+
+func (u *unreadable) ReadWithin(ctx context.Context, id packfile.ID, max int, c *int64) (packfile.Type, []byte, error) {
+	return u.fake.ReadWithin(ctx, id, max, c)
 }
 
 // TestHonestGraphIsUsed is the control of the tests below: a graph that agrees
@@ -117,6 +146,7 @@ func TestGraphAnswersForAMissingCommit(t *testing.T) {
 	g := newGraphed()
 	ghost := mustID(t, "1111111111111111111111111111111111111111")
 	g.info[ghost] = gi{g.tp, nil, 700}
+	g.src = &unreadable{fake: g.f, id: ghost}
 
 	req := g.request()
 	req.Have = []packfile.ID{ghost, g.h}
