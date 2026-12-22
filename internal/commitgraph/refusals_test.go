@@ -125,8 +125,8 @@ func synth(ids []packfile.ID, par [][2]uint32, edge []uint32) []chunk {
 func refuses(t *testing.T, name string, data []byte, bases [][]byte, want string) {
 	t.Helper()
 	defer func() {
-		if r := recover(); r != nil {
-			t.Errorf("%s: crashed instead of refusing: %v", name, r)
+		if recover() != nil {
+			t.Errorf("%s: crashed instead of refusing", name)
 		}
 	}()
 	_, _, err := parseLayer(data, bases)
@@ -142,8 +142,8 @@ func refuses(t *testing.T, name string, data []byte, bases [][]byte, want string
 func openSafe(t *testing.T, obj string, max int64) (g *Graph, err error) {
 	t.Helper()
 	defer func() {
-		if r := recover(); r != nil {
-			t.Errorf("Open crashed instead of refusing: %v", r)
+		if recover() != nil {
+			t.Errorf("Open crashed instead of refusing")
 			err = errors.New("crashed")
 		}
 	}()
@@ -214,8 +214,8 @@ func TestLookupUnknown(t *testing.T) {
 	}
 	func() {
 		defer func() {
-			if r := recover(); r != nil {
-				t.Errorf("Lookup of an unknown id crashed instead of answering false: %v", r)
+			if recover() != nil {
+				t.Errorf("Lookup of an unknown id crashed instead of answering false")
 			}
 		}()
 		for _, id := range []packfile.ID{{}, {1}, {0xff, 0xff}} {
