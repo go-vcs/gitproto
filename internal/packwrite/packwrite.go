@@ -158,9 +158,12 @@ type Request struct {
 	TagRefs func(yield func(tag, peeled packfile.ID) bool)
 	Limits  Limits
 	// CommitInfo, when set, yields a commit's root tree, parents and committer
-	// time without reading the commit (a commit-graph). It must be right: the
-	// caller checked the file and decided it may be trusted. ok false sends the
-	// walk to the object store for that commit.
+	// time without reading the commit (a commit-graph). It is trusted as git
+	// trusts its own graph, except that the planner reads the commits the walk
+	// starts from (wants, haves) and the ones that bound what the client has,
+	// and walks again without CommitInfo if one disagrees; a false answer
+	// deeper in the history is not detected. ok false sends the walk to the
+	// object store for that commit.
 	CommitInfo func(id packfile.ID) (tree packfile.ID, parents []packfile.ID, when int64, ok bool)
 
 	// parseHaveTree is a test seam, see Plan.parseHaveTree.

@@ -285,8 +285,13 @@ func FuzzParseLayer(f *testing.F) {
 				if !ok {
 					t.Fatalf("id %d of the graph is not found", i)
 				}
-				if len(c.Parents) > len(l.edge)/4+2 {
-					t.Fatalf("%d parents out of %d edges", len(c.Parents), len(l.edge)/4)
+				if len(c.Parents) > MaxParents {
+					t.Fatalf("%d parents, more than MaxParents (%d edges)", len(c.Parents), len(l.edge)/4)
+				}
+				for _, p := range c.Parents {
+					if p == id {
+						t.Fatalf("commit %d is its own parent", i)
+					}
 				}
 			}
 			g.Lookup(packfile.ID{0xff})

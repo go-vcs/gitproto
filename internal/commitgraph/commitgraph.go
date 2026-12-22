@@ -14,12 +14,15 @@
 // of all the layers below it, in order, in its BASE chunk; Open checks that list
 // against the chain file.
 //
-// A graph is an index of what the object store holds, never an authority over
-// it: Open checks the whole file once (the trailer, the chunk table, the fanout,
-// the order of the ids, every parent position and every edge) and refuses
-// anything inconsistent, so that a lookup afterwards cannot index out of
-// bounds, and the caller, which falls back to reading the commit, loses only
-// speed.
+// Trust model: the same as git's. A graph is believed about the commits it
+// holds; forging one needs write access to the repository, which is also what
+// forging an object store takes. Open checks that the file is consistent, not
+// that it is true: the whole file once (the trailer, the chunk table, the
+// fanout, the order of the ids, every parent position, every edge, no commit
+// its own parent, at most MaxParents parents) so that a lookup afterwards
+// cannot index out of bounds or allocate without bound. A consistent but false
+// graph is the caller's to check: the planner reads the commits it starts from
+// and the ones that bound what the client has.
 package commitgraph
 
 import (
@@ -30,10 +33,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
 
+	"github.com/go-vcs/gitproto/internal/nonblock"
 	"github.com/go-vcs/gitproto/packfile"
 )
 
@@ -55,6 +60,14 @@ const (
 	// maxChain bounds the layers of a chain. Git merges layers to keep a chain
 	// short (about a dozen); a longer one is not read.
 	maxChain = 64
+
+	// MaxParents bounds the parents of one commit. Git sets no limit; the widest
+	// octopus merges in practice have a few dozen parents (the Linux kernel's
+	// record is 66). Lookup allocates a slice of the commit's parents, so the
+	// bound is what keeps a few bytes of CDAT from naming an EDGE list as long as
+	// the file: a graph with a wider commit is refused whole, and the commits are
+	// read from the object store instead.
+	MaxParents = 256
 )
 
 // maxCommits is the format's own bound: positions are below
@@ -174,8 +187,18 @@ func openChain(dir string, chain []byte, maxBytes int64) (*Graph, error) {
 }
 
 // readLimited reads a regular file of at most max bytes.
+//
+// The open never blocks: a FIFO planted where the graph is expected would
+// otherwise hang the open itself (no writer), and the caller holds a lock. On
+// platforms without O_NONBLOCK the path is stat'ed first and a file that is not
+// regular is refused unopened (internal/nonblock, as gitrepo.go's openRegular).
 func readLimited(path string, max int64) ([]byte, error) {
-	f, err := os.Open(path)
+	if _, bad, err := nonblock.NotRegular(path); err != nil {
+		return nil, err
+	} else if bad {
+		return nil, invalid("%s is not a regular file", path)
+	}
+	f, err := os.OpenFile(path, os.O_RDONLY|nonblock.Flag, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -183,10 +206,15 @@ func readLimited(path string, max int64) ([]byte, error) {
 	// A failed stat (the file is open: it does not fail) and a file that is not
 	// regular are one refusal. A negative max reads nothing and so is refused by
 	// the size test below.
-	if st, err := f.Stat(); err != nil || !st.Mode().IsRegular() {
+	if st, err := f.Stat(); err != nil || !nonblock.IsRegular(st) {
 		return nil, invalid("%s is not a regular file", path)
 	}
-	data, err := io.ReadAll(io.LimitReader(f, max+1))
+	// max+1 lets one byte past the bound show; at MaxInt64 it would wrap.
+	lim := max
+	if lim < math.MaxInt64 {
+		lim++
+	}
+	data, err := io.ReadAll(io.LimitReader(f, lim))
 	if err != nil || int64(len(data)) > max {
 		return nil, invalid("%s: unreadable or over the size bound", path)
 	}
@@ -315,8 +343,12 @@ func (l *layer) checkParents(total uint32) error {
 	for i := uint32(0); i < l.n; i++ {
 		d := l.cdat[int(i)*cdatStride+hashLen:]
 		p1, p2 := binary.BigEndian.Uint32(d), binary.BigEndian.Uint32(d[4:])
+		self := l.base + i
 		if p1 != noParent && p1 >= total {
 			return invalid("a parent is out of the graph")
+		}
+		if p1 == self {
+			return invalid("a commit is its own parent")
 		}
 		switch {
 		case p2 == noParent:
@@ -327,11 +359,30 @@ func (l *layer) checkParents(total uint32) error {
 			if uint64(p2&^edgeMarker)*4 >= uint64(len(l.edge)) {
 				return invalid("an edge index is out of the edge chunk")
 			}
+			// Count the list: Lookup builds a slice of this length, so a list as
+			// long as the chunk would turn a few bytes of CDAT into megabytes.
+			n := 1 // the first parent
+			for e := int(p2&^edgeMarker) * 4; ; e += 4 {
+				v := binary.BigEndian.Uint32(l.edge[e:])
+				if v&^edgeMarker == self {
+					return invalid("a commit is its own parent")
+				}
+				n++
+				if n > MaxParents {
+					return invalid("a commit with more than %d parents", MaxParents)
+				}
+				if v&edgeMarker != 0 {
+					break
+				}
+			}
 		case p2 >= total:
 			return invalid("a parent is out of the graph")
 		default:
 			if p1 == noParent {
 				return invalid("a second parent without a first")
+			}
+			if p2 == self {
+				return invalid("a commit is its own parent")
 			}
 		}
 	}

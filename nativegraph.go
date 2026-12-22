@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/go-vcs/gitproto/internal/commitgraph"
+	"github.com/go-vcs/gitproto/internal/nonblock"
 	"github.com/go-vcs/gitproto/packfile"
 )
 
@@ -29,15 +30,31 @@ var packedRefsMax = 64 << 20
 // graphCache is the commit-graph of a GitRepo, loaded when the native pack
 // writer first needs it and again when objects/info/commit-graph-chain or
 // objects/info/commit-graph changes (size or mtime) or graphTTL has passed.
-// The graph is a hint, never an authority: a file that is not consistent is
-// dropped (commitgraph.Open checks it whole), and a commit the graph lacks is
-// read from the object store.
+// The graph is trusted as git trusts its own: whoever can write it can write
+// the repository, and commitgraph.Open checks that a file is consistent, not
+// that it is true. A file that is not consistent is dropped and counted, a
+// commit the graph lacks is read from the object store, and the planner reads
+// the commits it starts from and the ones that bound what the client has, so a
+// forged answer about those costs the graph, not the pack (a forged ancestry
+// further back is not checked, as in git).
 type graphCache struct {
-	mu     sync.Mutex
-	loaded bool
-	at     time.Time
-	key    [2]fileKey
-	g      *commitgraph.Graph
+	mu      sync.Mutex
+	loaded  bool
+	at      time.Time
+	key     [2]fileKey
+	g       *commitgraph.Graph
+	refused int64 // graphs Open refused
+	last    error // the last of those refusals
+}
+
+// CommitGraphRefusals reports how many times the commit-graph of the
+// repository was refused as inconsistent (or unreadable) and the last reason;
+// the pack was then written without it.
+func (g *GitRepo) CommitGraphRefusals() (int64, error) {
+	c := &g.nativeStore().graph
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.refused, c.last
 }
 
 type fileKey struct {
@@ -66,11 +83,19 @@ func (c *graphCache) get(od string) *commitgraph.Graph {
 		return c.g
 	}
 	c.loaded, c.at, c.key, c.g = true, t, key, nil
+	if !key[0].ok && !key[1].ok {
+		return nil // no graph: nothing to protect from a replace ref
+	}
 	if replaceRefs(filepath.Dir(od)) {
 		return nil // git ignores the graph when a replace ref can change a commit
 	}
-	// Open answers nil for no graph and for one it does not trust.
-	c.g, _ = commitgraph.Open(od, graphMaxBytes)
+	g, err := commitgraph.Open(od, graphMaxBytes)
+	if err != nil {
+		c.refused++
+		c.last = err
+		return nil
+	}
+	c.g = g
 	return c.g
 }
 
@@ -93,11 +118,20 @@ func replaceRefs(common string) bool {
 	if found || (err != nil && !os.IsNotExist(err)) {
 		return true
 	}
-	f, err := os.Open(filepath.Join(common, "packed-refs"))
+	pr := filepath.Join(common, "packed-refs")
+	if _, bad, err := nonblock.NotRegular(pr); bad {
+		return true // a FIFO or a device: not read, cannot tell
+	} else if err != nil {
+		return !os.IsNotExist(err)
+	}
+	f, err := os.OpenFile(pr, os.O_RDONLY|nonblock.Flag, 0)
 	if err != nil {
 		return !os.IsNotExist(err)
 	}
 	defer f.Close()
+	if st, err := f.Stat(); err != nil || !nonblock.IsRegular(st) {
+		return true
+	}
 	data, err := io.ReadAll(io.LimitReader(f, int64(packedRefsMax)+1))
 	if err != nil || len(data) > packedRefsMax {
 		return true
