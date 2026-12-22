@@ -40,7 +40,12 @@ func TestReadLimitedOpenSteps(t *testing.T) {
 
 	// A stat of the opened file that fails is a refusal, not a read.
 	oldStat := statOpened
-	statOpened = func(*os.File) (fs.FileInfo, error) { return nil, errors.New("stat failed") }
+	// The stub also hands back a regular file's info, so that ignoring the error
+	// would read the file and answer, not crash.
+	statOpened = func(f *os.File) (fs.FileInfo, error) {
+		fi, _ := f.Stat()
+		return fi, errors.New("stat failed")
+	}
 	_, err = readLimited(file, 10)
 	statOpened = oldStat
 	if err == nil || !strings.Contains(err.Error(), "cannot stat") {
