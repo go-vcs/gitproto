@@ -23,9 +23,16 @@ func gitIn(t *testing.T, dir string, args ...string) {
 
 func TestKeyOf(t *testing.T) {
 	dir := t.TempDir()
-	if k := keyOf(filepath.Join(dir, "missing")); k != (fileKey{}) {
-		t.Errorf("a missing file has the key %+v", k)
-	}
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				t.Errorf("keyOf of a missing file crashed: %v", r)
+			}
+		}()
+		if k := keyOf(filepath.Join(dir, "missing")); k != (fileKey{}) {
+			t.Errorf("a missing file has the key %+v", k)
+		}
+	}()
 	p := filepath.Join(dir, "f")
 	if err := os.WriteFile(p, []byte("abc"), 0o644); err != nil {
 		t.Fatal(err)
