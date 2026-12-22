@@ -276,8 +276,34 @@ Pack bytes: native 11,764,202; git walk 11,761,612; git bitmap 11,762,000.
 `BenchmarkWritePack/native` (one core): 88.9 ms/op, 18,115,889 B/op, 58,666
 allocs/op. Before the table sizing the walk-against-walk ratio was 1.27 (native 47.1
 ms, git walk 37.2 ms), and before the lending read path and the tree walk the
-bitmap ratio was 1.68 (native 53.4 ms, git 31.8 ms). The native writer is still
-SLOWER than `git pack-objects --threads=1` in both columns: the target is NOT met.
+bitmap ratio was 1.68 (native 53.4 ms, git 31.8 ms). At that head the native
+writer was SLOWER than `git pack-objects --threads=1` in both columns.
+
+Commit-graph (`internal/commitgraph`): the planner reads a commit's tree,
+parents and time from `objects/info/commit-graph` (single file or split chain)
+and inflates trees only. The fixture holds 224 loose objects (3552 KiB) beside
+its 8672 packed ones and a split chain of 3 graph files. First, what the graph is
+worth to git itself (`-c core.commitGraph=false`, load about 7.5-8, 7 rounds):
+git walk 48.5 ms without it against 42.7 ms with it. With the reader (load about
+8, two runs, A/A 32.1/32.1 and 31.7/31.8 ms, 0 skipped):
+
+| Reference                                   | native ms | git ms | ratio |
+|---------------------------------------------|----------:|-------:|------:|
+| git, walk (`pack.useBitmaps=false`), run 1  |      32.1 |   40.1 |  0.80 |
+| git, walk, run 2                            |      31.8 |   40.9 |  0.78 |
+| git, bitmap (as the fixture is), run 1      |      32.1 |   32.5 |  0.99 |
+| git, bitmap, run 2                          |      31.8 |   32.2 |  0.99 |
+
+Pack bytes: native 11,764,202; git walk 11,761,612; git bitmap 11,762,000 (the
+pack is byte-identical with and without the graph). `BenchmarkWritePack/native`
+(`-test.cpu 1`, 150 iterations): 31.0 ms/op, 10,225,394 B/op, 118,795 allocs/op,
+against 48.9 ms, 13,882,578 B/op and 139,932 allocs/op before. CPU profile, flat:
+`syscall.rawsyscalln` 21.1 percent, `runtime.madvise` 10.4, `compress/flate`
+`huffSym` 6.6; `builder.add` is 34.6 percent cumulative. These ratios were taken
+at a load near 8, for git and native alike, in interleaved rounds; a re-run at a
+lower load is still wanted. `GitRepo.NoCommitGraph` turns the graph off; the
+graph is ignored with a replace ref, and anything inconsistent in it (checked
+whole, checksum included, at load) is dropped for reading the commits.
 
 CPU profile before the table sizing (740 ms of samples): `NewPlan` 82 percent;
 `mallocgc` 66 percent, 40 percent of all samples in `runtime.memclrNoHeapPointers`

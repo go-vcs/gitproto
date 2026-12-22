@@ -78,11 +78,13 @@ concerned). Packs are written natively by `internal/packwrite` first, with
 concurrent native writers; `PackThreads` only feeds git). The fallback applies on
 a refusal or plan bound, an unreadable store, alternates, grafts, shallow, a
 promisor, or a reuse ratio under 0.5 when git is configured. Measured on an
-8672-object repository (2026-12-22, load 4.5), asked for every ref, the native
-pack is as large as git's (within 0.02 percent) and the native writer takes 1.24
-times as long as `git pack-objects` walking the graph (45.5 ms against 36.8 ms) and
-1.50 times as long as git answering from a bitmap (30.2 ms); for one branch it stores deltas whose base is
-elsewhere whole and is larger: see BENCHMARK.md. Every command line is fixed in
+8672-object repository (plus 224 loose objects; 2026-12-22, load about 8), asked
+for every ref, the native pack is as large as git's (within 0.02 percent) and, with
+the commit-graph read (`GitRepo.NoCommitGraph` turns it off), the native writer
+takes 0.78 to 0.80 times as long as `git pack-objects` walking the graph (31.8 ms
+against 40.9 ms) and 0.99 times as long as git answering from a bitmap (32.2 ms);
+for one branch it stores deltas whose base is elsewhere whole and is larger: see
+BENCHMARK.md. Every command line is fixed in
 `gitrepo.go`; no wire input reaches argv (object ids are validated as 40
 lowercase hex digits and written to stdin), no shell is involved, and git runs
 with a minimal environment (`GIT_DIR`, no user or system config, no replace
@@ -376,8 +378,10 @@ inside the objects directory (`os.Root`).
 
 Refused or ignored, and said so: SHA-256 repositories and a non-sha1
 `extensions.objectformat` (`ErrUnsupported`), `objects/info/alternates` with
-entries (refused), idx version 1 (refused), multi-pack-index and commit-graph
-(ignored, they only speed up lookups), http-alternates (not read).
+entries (refused), idx version 1 (refused), multi-pack-index
+(ignored, it only speeds up lookups), a commit-graph (read by the native pack
+writer as a hint, checked whole and dropped when inconsistent or with a replace
+ref; ignored elsewhere), http-alternates (not read).
 
 Tests: git is the oracle (`cat-file --batch-all-objects --batch`) on loose, gc'd,
 repacked with chains 48 deep, REF-delta and mixed repositories, and a pack added
