@@ -198,6 +198,14 @@ func TestSynthLayer(t *testing.T) {
 	}
 }
 
+func TestOpenNoGraph(t *testing.T) {
+	obj := t.TempDir()
+	g, err := openSafe(t, obj, 1<<20)
+	if g != nil || err != nil {
+		t.Fatalf("no graph must be (nil, nil): %v %v", g, err)
+	}
+}
+
 func TestLookupUnknown(t *testing.T) {
 	dir := repoWithGraph(t, true)
 	g, err := openSafe(t, filepath.Join(dir, ".git", "objects"), 1<<20)
@@ -242,6 +250,17 @@ func TestLayerRefusals(t *testing.T) {
 	}
 	b[cdatAt+hashLen+8+7] ^= 1
 	refuses(t, "checksum", b, nil, "trailer")
+
+	// The header, each byte alone, the file resealed so the checksum holds.
+	for _, h := range []struct {
+		name string
+		at   int
+		want string
+	}{{"magic", 0, "version 1 commit-graph"}, {"version", 4, "version 1 commit-graph"}, {"hash version", 5, "not SHA-1"}} {
+		b := bytes.Clone(orig)
+		b[h.at] ^= 2
+		refuses(t, h.name, reseal(b), nil, h.want)
+	}
 
 	// Cut short, at every length: no panic, and a refusal.
 	for n := 0; n < len(orig); n += len(orig)/131 + 1 {
