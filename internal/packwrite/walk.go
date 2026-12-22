@@ -186,20 +186,28 @@ func (b *builder) walkCommits(wants, haves []packfile.ID) ([]*cnode, error) {
 		if err := b.check(); err != nil {
 			return nil, err
 		}
-		t, data, err := b.read(id)
-		if err != nil {
-			return nil, err
+		var n *cnode
+		if b.commitInfo != nil {
+			if tree, parents, when, ok := b.commitInfo(id); ok {
+				n = &cnode{id: id, tree: tree, when: when, parents: parents}
+			}
 		}
-		if t != packfile.Commit {
-			return nil, fmt.Errorf("object %s is a %s, not a commit: %w", id, t, packfile.ErrCorrupt)
-		}
-		links, err := packfile.ParseObject(packfile.Commit, data)
-		if err != nil || len(links) == 0 {
-			return nil, orErr(err, packfile.ErrCorrupt)
-		}
-		n := &cnode{id: id, tree: links[0].To, when: commitTime(data)}
-		for _, l := range links[1:] {
-			n.parents = append(n.parents, l.To)
+		if n == nil {
+			t, data, err := b.read(id)
+			if err != nil {
+				return nil, err
+			}
+			if t != packfile.Commit {
+				return nil, fmt.Errorf("object %s is a %s, not a commit: %w", id, t, packfile.ErrCorrupt)
+			}
+			links, err := packfile.ParseObject(packfile.Commit, data)
+			if err != nil || len(links) == 0 {
+				return nil, orErr(err, packfile.ErrCorrupt)
+			}
+			n = &cnode{id: id, tree: links[0].To, when: commitTime(data)}
+			for _, l := range links[1:] {
+				n.parents = append(n.parents, l.To)
+			}
 		}
 		if err := b.charge(int64(160 + 20*len(n.parents))); err != nil {
 			return nil, err

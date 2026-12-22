@@ -89,6 +89,7 @@ type nativeStore struct {
 	s       *odb.Store
 	closed  bool
 	refused *refusal // why not s: the open was refused, and objects/pack has not changed since
+	graph   graphCache
 }
 
 const (

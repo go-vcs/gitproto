@@ -157,6 +157,11 @@ type Request struct {
 	// and the object at the end of its chain. Used with IncludeTag.
 	TagRefs func(yield func(tag, peeled packfile.ID) bool)
 	Limits  Limits
+	// CommitInfo, when set, yields a commit's root tree, parents and committer
+	// time without reading the commit (a commit-graph). It must be right: the
+	// caller checked the file and decided it may be trusted. ok false sends the
+	// walk to the object store for that commit.
+	CommitInfo func(id packfile.ID) (tree packfile.ID, parents []packfile.ID, when int64, ok bool)
 
 	// parseHaveTree is a test seam, see Plan.parseHaveTree.
 	parseHaveTree func(packfile.Type, []byte) ([]packfile.Link, error)

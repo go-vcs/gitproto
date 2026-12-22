@@ -124,7 +124,13 @@ func TestBenchNativePackAgainstGit(t *testing.T) {
 	// repository has one, without walking.
 	runGit := func(bitmaps bool) time.Duration {
 		var o countingDiscard
-		c := exec.Command("git", "-c", "pack.threads=1", "-c", "pack.useBitmaps="+strconv.FormatBool(bitmaps), "pack-objects", "--revs", "--stdout", "--quiet", "--threads=1", "--delta-base-offset")
+		args := []string{"-c", "pack.threads=1", "-c", "pack.useBitmaps=" + strconv.FormatBool(bitmaps)}
+		if os.Getenv("GITPROTO_BENCH_NOGRAPH") != "" {
+			// git without its commit-graph, to price what the graph saves it.
+			args = append(args, "-c", "core.commitGraph=false")
+		}
+		args = append(args, "pack-objects", "--revs", "--stdout", "--quiet", "--threads=1", "--delta-base-offset")
+		c := exec.Command("git", args...)
 		c.Dir = gitDir
 		c.Stdin = strings.NewReader(tip + "\n")
 		c.Stdout = &o

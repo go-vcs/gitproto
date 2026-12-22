@@ -144,6 +144,8 @@ type builder struct {
 	// the one stored whole, in the plan or not.
 	chains map[place]stored
 	places map[packKey]int32 // the packs of chains
+	// commitInfo is Request.CommitInfo.
+	commitInfo func(packfile.ID) (packfile.ID, []packfile.ID, int64, bool)
 }
 
 func newBuilder(ctx context.Context, src Source, lim Limits, p *Plan) *builder {
@@ -693,6 +695,7 @@ func NewPlan(ctx context.Context, src Source, req Request) (*Plan, error) {
 	}
 	p := &Plan{src: src, lim: lim, ofs: req.OfsDelta, parseHaveTree: req.parseHaveTree}
 	b := newBuilder(ctx, src, lim, p)
+	b.commitInfo = req.CommitInfo
 	if err := b.build(req); err != nil {
 		p.Close()
 		return nil, err

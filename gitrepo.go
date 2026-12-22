@@ -62,6 +62,11 @@ type GitRepo struct {
 	// native writer declines, before its first byte: see nativepack.go for the
 	// cases. NoNativeObjects implies it. PackThreads only feeds git.
 	NoNativePack bool
+	// NoCommitGraph keeps the native pack writer from reading the repository's
+	// commit-graph (objects/info/commit-graph*), so it reads every commit from the
+	// object store. The graph is otherwise used when it passes every check of
+	// internal/commitgraph, and ignored when the repository has replace refs.
+	NoCommitGraph bool
 	// MaxPackWriters bounds the native pack writers that run at once on this
 	// GitRepo; a request waits for a slot only as long as its context lives. Zero
 	// means GOMAXPROCS. It is read on the first WritePack.
