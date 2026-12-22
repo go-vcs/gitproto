@@ -51,6 +51,23 @@ func benchLoadAverages() (one, five float64, err error) {
 	return one, five, err
 }
 
+// benchTips returns the distinct object ids the refs of dir name.
+func benchTips(t testing.TB, dir string) []string {
+	t.Helper()
+	seen := map[string]bool{}
+	var tips []string
+	for _, id := range strings.Fields(gitIn(t, dir, "for-each-ref", "--format=%(objectname)")) {
+		if !seen[id] {
+			seen[id] = true
+			tips = append(tips, id)
+		}
+	}
+	if len(tips) == 0 {
+		t.Fatal("the benchmark repository has no ref")
+	}
+	return tips
+}
+
 func benchMedian(d []time.Duration) time.Duration {
 	c := append([]time.Duration(nil), d...)
 	sort.Slice(c, func(i, j int) bool { return c[i] < c[j] })
@@ -76,11 +93,14 @@ func TestBenchNativePackAgainstGit(t *testing.T) {
 	defer runtime.GOMAXPROCS(prev)
 
 	gitDir := strings.TrimSpace(gitIn(t, dir, "rev-parse", "--absolute-git-dir"))
-	tip := strings.TrimSpace(gitIn(t, dir, "rev-parse", "HEAD"))
+	// A clone wants every ref: a stored delta whose base only another branch
+	// reaches would otherwise be inflated again, where git searches a new delta.
+	tips := benchTips(t, dir)
+	tip := strings.Join(tips, "\n")
 	// No git binary configured: the native pack is served whatever its reuse
 	// ratio, so the measure is the native writer and never a fallback.
 	native := &gitproto.GitRepo{Dir: gitDir, Git: noGit(t)}
-	req := gitproto.PackRequest{Wants: []string{tip}, OfsDelta: true}
+	req := gitproto.PackRequest{Wants: tips, OfsDelta: true}
 
 	maxLoad := 8.0
 	if v, err := strconv.ParseFloat(os.Getenv("GITPROTO_BENCH_MAXLOAD"), 64); err == nil {

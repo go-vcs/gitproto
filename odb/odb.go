@@ -103,6 +103,13 @@ type Limits struct {
 	// MaxIdxTotalBytes bounds the pack indexes held in memory together (default
 	// 2 x MaxIdxBytes).
 	MaxIdxTotalBytes int64
+	// ReadCache keeps up to 512 blocks of 32 KiB (16 MiB, allocated as used) of each open pack, so the many small
+	// reads of one walk (headers, trees, stored entries) cost one system call per
+	// block, and keeps up to 32 MiB of resolved delta chains, so a walk does not
+	// inflate a chain again for each object on it. A pack that shrinks under an
+	// open store is then still served from what was read before: leave it off
+	// where that matters.
+	ReadCache bool
 	// MaxPacks bounds the packs held open at once (default 1024). Only packs
 	// that are on disk count: one that gc or repack deleted is dropped at the
 	// next scan.
@@ -195,6 +202,8 @@ type Store struct {
 	dir  string
 	root *os.Root
 	lim  Limits
+
+	dcache *deltaCache // resolved delta chains, nil unless Limits.ReadCache
 
 	closed  atomic.Bool
 	started atomic.Uint64 // scans begun, counted under mu
@@ -305,6 +314,9 @@ func openRoot(ctx context.Context, held *os.Root, name string, lim Limits, extra
 		}
 	}
 	s := &Store{dir: name, root: root, lim: lim, known: map[string]*pack{}, bad: map[string]badPack{}}
+	if lim.ReadCache {
+		s.dcache = newDeltaCache()
+	}
 	empty := []*pack{}
 	s.packs.Store(&empty)
 	if err := s.rescan(ctx, forceScan); err != nil {
@@ -560,7 +572,7 @@ func (s *Store) scan(ctx context.Context) error {
 	// one whose file is gone or is another file now: its idx may still be
 	// listed, and a repack can install a new pack under the same name.
 	for name, p := range s.known {
-		if !live[name] || !s.packCurrent(p) {
+		if !live[name] || !s.packCurrent(p, 0) {
 			delete(s.known, name)
 			s.idxTotal -= p.idxBytes
 			p.unref()
@@ -729,6 +741,7 @@ func (s *Store) openPack(name string) (*pack, error) {
 	}
 	ok = true
 	p := &pack{name: name, f: pf, fi: fi, size: fi.Size(), idx: x, idxBytes: int64(len(data))}
+	p.cached = s.lim.ReadCache
 	p.refs.Store(1)
 	return p, nil
 }
@@ -736,9 +749,42 @@ func (s *Store) openPack(name string) (*pack, error) {
 // packCurrent reports whether the pack file is still the file the store opened.
 // The open descriptor keeps a deleted file readable, so without this a store
 // that outlives a gc keeps answering from a pack the repository no longer has.
-func (s *Store) packCurrent(p *pack) bool {
+//
+// A call that opted in with WithPackRecheck trusts a look made less than that
+// long ago: a plan asks once per object, and each look is an openat of the pack
+// directory and an lstat. A file removed in that window is still read through
+// the descriptor, whose bytes are those the idx describes. Without the option
+// every lookup looks.
+func (s *Store) packCurrent(p *pack, fresh time.Duration) bool {
+	now := int64(time.Since(packClock)) + 1
+	if at := p.seenAt.Load(); fresh > 0 && at != 0 && now-at < int64(fresh) {
+		return true
+	}
 	fi, err := s.root.Lstat("pack/" + p.name + ".pack")
-	return err == nil && os.SameFile(fi, p.fi)
+	if err != nil || !os.SameFile(fi, p.fi) {
+		p.seenAt.Store(0)
+		return false
+	}
+	p.seenAt.Store(now)
+	return true
+}
+
+// packClock is the origin of pack.seenAt, a monotonic reading.
+var packClock = time.Now()
+
+type packRecheckKey struct{}
+
+// WithPackRecheck returns a context under which the reads of a Store look at a
+// pack file at most once in d, instead of at every lookup. A writer that makes
+// one lookup per object of a large pack passes a short d (milliseconds); the
+// default, and any d <= 0, checks every lookup.
+func WithPackRecheck(ctx context.Context, d time.Duration) context.Context {
+	return context.WithValue(ctx, packRecheckKey{}, d)
+}
+
+func packRecheck(ctx context.Context) time.Duration {
+	d, _ := ctx.Value(packRecheckKey{}).(time.Duration)
+	return d
 }
 
 // findPacked finds id in the packs and takes a reference on the pack that
@@ -753,7 +799,7 @@ func (s *Store) packCurrent(p *pack) bool {
 // long as the repository, so it stats on every hit (one lstat).
 func (s *Store) findPacked(l *lease, id packfile.ID) (*pack, int64, bool) {
 	for _, p := range *s.packs.Load() {
-		if i, ok := p.idx.lookup(id); ok && s.packCurrent(p) && l.take(p) {
+		if i, ok := p.idx.lookup(id); ok && s.packCurrent(p, l.fresh) && l.take(p) {
 			return p, p.idx.offset(i), true
 		}
 	}
@@ -799,7 +845,7 @@ func (s *Store) typeOf(ctx context.Context, id packfile.ID) (packfile.Type, bool
 	if s.closed.Load() {
 		return 0, false, ErrClosed
 	}
-	l := &lease{}
+	l := &lease{fresh: packRecheck(ctx)}
 	defer l.release()
 	t, ok, err := s.lookupType(ctx, l, id)
 	if ok || !retry(err) {
@@ -856,7 +902,7 @@ func (s *Store) read(ctx context.Context, id packfile.ID, max int, work *int64) 
 	if max > s.lim.MaxObjectBytes {
 		max = s.lim.MaxObjectBytes
 	}
-	l := &lease{}
+	l := &lease{fresh: packRecheck(ctx)}
 	defer l.release()
 	t, d, ok, err := s.lookupRead(ctx, l, id, max, work)
 	if ok || !retry(err) {

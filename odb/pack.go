@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"sync/atomic"
+	"time"
 
 	"github.com/go-vcs/gitproto/packfile"
 )
@@ -16,6 +17,9 @@ type pack struct {
 	f        *os.File
 	fi       fs.FileInfo // the file f was opened from, to tell that it is still there
 	size     int64
+	cached   bool         // ReadAt goes through cache (Limits.ReadCache)
+	cache    blockCache   // blocks of f, behind ReadAt (blockcache.go)
+	seenAt   atomic.Int64 // nanoseconds since packClock when Store.packCurrent last saw the file there; 0 = never
 	idx      *idx
 	idxBytes int64                    // what the idx holds in memory, counted against MaxIdxTotalBytes
 	rev      atomic.Pointer[revIndex] // reverse index, built on first use (rawentry.go)
@@ -52,7 +56,10 @@ func (p *pack) unref() error {
 
 // lease is the packs one call holds open. A call takes a pack through
 // findPacked and releases them all when it returns.
-type lease struct{ held []*pack }
+type lease struct {
+	held  []*pack
+	fresh time.Duration // how long a look at a pack file is trusted, see WithPackRecheck
+}
 
 func (l *lease) take(p *pack) bool {
 	for _, h := range l.held {
@@ -170,7 +177,7 @@ func (p *pack) readHeader(off int64) (entryHeader, error) {
 	if n <= 0 {
 		return entryHeader{}, corrupt("pack %s: entry at %d is outside the pack", p.name, off)
 	}
-	got, err := sys.readAt(p.f, buf[:n], off)
+	got, err := p.ReadAt(buf[:n], off)
 	if int64(got) < n {
 		if err == nil || err == io.EOF {
 			err = io.ErrUnexpectedEOF
@@ -206,7 +213,7 @@ type chain struct {
 // base that was already visited (a cycle: possible through REF_DELTA, since an
 // OFS_DELTA base is always strictly earlier in the file).
 func (s *Store) walk(ctx context.Context, l *lease, p *pack, off int64) (chain, error) {
-	var c chain
+	c := chain{steps: make([]step, 0, 8)}
 	var seen map[visitKey]struct{}
 	for {
 		if err := ctx.Err(); err != nil {
@@ -268,7 +275,7 @@ func (s *Store) inflateAt(ctx context.Context, st step, bound uint64, b *budget)
 		return nil, err
 	}
 	start := st.off + int64(st.h.n)
-	src := io.NewSectionReader(st.p.f, start, st.p.end()-start)
+	src := io.NewSectionReader(st.p, start, st.p.end()-start)
 	in, err := newInflater(ctx, &guard{ctx: ctx, r: src, left: compressedBound(st.h.size)})
 	if err != nil {
 		return nil, err
@@ -279,11 +286,20 @@ func (s *Store) inflateAt(ctx context.Context, st step, bound uint64, b *budget)
 
 // readPacked reconstructs the object at (p, off).
 func (s *Store) readPacked(ctx context.Context, l *lease, p *pack, off int64, max int, b *budget) (packfile.Type, []byte, error) {
+	if s.dcache != nil {
+		if t, d, ok := s.dcache.get(p, off); ok && len(d) <= max {
+			if err := b.takeShared(uint64(len(d))); err != nil {
+				return 0, nil, err
+			}
+			return t, append([]byte(nil), d...), nil
+		}
+	}
 	c, err := s.walk(ctx, l, p, off)
 	if err != nil {
 		return 0, nil, err
 	}
 	deltas := c.steps
+	left := -1 // deltas still to apply once the delta cache has answered
 	var t packfile.Type
 	var cur []byte
 	if c.baseLoose {
@@ -311,10 +327,16 @@ func (s *Store) readPacked(ctx context.Context, l *lease, p *pack, off int64, ma
 		if len(deltas) == 0 && uint64(max) < bound {
 			bound = uint64(max)
 		}
-		cur, err = s.inflateAt(ctx, base, bound, b)
+		cur, left, err = s.baseFromCache(ctx, base, deltas, max, bound, b)
 		if err != nil {
 			return 0, nil, err
 		}
+	}
+	if left == 0 && len(deltas) > 0 { // the object itself was cached
+		return t, append([]byte(nil), cur...), nil
+	}
+	if left >= 0 {
+		deltas = deltas[:left]
 	}
 	deltaBound := uint64(s.lim.MaxObjectBytes) + uint64(s.lim.MaxObjectBytes)/64 + 32
 	for i := len(deltas) - 1; i >= 0; i-- {
@@ -339,8 +361,35 @@ func (s *Store) readPacked(ctx context.Context, l *lease, p *pack, off int64, ma
 		if err := b.takeShared(uint64(len(cur))); err != nil {
 			return 0, nil, err
 		}
+		if s.dcache != nil && !c.baseLoose {
+			s.dcache.put(deltas[i].p, deltas[i].off, t, cur)
+			if i == 0 {
+				return t, append([]byte(nil), cur...), nil
+			}
+		}
 	}
 	return t, cur, nil
+}
+
+// baseFromCache returns the content to start applying deltas from, and how many
+// of deltas (counted from the object) are still to apply: the nearest cached
+// link, else the inflated base (which it then caches).
+func (s *Store) baseFromCache(ctx context.Context, base step, deltas []step, max int, bound uint64, b *budget) ([]byte, int, error) {
+	if s.dcache != nil {
+		for i := range deltas {
+			if _, d, ok := s.dcache.get(deltas[i].p, deltas[i].off); ok && (i > 0 || len(d) <= max) {
+				return d, i, nil
+			}
+		}
+	}
+	cur, err := s.inflateAt(ctx, base, bound, b)
+	if err != nil {
+		return nil, 0, err
+	}
+	if s.dcache != nil && len(deltas) > 0 {
+		s.dcache.put(base.p, base.off, packfile.Type(base.h.kind), cur)
+	}
+	return cur, len(deltas), nil
 }
 
 // typeOfPacked is the type of the object at (p, off): the type of the base of

@@ -228,25 +228,51 @@ runs 7 ABBA rounds (native, git, git, native) on one core against
 two native slots are an A/A control. It defers when the 1-minute load exceeds
 `GITPROTO_BENCH_MAXLOAD` (default 8), waiting up to `GITPROTO_BENCH_WAIT` seconds.
 
-Repository: a bare, fully repacked clone, 8672 packed objects, one 11.8 MB pack.
-macOS, 1-minute load 5.5 to 5.7 (below the limit of 8):
+Repository: a bare, fully repacked clone, 8672 packed objects, one 11.7 MB pack,
+1126 commits. The request is every ref tip, as a clone asks. macOS, 1-minute load
+about 4.5 (limit 8), 7 rounds, 0 skipped.
+
+Before the work of this PR (request for HEAD only, as the first measurement had it):
 
 | Writer                  | median ms | pack bytes |
 |-------------------------|----------:|-----------:|
 | native `WritePack`      |    295.4  | 10,337,889 |
 | `git pack-objects`      |    102.8  |  8,600,526 |
 
-Ratio 2.87 (second run 2.96). The A/A control (first versus last native slot)
-differs by 0.7 ms. The native writer is therefore about 2.9 times SLOWER than
-git and its pack is about 20 percent larger on this repository: an open defect,
-not a result to advertise. On the small fixture of the test suite both packs are
-824 bytes.
+The size gap had one cause. A request for HEAD alone makes the native writer
+materialise 225 deltas whose base only another branch reaches (plan: 3110 reused,
+1542 of them deltas, 225 materialised, 5.9 MB of materialised content), and it has
+no delta search, so those are stored whole. Asked for every ref, the plan reuses
+8672 of 8672 entries (5188 deltas) and materialises none. The limitation stays for
+single-branch requests, and is the reason a reuse ratio under 0.5 falls back to git.
 
-A CPU profile of the native run attributes about 60 percent to `pread` calls in
-`emitter.reuse` (one small unbuffered read per reused entry), 37 percent to the
-plan (`odb` re-checks the pack directory on every object lookup) and 20 percent
-to deflating materialised objects. The deflater is reset twice per materialised
-object (`emit.go` `deflate`: once to start the entry, once in `putDeflater` to
-release the previous destination). These live in `internal/packwrite` and `odb`,
-not in the wiring; they are the follow-up work. Until then `NoNativePack` keeps
-git as the writer.
+After (every ref):
+
+| Step                                                              | native ms | git ms | ratio |
+|-------------------------------------------------------------------|----------:|-------:|------:|
+| reuse in one read, one deflater reset                             |     386.7 |   31.4 | 12.32 |
+| + pack directory looked at once per 50 ms (opt-in)                |     253.3 |   32.2 |  7.86 |
+| + 32 KiB block read cache (`Limits.ReadCache`)                    |     234.7 |   33.0 |  7.11 |
+| + no inflate of reused entries (`SkipStreamCheck`, CRC32 kept)    |     109.7 |   32.6 |  3.37 |
+| + delta-base cache (32 MiB), exact head-of-chain lookups          |      53.0 |   34.6 |  1.53 |
+
+The last run: native 53.0 ms, 11,764,202 bytes; git 34.6 ms, 11,762,000 bytes (size
+ratio 1.0002). Two further runs of the same build gave 51.1 / 30.9 ms (1.65). The
+native writer is still about 1.5 to 1.65 times SLOWER than git on this repository.
+The target (not slower than `git pack-objects --threads=1`) is NOT met.
+
+CPU profile of the last build (790 ms of samples over the rounds): 73 percent in the
+plan walk (`NewPlan`: reading every commit and tree to decide what is reachable),
+and 52 percent of all samples in `runtime.memclrNoHeapPointers`, that is allocation
+churn: `ApplyDelta` allocates 74 MB of the 130 MB allocated by one plan, and the
+cache hands out copies. Git does the same walk without allocating. Closing the
+gap means a tree walk that reads into reused buffers, which is a change of the
+`odb` and `packfile` APIs, not of this wiring; it is the follow-up. `NoNativePack`
+keeps git as the writer.
+
+`SkipStreamCheck` is now the default of the native path: a reused entry is no
+longer inflated to prove its zlib stream, which is git's own behaviour when it
+reuses an entry. Its CRC32 is still checked against the idx. Inflating it cost 48
+percent of the time. `Limits.ReadCache` and the pack-directory recheck are opt-in
+for one store or one call because they weaken "a pack that shrinks under an open
+store is noticed at once", which the default keeps.

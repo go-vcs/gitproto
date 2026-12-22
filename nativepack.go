@@ -11,10 +11,15 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/go-vcs/gitproto/internal/packwrite"
+	"github.com/go-vcs/gitproto/odb"
 	"github.com/go-vcs/gitproto/packfile"
 )
+
+// nativePackRecheck bounds how stale a pack file the native writer may still read.
+const nativePackRecheck = 50 * time.Millisecond
 
 // Native pack writing (internal/packwrite), with git pack-objects as the
 // fallback. WritePack runs the native writer first and runs git, unchanged,
@@ -158,6 +163,10 @@ func (g *GitRepo) packNative(ctx context.Context, req PackRequest, w io.Writer) 
 	if rq.Have, err = parseIDs(req.Common); err != nil {
 		return errPackFallback
 	}
+	// The CRC32 of every reused entry is checked against the idx; the zlib
+	// stream inside is not inflated, as git's own pack-objects does not either
+	// (the receiver inflates and hashes every object it takes).
+	rq.Limits.SkipStreamCheck = true
 	hasGit := g.gitAvailable()
 	if !hasGit {
 		rq.Limits.MinReuseRatio = -1 // no git to fall back to: serve whatever the ratio
@@ -202,6 +211,9 @@ func (g *GitRepo) packNative(ctx context.Context, req PackRequest, w io.Writer) 
 			}
 		}
 	}
+	// A plan looks an object up once per object: look at each pack file at most
+	// once in nativePackRecheck, not at every lookup (see odb.WithPackRecheck).
+	ctx = odb.WithPackRecheck(ctx, nativePackRecheck)
 	plan, err := packwrite.NewPlan(ctx, s, rq)
 	if err != nil {
 		return declined(ctx, err)
