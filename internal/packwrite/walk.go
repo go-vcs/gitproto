@@ -3,7 +3,10 @@ package packwrite
 import (
 	"bytes"
 	"container/heap"
+	"errors"
 	"fmt"
+	"math"
+	"slices"
 	"strconv"
 
 	"github.com/go-vcs/gitproto/packfile"
@@ -121,14 +124,15 @@ func (b *builder) haves(ids []packfile.ID) ([]packfile.ID, error) {
 
 // cnode is a commit met by the walk.
 type cnode struct {
-	id      packfile.ID
-	tree    packfile.ID
-	parents []packfile.ID
-	when    int64
-	seq     int
-	unint   bool // the client has it
-	inQ     bool
-	done    bool
+	id        packfile.ID
+	tree      packfile.ID
+	parents   []packfile.ID
+	when      int64
+	seq       int
+	fromGraph bool // CommitInfo answered, the commit was not read
+	unint     bool // the client has it
+	inQ       bool
+	done      bool
 }
 
 type cheap []*cnode
@@ -171,34 +175,91 @@ func commitTime(data []byte) int64 {
 	return n
 }
 
+// errGraphForged is what the check of a CommitInfo answer against the commit
+// itself returns when they differ: walkCommits then walks again without it.
+var errGraphForged = errors.New("packwrite: the commit-graph disagrees with the commit")
+
+// readCommit reads and parses a commit object.
+func (b *builder) readCommit(id packfile.ID) (*cnode, error) {
+	t, data, err := b.read(id)
+	if err != nil {
+		return nil, err
+	}
+	if t != packfile.Commit {
+		return nil, fmt.Errorf("object %s is a %s, not a commit: %w", id, t, packfile.ErrCorrupt)
+	}
+	links, err := packfile.ParseObject(packfile.Commit, data)
+	if err != nil || len(links) == 0 {
+		return nil, orErr(err, packfile.ErrCorrupt)
+	}
+	n := &cnode{id: id, tree: links[0].To, when: commitTime(data)}
+	for _, l := range links[1:] {
+		n.parents = append(n.parents, l.To)
+	}
+	return n, nil
+}
+
+// verify checks a node that came from CommitInfo against the commit it names:
+// the tree and the parents (the time only orders the walk). A graph is as
+// trustworthy as git takes it, but the commits the walk starts from and the
+// boundary of what the client has decide what is left out of the pack, so those
+// few are read.
+func (b *builder) verify(n *cnode) error {
+	if !n.fromGraph {
+		return nil
+	}
+	real, err := b.readCommit(n.id)
+	if err != nil {
+		return err
+	}
+	if real.tree != n.tree || !slices.Equal(real.parents, n.parents) {
+		return errGraphForged
+	}
+	n.fromGraph = false
+	return nil
+}
+
 // walkCommits is git's rev-list: it returns the commits reachable from the
 // wanted ones and not from the ones the client has, newest first, and marks
-// the trees of the boundary as the client's.
+// the trees of the boundary as the client's. When CommitInfo disagrees with a
+// commit the walk starts from or ends at, the walk is done again without it.
 func (b *builder) walkCommits(wants, haves []packfile.ID) ([]*cnode, error) {
+	start := b.bytes
+	out, err := b.walkCommitsOnce(wants, haves)
+	if errors.Is(err, errGraphForged) {
+		b.commitInfo, b.bytes = nil, start
+		return b.walkCommitsOnce(wants, haves)
+	}
+	return out, err
+}
+
+func (b *builder) walkCommitsOnce(wants, haves []packfile.ID) ([]*cnode, error) {
 	nodes := map[packfile.ID]*cnode{}
 	var q cheap
 	qInt, seq := 0, 0
-	get := func(id packfile.ID) (*cnode, error) {
+	fetch := func(id packfile.ID, root bool) (*cnode, error) {
 		if n := nodes[id]; n != nil {
 			return n, nil
 		}
 		if err := b.check(); err != nil {
 			return nil, err
 		}
-		t, data, err := b.read(id)
-		if err != nil {
-			return nil, err
+		var n *cnode
+		if b.commitInfo != nil {
+			if tree, parents, when, ok := b.commitInfo(id); ok {
+				n = &cnode{id: id, tree: tree, when: when, parents: parents, fromGraph: true}
+			}
 		}
-		if t != packfile.Commit {
-			return nil, fmt.Errorf("object %s is a %s, not a commit: %w", id, t, packfile.ErrCorrupt)
+		if n != nil && root {
+			if err := b.verify(n); err != nil {
+				return nil, err
+			}
 		}
-		links, err := packfile.ParseObject(packfile.Commit, data)
-		if err != nil || len(links) == 0 {
-			return nil, orErr(err, packfile.ErrCorrupt)
-		}
-		n := &cnode{id: id, tree: links[0].To, when: commitTime(data)}
-		for _, l := range links[1:] {
-			n.parents = append(n.parents, l.To)
+		if n == nil {
+			var err error
+			if n, err = b.readCommit(id); err != nil {
+				return nil, err
+			}
 		}
 		if err := b.charge(int64(160 + 20*len(n.parents))); err != nil {
 			return nil, err
@@ -206,6 +267,7 @@ func (b *builder) walkCommits(wants, haves []packfile.ID) ([]*cnode, error) {
 		nodes[id] = n
 		return n, nil
 	}
+	get := func(id packfile.ID) (*cnode, error) { return fetch(id, false) }
 	push := func(n *cnode) {
 		if n.inQ || n.done {
 			return
@@ -241,9 +303,9 @@ func (b *builder) walkCommits(wants, haves []packfile.ID) ([]*cnode, error) {
 	// uninteresting parents of the commits sent are taken as held; the
 	// client's other commits, which the walk happens to pop, are not.
 	for _, h := range haves {
-		n, err := get(h)
+		n, err := fetch(h, true)
 		if err != nil {
-			if hard(err) {
+			if errors.Is(err, errGraphForged) || hard(err) {
 				return nil, err
 			}
 			continue // a have that is not a commit we can read
@@ -252,8 +314,9 @@ func (b *builder) walkCommits(wants, haves []packfile.ID) ([]*cnode, error) {
 		push(n)
 	}
 	for _, w := range wants {
-		n, err := get(w)
+		n, err := fetch(w, true)
 		if err != nil {
+			// refuse wraps err, so walkCommits still sees errGraphForged.
 			return nil, refuse("commit "+w.String(), err)
 		}
 		push(n)
@@ -292,6 +355,20 @@ func (b *builder) walkCommits(wants, haves []packfile.ID) ([]*cnode, error) {
 	for _, n := range popped {
 		if !n.unint {
 			out = append(out, n)
+		}
+	}
+	// The boundary decides which trees the client is taken to hold: read
+	// those commits before trusting them.
+	for _, n := range popped {
+		if n.unint {
+			continue
+		}
+		for _, p := range n.parents {
+			if pn := nodes[p]; pn != nil && pn.unint {
+				if err := b.verify(pn); err != nil {
+					return nil, err
+				}
+			}
 		}
 	}
 	// The client's commits: their ids are the bases a thin pack may use, and
@@ -342,21 +419,30 @@ func (b *builder) walkTree(root packfile.ID) error {
 		if t != packfile.Tree {
 			return refuse("object "+id.String()+" is not a tree", packfile.ErrCorrupt)
 		}
-		links, err := packfile.ParseObject(packfile.Tree, data)
-		if err != nil {
-			return refuse("tree "+id.String(), err)
-		}
-		for _, l := range links {
+		// The links are taken as the parse finds them, none stored. A tree
+		// refused part way has added the objects before the fault, which does
+		// not matter: the plan is refused as a whole.
+		var stop error
+		err = packfile.EachTreeLink(data, math.MaxInt, func(l packfile.Link) error {
 			if err := b.check(); err != nil {
+				stop = err
 				return err
 			}
 			_, added, err := b.add(l.To, l.Want)
 			if err != nil {
+				stop = err
 				return err
 			}
 			if added && l.Want == packfile.Tree {
 				stack = append(stack, l.To)
 			}
+			return nil
+		})
+		if stop != nil {
+			return stop
+		}
+		if err != nil {
+			return refuse("tree "+id.String(), err)
 		}
 	}
 	return nil

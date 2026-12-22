@@ -65,6 +65,10 @@ type Plan struct {
 	stats    Stats
 	used     bool
 	closed   bool
+	// closeEntry replaces (*odb.Entry).Close when set (tests only).
+	closeEntry func(*odb.Entry) error
+	// parseHaveTree replaces packfile.ParseObject when set (tests only).
+	parseHaveTree func(packfile.Type, []byte) ([]packfile.Link, error)
 }
 
 // Stats describes the plan (and, after Write, the pack).
@@ -73,15 +77,13 @@ func (p *Plan) Stats() Stats { return p.stats }
 // Len is the number of objects of the pack.
 func (p *Plan) Len() int { return len(p.recs) }
 
-// closeEntry is (*odb.Entry).Close. A test replaces it: closing a pack file the
-// store opened does not fail otherwise, so the error Close reports cannot be
-// produced from the outside.
-var closeEntry = (*odb.Entry).Close
-
-// parseHaveTree is packfile.ParseObject, for the trees of the client's commits.
-// A test replaces it: ParseObject returns no link with an error today, so the
-// rule that a tree which does not parse marks nothing cannot be shown otherwise.
-var parseHaveTree = packfile.ParseObject
+// Plan.closeEntry is (*odb.Entry).Close unless a test sets it: closing a pack
+// file the store opened does not fail otherwise, so the error Close reports
+// cannot be produced from the outside. Request.parseHaveTree is likewise
+// packfile.ParseObject, for the trees of the client's commits: ParseObject
+// returns no link with an error today, so the rule that a tree which does not
+// parse marks nothing cannot be shown otherwise. Both are per-plan fields, not
+// package variables, so that two plans (or two tests) never share a seam.
 
 // Close releases the packs the plan holds open. It is safe to call twice, and
 // Write calls it.
@@ -92,7 +94,11 @@ func (p *Plan) Close() error {
 		if e == nil {
 			continue
 		}
-		if err := closeEntry(e); err != nil && first == nil {
+		closeFn := p.closeEntry
+		if closeFn == nil {
+			closeFn = (*odb.Entry).Close
+		}
+		if err := closeFn(e); err != nil && first == nil {
 			first = err
 		}
 		p.anchors[i] = nil
@@ -138,6 +144,8 @@ type builder struct {
 	// the one stored whole, in the plan or not.
 	chains map[place]stored
 	places map[packKey]int32 // the packs of chains
+	// commitInfo is Request.CommitInfo.
+	commitInfo func(packfile.ID) (packfile.ID, []packfile.ID, int64, bool)
 }
 
 func newBuilder(ctx context.Context, src Source, lim Limits, p *Plan) *builder {
@@ -168,7 +176,16 @@ func (b *builder) check() error {
 
 // read returns an object for parsing, bounded by MaxObjectBytes.
 func (b *builder) read(id packfile.ID) (packfile.Type, []byte, error) {
-	t, data, err := b.src.Read(b.ctx, id, b.lim.MaxObjectBytes)
+	var (
+		t    packfile.Type
+		data []byte
+		err  error
+	)
+	if l, ok := b.src.(lender); ok {
+		t, data, err = l.ReadLent(b.ctx, id, b.lim.MaxObjectBytes, nil)
+	} else {
+		t, data, err = b.src.Read(b.ctx, id, b.lim.MaxObjectBytes)
+	}
 	if err != nil {
 		return 0, nil, err
 	}
@@ -216,7 +233,11 @@ func (b *builder) markTree(root packfile.ID) error {
 		if t != packfile.Tree {
 			continue
 		}
-		links, err := parseHaveTree(packfile.Tree, data)
+		parse := b.p.parseHaveTree
+		if parse == nil {
+			parse = packfile.ParseObject
+		}
+		links, err := parse(packfile.Tree, data)
 		if err != nil {
 			continue
 		}
@@ -389,6 +410,38 @@ func (b *builder) typeOf(id packfile.ID) (packfile.Type, error) {
 	return t, nil
 }
 
+// presizeAt is the plan size at which the records and the index are given room
+// for the whole repository at once: a request for a few objects never gets
+// there, a clone does, and growing both by doubling costs more than the walk.
+var presizeAt = 1024
+
+// countHinter is a Source that knows how many objects it holds.
+type countHinter interface{ ObjectCountHint() int }
+
+// presize makes room for the source's object count, never more than MaxObjects
+// and never more than MaxPlanBytes would allow once charged.
+func (b *builder) presize() {
+	c, ok := b.src.(countHinter)
+	if !ok {
+		return
+	}
+	n := c.ObjectCountHint()
+	if n > b.lim.MaxObjects {
+		n = b.lim.MaxObjects
+	}
+	if n <= len(b.p.recs) || int64(n)*(recBytes+seenBytes) > b.lim.MaxPlanBytes-b.bytes {
+		return
+	}
+	recs := make([]rec, len(b.p.recs), n)
+	copy(recs, b.p.recs)
+	b.p.recs = recs
+	seen := make(map[packfile.ID]int32, n)
+	for k, v := range b.seen {
+		seen[k] = v
+	}
+	b.seen = seen
+}
+
 // add puts an object in the pack: it finds how it is stored, checks its type
 // against want (0: any), and records it. An object already in the plan, or one
 // the client has, is not added again (added is false).
@@ -404,6 +457,9 @@ func (b *builder) add(id packfile.ID, want packfile.Type) (idx int32, added bool
 	}
 	if err := b.charge(recBytes + seenBytes); err != nil {
 		return 0, false, err
+	}
+	if len(b.p.recs) == presizeAt {
+		b.presize()
 	}
 	e, err := b.locate(id)
 	if err != nil {
@@ -637,8 +693,9 @@ func NewPlan(ctx context.Context, src Source, req Request) (*Plan, error) {
 	if err != nil {
 		return nil, err
 	}
-	p := &Plan{src: src, lim: lim, ofs: req.OfsDelta}
+	p := &Plan{src: src, lim: lim, ofs: req.OfsDelta, parseHaveTree: req.parseHaveTree}
 	b := newBuilder(ctx, src, lim, p)
+	b.commitInfo = req.CommitInfo
 	if err := b.build(req); err != nil {
 		p.Close()
 		return nil, err

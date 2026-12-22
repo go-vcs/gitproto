@@ -57,8 +57,23 @@ type GitRepo struct {
 	// DefaultGitTimeout. A NEGATIVE value means NO bound, by design: only an
 	// operator's own setting reaches it. pack-objects is not bounded by it.
 	GitTimeout time.Duration
+	// NoNativePack makes WritePack always run git pack-objects. Without it
+	// WritePack writes the pack in Go (nativepack.go) and runs git only when the
+	// native writer declines, before its first byte: see nativepack.go for the
+	// cases. NoNativeObjects implies it. PackThreads only feeds git.
+	NoNativePack bool
+	// NoCommitGraph keeps the native pack writer from reading the repository's
+	// commit-graph (objects/info/commit-graph*), so it reads every commit from the
+	// object store. The graph is otherwise used when it passes every check of
+	// internal/commitgraph, and ignored when the repository has replace refs.
+	NoCommitGraph bool
+	// MaxPackWriters bounds the native pack writers that run at once on this
+	// GitRepo; a request waits for a slot only as long as its context lives. Zero
+	// means GOMAXPROCS. It is read on the first WritePack.
+	MaxPackWriters int
 
-	native *nativeStore // the shared object store, opened on first use (peel.go)
+	native    *nativeStore  // the shared object store, opened on first use (peel.go)
+	packSlots chan struct{} // the semaphore of native pack writers (nativepack.go)
 }
 
 // Close releases the object store the native reads keep open between calls
@@ -722,8 +737,12 @@ func checkAlternatesAt(objects string, depth int, seen map[string]bool) error {
 	return nil
 }
 
-// WritePack implements Repository with git pack-objects --revs --stdout.
+// WritePack implements Repository: natively (internal/packwrite) when it can,
+// else with git pack-objects --revs --stdout. See nativepack.go.
 func (g *GitRepo) WritePack(ctx context.Context, req PackRequest, w io.Writer) error {
+	if done, err := g.writePackNative(ctx, req, w); done {
+		return err
+	}
 	args := []string{"pack-objects", "--revs", "--stdout", "--quiet"}
 	if req.Thin {
 		args = append(args, "--thin")

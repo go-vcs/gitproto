@@ -55,6 +55,13 @@ type Source interface {
 	Type(ctx context.Context, id packfile.ID) (packfile.Type, bool, error)
 }
 
+// lender is a Source that can lend the bytes it holds in a cache: see
+// odb.Store.ReadLent. The planner uses it, and only the planner: what it reads
+// it parses and never modifies, and nothing it reads is written to the pack.
+type lender interface {
+	ReadLent(ctx context.Context, id packfile.ID, max int, work *int64) (packfile.Type, []byte, error)
+}
+
 // Limits bounds a plan. A zero field means its default; a negative one is
 // refused, except MinReuseRatio where it means "no minimum".
 type Limits struct {
@@ -150,6 +157,17 @@ type Request struct {
 	// and the object at the end of its chain. Used with IncludeTag.
 	TagRefs func(yield func(tag, peeled packfile.ID) bool)
 	Limits  Limits
+	// CommitInfo, when set, yields a commit's root tree, parents and committer
+	// time without reading the commit (a commit-graph). It is trusted as git
+	// trusts its own graph, except that the planner reads the commits the walk
+	// starts from (wants, haves) and the ones that bound what the client has,
+	// and walks again without CommitInfo if one disagrees; a false answer
+	// deeper in the history is not detected. ok false sends the walk to the
+	// object store for that commit.
+	CommitInfo func(id packfile.ID) (tree packfile.ID, parents []packfile.ID, when int64, ok bool)
+
+	// parseHaveTree is a test seam, see Plan.parseHaveTree.
+	parseHaveTree func(packfile.Type, []byte) ([]packfile.Link, error)
 }
 
 // Stats describes a plan; Bytes is set once Write has finished.

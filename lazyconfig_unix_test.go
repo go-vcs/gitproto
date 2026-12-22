@@ -47,7 +47,7 @@ func noPanic(t *testing.T, what string, f func()) {
 	t.Helper()
 	defer func() {
 		if r := recover(); r != nil {
-			t.Errorf("%s panicked: %v", what, r)
+			t.Errorf("%s crashed instead of answering: %v", what, r)
 		}
 	}()
 	f()

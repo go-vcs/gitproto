@@ -107,7 +107,7 @@ func (e *Entry) Raw() *io.SectionReader {
 	if p == nil {
 		return io.NewSectionReader(eofReaderAt{}, 0, 0)
 	}
-	return io.NewSectionReader(p.f, e.Offset+int64(e.HeaderLen), e.DataLen)
+	return io.NewSectionReader(p, e.Offset+int64(e.HeaderLen), e.DataLen)
 }
 
 // RawEntry reads the whole stored entry, header and data: the bytes the CRC32
@@ -120,8 +120,19 @@ func (e *Entry) RawEntry() *io.SectionReader {
 	return e.section(p)
 }
 
+// RawEntryInto is RawEntry into a reader the caller owns, so that a caller
+// reading many entries allocates none per entry. *s is overwritten.
+func (e *Entry) RawEntryInto(s *io.SectionReader) {
+	p := e.held()
+	if p == nil {
+		*s = *io.NewSectionReader(eofReaderAt{}, 0, 0)
+		return
+	}
+	*s = *io.NewSectionReader(p, e.Offset, int64(e.HeaderLen)+e.DataLen)
+}
+
 func (e *Entry) section(p *pack) *io.SectionReader {
-	return io.NewSectionReader(p.f, e.Offset, int64(e.HeaderLen)+e.DataLen)
+	return io.NewSectionReader(p, e.Offset, int64(e.HeaderLen)+e.DataLen)
 }
 
 type eofReaderAt struct{}
@@ -206,7 +217,7 @@ func (s *Store) lookupLocate(ctx context.Context, id packfile.ID) (*Entry, bool,
 	if err := ctx.Err(); err != nil {
 		return nil, false, err
 	}
-	l := &lease{}
+	l := &lease{fresh: packRecheck(ctx)}
 	defer l.release()
 	if p, off, ok := s.findPacked(l, id); ok {
 		e, err := s.packedEntry(ctx, p, off, id)
@@ -346,7 +357,7 @@ func deltaResultSize(ctx context.Context, p *pack, start, dataLen int64, size ui
 	}
 	var b [20]byte
 	want := min(size, uint64(len(b)))
-	src := io.NewSectionReader(p.f, start, dataLen)
+	src := io.NewSectionReader(p, start, dataLen)
 	in, err := newInflater(ctx, &guard{ctx: ctx, r: src, left: compressedBound(want)})
 	if err != nil {
 		return 0, err

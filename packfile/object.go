@@ -85,15 +85,47 @@ func ParseObject(t Type, data []byte) ([]Link, error) {
 	return parseObject(t, data, math.MaxInt)
 }
 
+// EachTreeLink parses a tree exactly as ParseObject(Tree, data) does and hands
+// each link to fn as it is found, storing none: no slice of the links of a
+// large tree is allocated. More than max links is refused with ErrLimit before
+// the link that crosses it is given. An error of fn stops the parse and is
+// returned as it is. Unlike ParseObject, a tree that is refused part way has
+// already given the links before the fault: a caller that must not act on a
+// bad tree uses ParseObject.
+func EachTreeLink(data []byte, max int, fn func(Link) error) error {
+	return parseTree(data, &linkSink{max: max, each: fn})
+}
+
 // parseObject is ParseObject with a bound: more than max links is refused with
 // ErrLimit before the link that crosses it is stored, so a hostile tree costs
 // at most max links of memory, not one per 24 bytes of the object.
 func parseObject(t Type, data []byte, max int) ([]Link, error) {
 	s := &linkSink{max: max}
+	if t == Tree {
+		// One allocation of the right size, not a doubling that zeroes and
+		// copies the links of a large tree several times.
+		s.links = make([]Link, 0, min(treeEntries(data), max))
+	}
 	if err := parseInto(t, data, s); err != nil {
 		return nil, err
 	}
 	return s.links, nil
+}
+
+// treeEntries counts the entries of a tree by their NUL and the 20 bytes that
+// follow it. It trusts nothing: on a malformed tree the count is only a
+// capacity hint, and parseTree decides.
+func treeEntries(data []byte) int {
+	n := 0
+	for len(data) > 0 {
+		j := bytes.IndexByte(data, 0)
+		if j < 0 || len(data) < j+1+20 {
+			break
+		}
+		data = data[j+1+20:]
+		n++
+	}
+	return n
 }
 
 // parseInto parses an object, adding its links to s (which charges them to the

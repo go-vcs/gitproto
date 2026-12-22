@@ -75,6 +75,23 @@ var maxScanConfigBytes int64 = 16 << 20
 // process start); GIT_NO_LAZY_FETCH and GIT_ALLOW_PROTOCOL stay as defence in
 // depth.
 func (g *GitRepo) checkConfig() error {
+	_, err := g.scanRepoConfig()
+	return err
+}
+
+// commitGraphDisabled reports whether the repository's own configuration
+// (<common>/config, then config.worktree, the last value winning) sets
+// core.commitGraph to false, in which case git neither reads nor trusts the
+// commit-graph and the native writer must not either. A value that is not a
+// boolean disables it too: git refuses such a config, and the graph is only a
+// speed-up. fetch.writeCommitGraph only makes git write a graph, so it is not
+// read. The system and global configurations are not read here.
+func (g *GitRepo) commitGraphDisabled() bool {
+	off, err := g.scanRepoConfig()
+	return off || err != nil
+}
+
+func (g *GitRepo) scanRepoConfig() (graphOff bool, err error) {
 	gitdir, common := g.Dir, g.Dir
 	if g.Repo != nil {
 		if g.Repo.GitDir != "" {
@@ -87,7 +104,7 @@ func (g *GitRepo) checkConfig() error {
 	} else if _, err := os.Lstat(filepath.Join(g.Dir, "commondir")); err == nil {
 		c, err := readCommonDir(g.Dir)
 		if err != nil {
-			return &ConfigError{File: filepath.Join(g.Dir, "commondir"), Reason: "cannot resolve the common directory", Err: err}
+			return false, &ConfigError{File: filepath.Join(g.Dir, "commondir"), Reason: "cannot resolve the common directory", Err: err}
 		}
 		common = c
 	}
@@ -99,37 +116,57 @@ func (g *GitRepo) checkConfig() error {
 		files = append(files, filepath.Join(common, "config.worktree"))
 	}
 	for _, p := range files {
-		if err := scanConfig(p); err != nil {
-			return err
+		off, set, err := scanConfigGraph(p)
+		if err != nil {
+			return false, err
+		}
+		if set {
+			graphOff = off
 		}
 	}
-	return nil
+	return graphOff, nil
 }
 
 func scanConfig(p string) error {
+	_, _, err := scanConfigGraph(p)
+	return err
+}
+
+// scanConfigGraph is scanConfig, which also reports core.commitGraph: off when
+// it is false (or not a boolean), set when the file names it.
+func scanConfigGraph(p string) (off, set bool, err error) {
+	cfg, err := scanConfigFile(p)
+	if err != nil || cfg == nil {
+		return false, false, err
+	}
+	v, set, berr := cfg.Bool("core.commitgraph")
+	return !v || berr != nil, set, nil
+}
+
+func scanConfigFile(p string) (*gitconfig.Config, error) {
 	max := maxScanConfigBytes
 	f, err := openRegular(p, max)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return nil
+			return nil, nil
 		}
-		return &ConfigError{File: p, Reason: "cannot read configuration", Err: err}
+		return nil, &ConfigError{File: p, Reason: "cannot read configuration", Err: err}
 	}
 	defer f.Close()
 	b, err := readAllFn(io.LimitReader(f, max+1))
 	if err != nil {
-		return &ConfigError{File: p, Reason: "cannot read configuration", Err: err}
+		return nil, &ConfigError{File: p, Reason: "cannot read configuration", Err: err}
 	}
 	if int64(len(b)) > max {
-		return &ConfigError{File: p, Reason: "configuration too large", Err: errTooLarge}
+		return nil, &ConfigError{File: p, Reason: "configuration too large", Err: errTooLarge}
 	}
 	cfg, err := gitconfig.ParseBytes(b, gitconfig.Limits{MaxBytes: max, MaxEntries: 1 << 20})
 	if err != nil {
-		return &ConfigError{File: p, Reason: "cannot parse configuration", Err: err}
+		return nil, &ConfigError{File: p, Reason: "cannot parse configuration", Err: err}
 	}
 	if len(cfg.Includes) > 0 {
 		in := cfg.Includes[0]
-		return &ConfigError{File: p, Line: in.Line, Name: in.Name(), Reason: "include directives are not followed"}
+		return nil, &ConfigError{File: p, Line: in.Line, Name: in.Name(), Reason: "include directives are not followed"}
 	}
 	// Every key below is one git reads to make a repository a promisor or a
 	// partial clone (read at the tags named, in the git source tree):
@@ -153,16 +190,16 @@ func scanConfig(p string) error {
 	for _, e := range cfg.Entries {
 		switch {
 		case e.Section == "remote" && e.HasSubsection && e.Key == "vcs":
-			return &ConfigError{File: p, Line: e.Line, Name: e.Name(), Reason: "a remote helper is named"}
+			return nil, &ConfigError{File: p, Line: e.Line, Name: e.Name(), Reason: "a remote helper is named"}
 		case e.Section == "remote" && e.HasSubsection && e.Key == "promisor":
-			return &ConfigError{File: p, Line: e.Line, Name: e.Name(), Reason: "a promisor remote is named"}
+			return nil, &ConfigError{File: p, Line: e.Line, Name: e.Name(), Reason: "a promisor remote is named"}
 		case e.Section == "remote" && e.HasSubsection && e.Key == "partialclonefilter":
-			return &ConfigError{File: p, Line: e.Line, Name: e.Name(), Reason: "a partial clone filter names a promisor remote"}
+			return nil, &ConfigError{File: p, Line: e.Line, Name: e.Name(), Reason: "a partial clone filter names a promisor remote"}
 		case e.Section == "core" && !e.HasSubsection && e.Key == "partialclonefilter":
-			return &ConfigError{File: p, Line: e.Line, Name: e.Name(), Reason: "a partial clone filter is configured"}
+			return nil, &ConfigError{File: p, Line: e.Line, Name: e.Name(), Reason: "a partial clone filter is configured"}
 		case e.Section == "extensions" && !e.HasSubsection && e.Key == "partialclone":
-			return &ConfigError{File: p, Line: e.Line, Name: e.Name(), Reason: "a partial clone is configured"}
+			return nil, &ConfigError{File: p, Line: e.Line, Name: e.Name(), Reason: "a partial clone is configured"}
 		}
 	}
-	return nil
+	return cfg, nil
 }

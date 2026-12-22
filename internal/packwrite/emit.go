@@ -172,6 +172,8 @@ func (v *vreader) rest(dataLen int64, keep bool) error {
 	if !keep {
 		v.flush(v.pos)
 		v.pos, v.flushed = v.end, v.end
+	} else {
+		v.pos = v.end // nothing was inflated: what the first read buffered is copied too
 	}
 	for left := dataLen - v.n + 1; left > 0; left-- {
 		// fill reports an output error itself.
@@ -195,6 +197,9 @@ type emitter struct {
 	cw  *counter
 	buf []byte
 	hdr []byte
+	sec io.SectionReader // the entry being copied, reused by reuse
+	v   vreader          // its verifier, reused by reuse
+	zw  *zlib.Writer     // taken from deflaters at the first object deflated again
 	// work is what is left of MaxDeltaWork. The plan counted the chains as they
 	// were; the source charges the ones it goes through.
 	work int64
@@ -214,6 +219,11 @@ func (p *Plan) Write(ctx context.Context, w io.Writer) (n int64, err error) {
 	copy(head[:], "PACK")
 	binary.BigEndian.PutUint32(head[4:], 2)
 	binary.BigEndian.PutUint32(head[8:], uint32(len(p.recs)))
+	defer func() {
+		if em.zw != nil {
+			putDeflater(em.zw)
+		}
+	}()
 	cw.Write(head[:])
 	written := 0
 	var chain []int32
@@ -270,11 +280,14 @@ func (em *emitter) deflate(r *rec) error {
 	em.hdr = appendHeader(em.hdr[:0], int(t), uint64(len(data)))
 	// A write error is sticky in the buffer and in the deflater: Close reports it.
 	em.cw.Write(em.hdr)
-	zw := deflaters.Get().(*zlib.Writer)
-	defer putDeflater(zw)
-	zw.Reset(em.cw)
-	zw.Write(data)
-	return zw.Close()
+	// One deflater serves the whole Write (Write puts it back, reset onto a
+	// dummy once); each object restarts it, and that is its only reset.
+	if em.zw == nil {
+		em.zw = deflaters.Get().(*zlib.Writer)
+	}
+	em.zw.Reset(em.cw)
+	em.zw.Write(data)
+	return em.zw.Close()
 }
 
 // reuse copies the stored bytes of an entry, with the header rewritten when
@@ -283,11 +296,18 @@ func (em *emitter) reuse(i int32, r *rec) error {
 	p := em.p
 	e := *p.anchors[r.pack] // a copy shares the anchor's hold on the pack
 	e.Offset, e.HeaderLen, e.DataLen = r.off, int(r.hdrLen), r.dataLen
-	sec := e.RawEntry()
-	var stored [64]byte
-	// A short read leaves the CRC wrong, and the stream read below fails.
-	io.ReadFull(sec, stored[:r.hdrLen])
-	crc := crc32.ChecksumIEEE(stored[:r.hdrLen])
+	e.RawEntryInto(&em.sec)
+	// One read takes the stored header and, usually, the whole entry: the
+	// verifier starts after the header, with the bytes already in its buffer. A
+	// short read leaves the CRC wrong, and the stream read below fails.
+	n, rerr := io.ReadFull(&em.sec, em.buf)
+	hl := min(int(r.hdrLen), n)
+	v := &em.v // one reader for the whole Write: no allocation per entry
+	*v = vreader{ctx: em.ctx, src: &em.sec, buf: em.buf, pos: hl, end: n, flushed: hl, n: int64(n - hl),
+		crc: crc32.ChecksumIEEE(em.buf[:n])}
+	if rerr != nil {
+		v.srcErr = io.EOF // the section is exhausted: what is buffered is all there is
+	}
 	em.hdr = em.hdr[:0]
 	switch r.mode {
 	case modeFull:
@@ -307,7 +327,7 @@ func (em *emitter) reuse(i int32, r *rec) error {
 		em.hdr = append(em.hdr, bid[:]...)
 	}
 	em.cw.Write(em.hdr) // a write error is sticky: the copy below reports it
-	v := &vreader{ctx: em.ctx, src: sec, out: em.cw, buf: em.buf, crc: crc}
+	v.out = em.cw
 	if !p.lim.SkipStreamCheck {
 		if err := em.inflate(v, r.size); err != nil {
 			return em.fail(r, v, err)

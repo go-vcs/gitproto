@@ -309,6 +309,11 @@ type linkSink struct {
 	links []Link
 	max   int
 
+	// each, when set, takes the links one by one and none is stored; n counts
+	// them against max. The tree walk of a planner needs no slice of them.
+	each func(Link) error
+	n    int
+
 	// alive, when set, is asked every scanSlice bytes of names scanned, so a
 	// parse that outlasts the deadline stops; the same bytes are charged to b.
 	alive func() error
@@ -343,6 +348,13 @@ func (s *linkSink) scan(n int) error {
 }
 
 func (s *linkSink) add(l Link) error {
+	if s.each != nil {
+		if s.n >= s.max {
+			return errLinks()
+		}
+		s.n++
+		return s.each(l)
+	}
 	if len(s.links) >= s.max {
 		return errLinks()
 	}

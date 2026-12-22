@@ -73,6 +73,7 @@ var nativeLimits = odb.Limits{
 	MaxIdxTotalBytes: 512 << 20,
 	MaxObjectBytes:   16 << 20,
 	MaxDeltaWork:     1 << 30,
+	ReadCache:        true,
 }
 
 // nativeStore is the object store a GitRepo shares between its calls (and so
@@ -88,6 +89,7 @@ type nativeStore struct {
 	s       *odb.Store
 	closed  bool
 	refused *refusal // why not s: the open was refused, and objects/pack has not changed since
+	graph   graphCache
 }
 
 const (

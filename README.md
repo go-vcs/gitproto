@@ -72,7 +72,20 @@ pack the first call allocates about 865 632 B (the idx load), later calls about
 reftable (`for-each-ref`, `symbolic-ref`), alternates, a non-SHA-1 object
 format or anything else `odb` refuses, a tag over 1 MiB, a corrupt object, a tag
 chain deeper than 64, and a tag git would refuse (one `cat-file` for the refs
-concerned). Packs come from `pack-objects --revs --stdout`. Every command line is fixed in
+concerned). Packs are written natively by `internal/packwrite` first, with
+`git pack-objects --revs --stdout` as the fallback, chosen before the first byte
+(`GitRepo.NoNativePack` forces git; `MaxPackWriters`, default GOMAXPROCS, bounds
+concurrent native writers; `PackThreads` only feeds git). The fallback applies on
+a refusal or plan bound, an unreadable store, alternates, grafts, shallow, a
+promisor, or a reuse ratio under 0.5 when git is configured. Measured on an
+8672-object repository (plus 224 loose objects; 2026-12-22, load about 5, one core,
+7 interleaved rounds), asked for every ref, the native pack is as large as git's
+(within 0.02 percent) and, with the commit-graph read (`GitRepo.NoCommitGraph`
+turns it off), the native writer takes 1.01 times as long as `git pack-objects`
+walking the graph (37.0 ms against 36.5 ms, level within the A/A spread) and 1.24
+times as long as git answering from a bitmap (29.9 ms);
+for one branch it stores deltas whose base is elsewhere whole and is larger: see
+BENCHMARK.md. Every command line is fixed in
 `gitrepo.go`; no wire input reaches argv (object ids are validated as 40
 lowercase hex digits and written to stdin), no shell is involved, and git runs
 with a minimal environment (`GIT_DIR`, no user or system config, no replace
@@ -366,8 +379,10 @@ inside the objects directory (`os.Root`).
 
 Refused or ignored, and said so: SHA-256 repositories and a non-sha1
 `extensions.objectformat` (`ErrUnsupported`), `objects/info/alternates` with
-entries (refused), idx version 1 (refused), multi-pack-index and commit-graph
-(ignored, they only speed up lookups), http-alternates (not read).
+entries (refused), idx version 1 (refused), multi-pack-index
+(ignored, it only speeds up lookups), a commit-graph (read by the native pack
+writer as a hint, checked whole and dropped when inconsistent or with a replace
+ref; ignored elsewhere), http-alternates (not read).
 
 Tests: git is the oracle (`cat-file --batch-all-objects --batch`) on loose, gc'd,
 repacked with chains 48 deep, REF-delta and mixed repositories, and a pack added
