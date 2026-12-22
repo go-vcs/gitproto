@@ -174,7 +174,16 @@ func (b *builder) check() error {
 
 // read returns an object for parsing, bounded by MaxObjectBytes.
 func (b *builder) read(id packfile.ID) (packfile.Type, []byte, error) {
-	t, data, err := b.src.Read(b.ctx, id, b.lim.MaxObjectBytes)
+	var (
+		t    packfile.Type
+		data []byte
+		err  error
+	)
+	if l, ok := b.src.(lender); ok {
+		t, data, err = l.ReadLent(b.ctx, id, b.lim.MaxObjectBytes, nil)
+	} else {
+		t, data, err = b.src.Read(b.ctx, id, b.lim.MaxObjectBytes)
+	}
 	if err != nil {
 		return 0, nil, err
 	}

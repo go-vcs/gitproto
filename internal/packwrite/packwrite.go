@@ -55,6 +55,13 @@ type Source interface {
 	Type(ctx context.Context, id packfile.ID) (packfile.Type, bool, error)
 }
 
+// lender is a Source that can lend the bytes it holds in a cache: see
+// odb.Store.ReadLent. The planner uses it, and only the planner: what it reads
+// it parses and never modifies, and nothing it reads is written to the pack.
+type lender interface {
+	ReadLent(ctx context.Context, id packfile.ID, max int, work *int64) (packfile.Type, []byte, error)
+}
+
 // Limits bounds a plan. A zero field means its default; a negative one is
 // refused, except MinReuseRatio where it means "no minimum".
 type Limits struct {

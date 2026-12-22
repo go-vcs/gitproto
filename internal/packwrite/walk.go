@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"container/heap"
 	"fmt"
+	"math"
 	"strconv"
 
 	"github.com/go-vcs/gitproto/packfile"
@@ -342,21 +343,30 @@ func (b *builder) walkTree(root packfile.ID) error {
 		if t != packfile.Tree {
 			return refuse("object "+id.String()+" is not a tree", packfile.ErrCorrupt)
 		}
-		links, err := packfile.ParseObject(packfile.Tree, data)
-		if err != nil {
-			return refuse("tree "+id.String(), err)
-		}
-		for _, l := range links {
+		// The links are taken as the parse finds them, none stored. A tree
+		// refused part way has added the objects before the fault, which does
+		// not matter: the plan is refused as a whole.
+		var stop error
+		err = packfile.EachTreeLink(data, math.MaxInt, func(l packfile.Link) error {
 			if err := b.check(); err != nil {
+				stop = err
 				return err
 			}
 			_, added, err := b.add(l.To, l.Want)
 			if err != nil {
+				stop = err
 				return err
 			}
 			if added && l.Want == packfile.Tree {
 				stack = append(stack, l.To)
 			}
+			return nil
+		})
+		if stop != nil {
+			return stop
+		}
+		if err != nil {
+			return refuse("tree "+id.String(), err)
 		}
 	}
 	return nil

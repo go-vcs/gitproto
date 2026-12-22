@@ -888,11 +888,23 @@ func (s *Store) Read(ctx context.Context, id packfile.ID, max int) (packfile.Typ
 // which apply to each call in every case. Calls must not share work at the same
 // time.
 func (s *Store) ReadWithin(ctx context.Context, id packfile.ID, max int, work *int64) (packfile.Type, []byte, error) {
-	t, d, err := s.read(ctx, id, max, work)
+	t, d, err := s.read(ctx, id, max, work, false)
 	return t, d, s.mapClosed(err)
 }
 
-func (s *Store) read(ctx context.Context, id packfile.ID, max int, work *int64) (packfile.Type, []byte, error) {
+// ReadLent is ReadWithin for a caller that only reads what it gets: when the
+// object is held by the delta cache, the cache's own bytes are returned, not a
+// copy. The caller MUST NOT modify them, ever: the cache and every other caller
+// share them. They stay valid for as long as the caller keeps them (the cache
+// drops an entry, it never reuses its memory). Read and ReadWithin still
+// return bytes the caller owns. A planner that parses every tree and commit of
+// a pack and writes none of them is the use it is for.
+func (s *Store) ReadLent(ctx context.Context, id packfile.ID, max int, work *int64) (packfile.Type, []byte, error) {
+	t, d, err := s.read(ctx, id, max, work, true)
+	return t, d, s.mapClosed(err)
+}
+
+func (s *Store) read(ctx context.Context, id packfile.ID, max int, work *int64, lend bool) (packfile.Type, []byte, error) {
 	if max < 0 {
 		return 0, nil, errors.New("odb: negative max")
 	}
@@ -902,7 +914,7 @@ func (s *Store) read(ctx context.Context, id packfile.ID, max int, work *int64) 
 	if max > s.lim.MaxObjectBytes {
 		max = s.lim.MaxObjectBytes
 	}
-	l := &lease{fresh: packRecheck(ctx)}
+	l := &lease{fresh: packRecheck(ctx), lend: lend}
 	defer l.release()
 	t, d, ok, err := s.lookupRead(ctx, l, id, max, work)
 	if ok || !retry(err) {

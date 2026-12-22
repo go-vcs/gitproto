@@ -59,6 +59,7 @@ func (p *pack) unref() error {
 type lease struct {
 	held  []*pack
 	fresh time.Duration // how long a look at a pack file is trusted, see WithPackRecheck
+	lend  bool          // the caller takes the delta cache's bytes without a copy, see ReadLent
 }
 
 func (l *lease) take(p *pack) bool {
@@ -294,6 +295,9 @@ func (s *Store) readPacked(ctx context.Context, l *lease, p *pack, off int64, ma
 			if err := b.takeShared(uint64(len(d))); err != nil {
 				return 0, nil, err
 			}
+			if l.lend {
+				return t, d, nil
+			}
 			return t, append([]byte(nil), d...), nil
 		}
 	}
@@ -364,6 +368,9 @@ func (s *Store) readPacked(ctx context.Context, l *lease, p *pack, off int64, ma
 		if s.dcache != nil && !c.baseLoose {
 			s.dcache.put(deltas[i].p, deltas[i].off, t, cur)
 			if i == 0 {
+				if l.lend {
+					return t, cur, nil
+				}
 				return t, append([]byte(nil), cur...), nil
 			}
 		}
