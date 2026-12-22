@@ -90,10 +90,31 @@ func ParseObject(t Type, data []byte) ([]Link, error) {
 // at most max links of memory, not one per 24 bytes of the object.
 func parseObject(t Type, data []byte, max int) ([]Link, error) {
 	s := &linkSink{max: max}
+	if t == Tree {
+		// One allocation of the right size, not a doubling that zeroes and
+		// copies the links of a large tree several times.
+		s.links = make([]Link, 0, min(treeEntries(data), max))
+	}
 	if err := parseInto(t, data, s); err != nil {
 		return nil, err
 	}
 	return s.links, nil
+}
+
+// treeEntries counts the entries of a tree by their NUL and the 20 bytes that
+// follow it. It trusts nothing: on a malformed tree the count is only a
+// capacity hint, and parseTree decides.
+func treeEntries(data []byte) int {
+	n := 0
+	for len(data) > 0 {
+		j := bytes.IndexByte(data, 0)
+		if j < 0 || len(data) < j+1+20 {
+			break
+		}
+		data = data[j+1+20:]
+		n++
+	}
+	return n
 }
 
 // parseInto parses an object, adding its links to s (which charges them to the
