@@ -78,11 +78,12 @@ concerned). Packs are written natively by `internal/packwrite` first, with
 concurrent native writers; `PackThreads` only feeds git). The fallback applies on
 a refusal or plan bound, an unreadable store, alternates, grafts, shallow, a
 promisor, or a reuse ratio under 0.5 when git is configured. Measured on an
-8672-object repository (plus 224 loose objects; 2026-12-22, load about 8), asked
-for every ref, the native pack is as large as git's (within 0.02 percent) and, with
-the commit-graph read (`GitRepo.NoCommitGraph` turns it off), the native writer
-takes 0.78 to 0.80 times as long as `git pack-objects` walking the graph (31.8 ms
-against 40.9 ms) and 0.99 times as long as git answering from a bitmap (32.2 ms);
+8672-object repository (plus 224 loose objects; 2026-12-22, load about 5, one core,
+7 interleaved rounds), asked for every ref, the native pack is as large as git's
+(within 0.02 percent) and, with the commit-graph read (`GitRepo.NoCommitGraph`
+turns it off), the native writer takes 1.01 times as long as `git pack-objects`
+walking the graph (37.0 ms against 36.5 ms, level within the A/A spread) and 1.24
+times as long as git answering from a bitmap (29.9 ms);
 for one branch it stores deltas whose base is elsewhere whole and is larger: see
 BENCHMARK.md. Every command line is fixed in
 `gitrepo.go`; no wire input reaches argv (object ids are validated as 40

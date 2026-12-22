@@ -300,8 +300,18 @@ pack is byte-identical with and without the graph). `BenchmarkWritePack/native`
 against 48.9 ms, 13,882,578 B/op and 139,932 allocs/op before. CPU profile, flat:
 `syscall.rawsyscalln` 21.1 percent, `runtime.madvise` 10.4, `compress/flate`
 `huffSym` 6.6; `builder.add` is 34.6 percent cumulative. These ratios were taken
-at a load near 8, for git and native alike, in interleaved rounds; a re-run at a
-lower load is still wanted. `GitRepo.NoCommitGraph` turns the graph off; the
+at a load near 8, for git and native alike, in interleaved rounds. Re-run at
+the head that hardens the graph reader (local machine, load 4.9-5.1, one core, 7
+ABBA rounds, 0 skipped, A/A 36.6/37.1 ms):
+
+| Reference                                   | native ms | git ms | ratio |
+|---------------------------------------------|----------:|-------:|------:|
+| git, walk (`pack.useBitmaps=false`)         |      37.0 |   36.5 |  1.01 |
+| git, bitmap (as the fixture is)             |      37.0 |   29.9 |  1.24 |
+
+The walk ratio is inside the A/A spread (1.01), so native is level with git
+walking, not faster; the 0.78-0.80 above does not reproduce at this load.
+Against a bitmap, native is 1.24 times slower. `GitRepo.NoCommitGraph` turns the graph off; the
 graph is ignored with a replace ref, and anything inconsistent in it (checked
 whole, checksum included, at load) is dropped for reading the commits.
 
