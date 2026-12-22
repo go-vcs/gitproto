@@ -316,9 +316,7 @@ func (b *builder) walkCommitsOnce(wants, haves []packfile.ID) ([]*cnode, error) 
 	for _, w := range wants {
 		n, err := fetch(w, true)
 		if err != nil {
-			if errors.Is(err, errGraphForged) {
-				return nil, err
-			}
+			// refuse wraps err, so walkCommits still sees errGraphForged.
 			return nil, refuse("commit "+w.String(), err)
 		}
 		push(n)
