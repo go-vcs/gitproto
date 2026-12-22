@@ -9,8 +9,8 @@ import (
 // off, not set, no error. A crash here is a failure, not a pass.
 func TestScanConfigGraphMissingFile(t *testing.T) {
 	defer func() {
-		if r := recover(); r != nil {
-			t.Errorf("scanConfigGraph crashed instead of answering: %v", r)
+		if recover() != nil {
+			t.Errorf("scanConfigGraph crashed instead of answering")
 		}
 	}()
 	off, set, err := scanConfigGraph(filepath.Join(t.TempDir(), "config"))

@@ -119,19 +119,14 @@ func replaceRefs(common string) bool {
 		return true
 	}
 	pr := filepath.Join(common, "packed-refs")
-	if _, bad, err := nonblock.NotRegular(pr); bad {
-		return true // a FIFO or a device: not read, cannot tell
-	} else if err != nil {
-		return !os.IsNotExist(err)
-	}
+	// Opened without waiting for a writer and read up to a bound: a FIFO
+	// answers EAGAIN, a device or a stream stops at the bound, and both are
+	// "cannot tell".
 	f, err := os.OpenFile(pr, os.O_RDONLY|nonblock.Flag, 0)
 	if err != nil {
 		return !os.IsNotExist(err)
 	}
 	defer f.Close()
-	if st, err := f.Stat(); err != nil || !nonblock.IsRegular(st) {
-		return true
-	}
 	data, err := io.ReadAll(io.LimitReader(f, int64(packedRefsMax)+1))
 	if err != nil || len(data) > packedRefsMax {
 		return true

@@ -130,6 +130,9 @@ func TestGraphCache(t *testing.T) {
 	if c.get(od) != nil {
 		t.Fatal("a graph where there is none")
 	}
+	if c.refused != 0 {
+		t.Errorf("no graph file was counted as a refused graph (%d)", c.refused)
+	}
 	gitIn(t, dir, "commit-graph", "write", "--reachable")
 	// The absence was cached; the new file shows in the stat.
 	g := c.get(od)
