@@ -96,15 +96,23 @@ func TestPlanIsPresizedFromTheObjectCount(t *testing.T) {
 	presizeAt = 8
 	f := newFake()
 	c := lendRepo(f)
-	plan := func(src Source, lim Limits) *Plan {
+	plan := func(src Source, lim Limits) (p *Plan) {
 		t.Helper()
 		lim.MinReuseRatio = -1
+		defer func() {
+			if r := recover(); r != nil {
+				t.Fatalf("NewPlan crashed instead of planning: %v", r)
+			}
+		}()
 		p, err := NewPlan(context.Background(), src, Request{Want: []packfile.ID{c}, Limits: lim})
 		if err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { p.Close() })
 		return p
+	}
+	if got := cap(plan(f, Limits{}).recs); got >= 5000 {
+		t.Errorf("capacity %d for a source with no count", got)
 	}
 	if got := cap(plan(&hintFake{f, 5000}, Limits{}).recs); got != 5000 {
 		t.Errorf("capacity %d, want the hint 5000", got)
