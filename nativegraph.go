@@ -19,10 +19,12 @@ const (
 	// graphTTL bounds how long a loaded graph (or its absence) is believed when
 	// the files that name it show no change.
 	graphTTL = time.Minute
-	// packedRefsMax bounds the packed-refs read to look for replace refs; a
-	// larger file is not scanned and the graph is not used.
-	packedRefsMax = 64 << 20
 )
+
+// packedRefsMax bounds the packed-refs read to look for replace refs; a larger
+// file is not scanned and the graph is not used. A variable only so a test can
+// lower it.
+var packedRefsMax = 64 << 20
 
 // graphCache is the commit-graph of a GitRepo, loaded when the native pack
 // writer first needs it and again when objects/info/commit-graph-chain or
@@ -64,18 +66,12 @@ func (c *graphCache) get(od string) *commitgraph.Graph {
 		return c.g
 	}
 	c.loaded, c.at, c.key, c.g = true, t, key, nil
-	if !key[0].ok && !key[1].ok {
-		return nil
-	}
 	if replaceRefs(filepath.Dir(od)) {
 		return nil // git ignores the graph when a replace ref can change a commit
 	}
-	g, err := commitgraph.Open(od, graphMaxBytes)
-	if err != nil {
-		return nil
-	}
-	c.g = g
-	return g
+	// Open answers nil for no graph and for one it does not trust.
+	c.g, _ = commitgraph.Open(od, graphMaxBytes)
+	return c.g
 }
 
 // replaceRefs reports whether refs/replace/ may hold a ref in the common
@@ -102,7 +98,7 @@ func replaceRefs(common string) bool {
 		return !os.IsNotExist(err)
 	}
 	defer f.Close()
-	data, err := io.ReadAll(io.LimitReader(f, packedRefsMax+1))
+	data, err := io.ReadAll(io.LimitReader(f, int64(packedRefsMax)+1))
 	if err != nil || len(data) > packedRefsMax {
 		return true
 	}
