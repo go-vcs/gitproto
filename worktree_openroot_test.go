@@ -3,6 +3,7 @@ package gitproto_test
 import (
 	"errors"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/go-vcs/gitproto"
@@ -40,6 +41,17 @@ func TestWorktreeOpenRepoFailureIsAnError(t *testing.T) {
 	})
 	r := openTop(t, dir, repo.Options{SkipOwnership: true})
 	wantErr(t, gitproto.OpenSubmodule(r, gitproto.WorktreeOptions{}, "mod"), "injected repository failure")
+}
+
+func TestWorktreeMissingTopGitDirIsAnError(t *testing.T) {
+	dir := submoduleRepo(t)
+	err := gitproto.OpenSubmoduleOfMissingGitDir(dir, filepath.Join(t.TempDir(), "gone"), "mod")
+	if err == nil {
+		t.Fatal("a top repository without a git directory opened its submodule")
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("err = %v, want not-exist", err)
+	}
 }
 
 func TestWorktreeOpenRootOfAnotherDirectoryIsRefused(t *testing.T) {

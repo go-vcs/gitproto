@@ -112,6 +112,23 @@ func SeamOpenRoot(t *testing.T, f func(*os.Root, string) (*os.Root, error)) {
 	t.Cleanup(func() { wtSeam.openRoot = old })
 }
 
+// OpenSubmoduleOfMissingGitDir calls openSubmodule for a repository whose git
+// directory does not exist, over a work tree that does.
+func OpenSubmoduleOfMissingGitDir(workTree, missing string, p string) error {
+	root, err := os.OpenRoot(workTree)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	c := &wtCheck{r: &repo.Repository{WorkTree: workTree, GitDir: missing}, root: root, opt: WorktreeOptions{}.withDefaults()}
+	sub, sroot, err := c.openSubmodule(p)
+	if err == nil {
+		sub.Close()
+		sroot.Close()
+	}
+	return err
+}
+
 func SeamReadNames(t *testing.T, f func(*os.File, int) ([]string, error)) {
 	t.Helper()
 	old := wtSeam.readNames

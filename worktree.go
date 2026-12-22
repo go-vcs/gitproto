@@ -830,8 +830,10 @@ func (c *wtCheck) openSubmodule(p string) (*repo.Repository, *os.Root, error) {
 	}
 	if c.opt.confine == "" {
 		c.opt.confine = base // the top repository
-		// the repository's GitDir is already physical
-		gd := c.r.GitDir
+		gd, err := filepath.EvalSymlinks(c.r.GitDir)
+		if err != nil {
+			return nil, nil, fmt.Errorf("gitproto: worktree: %w", err)
+		}
 		if rel, err := filepath.Rel(base, gd); err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
 			c.opt.confineGit = gd
 		}
