@@ -58,6 +58,7 @@ func (p *pack) unref() error {
 // findPacked and releases them all when it returns.
 type lease struct {
 	held  []*pack
+	room  [2]*pack      // the first packs held live here
 	fresh time.Duration // how long a look at a pack file is trusted, see WithPackRecheck
 	lend  bool          // the caller takes the delta cache's bytes without a copy, see ReadLent
 }
@@ -70,6 +71,9 @@ func (l *lease) take(p *pack) bool {
 	}
 	if !p.acquire() {
 		return false
+	}
+	if l.held == nil {
+		l.held = l.room[:0] // most calls hold one pack: no allocation for it
 	}
 	l.held = append(l.held, p)
 	return true
@@ -214,7 +218,7 @@ type chain struct {
 // base that was already visited (a cycle: possible through REF_DELTA, since an
 // OFS_DELTA base is always strictly earlier in the file).
 func (s *Store) walk(ctx context.Context, l *lease, p *pack, off int64) (chain, error) {
-	c := chain{steps: make([]step, 0, 8)}
+	c := chain{steps: make([]step, 0, 3)}
 	var seen map[visitKey]struct{}
 	for {
 		if err := ctx.Err(); err != nil {

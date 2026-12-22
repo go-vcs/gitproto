@@ -120,6 +120,17 @@ func (e *Entry) RawEntry() *io.SectionReader {
 	return e.section(p)
 }
 
+// RawEntryInto is RawEntry into a reader the caller owns, so that a caller
+// reading many entries allocates none per entry. *s is overwritten.
+func (e *Entry) RawEntryInto(s *io.SectionReader) {
+	p := e.held()
+	if p == nil {
+		*s = *io.NewSectionReader(eofReaderAt{}, 0, 0)
+		return
+	}
+	*s = *io.NewSectionReader(p, e.Offset, int64(e.HeaderLen)+e.DataLen)
+}
+
 func (e *Entry) section(p *pack) *io.SectionReader {
 	return io.NewSectionReader(p, e.Offset, int64(e.HeaderLen)+e.DataLen)
 }

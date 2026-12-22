@@ -197,7 +197,9 @@ type emitter struct {
 	cw  *counter
 	buf []byte
 	hdr []byte
-	zw  *zlib.Writer // taken from deflaters at the first object deflated again
+	sec io.SectionReader // the entry being copied, reused by reuse
+	v   vreader          // its verifier, reused by reuse
+	zw  *zlib.Writer     // taken from deflaters at the first object deflated again
 	// work is what is left of MaxDeltaWork. The plan counted the chains as they
 	// were; the source charges the ones it goes through.
 	work int64
@@ -294,13 +296,14 @@ func (em *emitter) reuse(i int32, r *rec) error {
 	p := em.p
 	e := *p.anchors[r.pack] // a copy shares the anchor's hold on the pack
 	e.Offset, e.HeaderLen, e.DataLen = r.off, int(r.hdrLen), r.dataLen
-	sec := e.RawEntry()
+	e.RawEntryInto(&em.sec)
 	// One read takes the stored header and, usually, the whole entry: the
 	// verifier starts after the header, with the bytes already in its buffer. A
 	// short read leaves the CRC wrong, and the stream read below fails.
-	n, rerr := io.ReadFull(sec, em.buf)
+	n, rerr := io.ReadFull(&em.sec, em.buf)
 	hl := min(int(r.hdrLen), n)
-	v := &vreader{ctx: em.ctx, src: sec, buf: em.buf, pos: hl, end: n, flushed: hl, n: int64(n - hl),
+	v := &em.v // one reader for the whole Write: no allocation per entry
+	*v = vreader{ctx: em.ctx, src: &em.sec, buf: em.buf, pos: hl, end: n, flushed: hl, n: int64(n - hl),
 		crc: crc32.ChecksumIEEE(em.buf[:n])}
 	if rerr != nil {
 		v.srcErr = io.EOF // the section is exhausted: what is buffered is all there is
