@@ -66,9 +66,7 @@ func (p *pack) block(blk int64, dst []byte, in int) (int, error) {
 	if in >= c.valid[slot] {
 		return 0, io.EOF
 	}
-	n := copy(dst, c.data[slot][in:c.valid[slot]])
-	if n < len(dst) && c.valid[slot] < blockSize {
-		return n, io.EOF
-	}
-	return n, nil
+	// A short copy is not an error here: ReadAt asks again for the rest, and the
+	// next block (or this one, past its valid bytes) answers io.EOF.
+	return copy(dst, c.data[slot][in:c.valid[slot]]), nil
 }

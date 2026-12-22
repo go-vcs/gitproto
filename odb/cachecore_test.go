@@ -244,3 +244,39 @@ func TestReadPackedCachedObjectChargesTheCallersWork(t *testing.T) {
 		t.Fatalf("work left %d, want 0: the cached read was not charged", work)
 	}
 }
+
+// A read starts from the nearest cached link of its chain: with the link
+// below the object cached, the shared work counter is charged for one delta
+// applied, not for all of them.
+func TestReadPackedStartsFromACachedLink(t *testing.T) {
+	base := bytes.Repeat([]byte("base line of the chain\n"), 20)
+	want := [][]byte{base}
+	p := newPB()
+	offs := []int64{p.base(packfile.Blob, base)}
+	for i := 1; i <= 3; i++ {
+		next := append(append([]byte(nil), want[i-1]...), "link\n"...)
+		offs = append(offs, p.ofs(packfile.Blob, offs[i-1], len(want[i-1]), next))
+		want = append(want, next)
+	}
+	dir := newObjects(t)
+	p.install(t, dir)
+	ctx := context.Background()
+	const huge = int64(1) << 40
+	spent := func(s *Store) int64 {
+		work := huge
+		_, got, err := s.ReadWithin(ctx, p.ids[3], 1<<20, &work)
+		if err != nil || !bytes.Equal(got, want[3]) {
+			t.Fatalf("read: %v", err)
+		}
+		return huge - work
+	}
+	cold := spent(mustOpen(t, dir, Limits{ReadCache: true}))
+	s := mustOpen(t, dir, Limits{ReadCache: true})
+	if _, _, err := s.Read(ctx, p.ids[2], 1<<20); err != nil {
+		t.Fatal(err)
+	}
+	warm := spent(s)
+	if warm >= cold {
+		t.Fatalf("with the link cached the read was charged %d, cold %d: the cached link was not used", warm, cold)
+	}
+}
