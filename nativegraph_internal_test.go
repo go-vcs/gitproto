@@ -121,6 +121,32 @@ func TestGraphCacheCorrupt(t *testing.T) {
 	}
 }
 
+// With no graph file the answer is nil without looking at the refs: the walk of
+// refs/replace and the read of packed-refs are the cost of the guard.
+func TestNoGraphSkipsTheReplaceRefsScan(t *testing.T) {
+	common := t.TempDir()
+	od := filepath.Join(common, "objects")
+	if err := os.MkdirAll(filepath.Join(common, "refs", "replace"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(od, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(common, "refs", "replace", "x"), []byte("0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	scan := testing.AllocsPerRun(20, func() { replaceRefs(common) })
+	get := testing.AllocsPerRun(20, func() {
+		var c graphCache
+		if c.get(od) != nil {
+			t.Error("a graph where there is none")
+		}
+	})
+	if get >= scan {
+		t.Errorf("get without a graph allocates %v, no less than the refs scan (%v): it scanned", get, scan)
+	}
+}
+
 func TestGraphCache(t *testing.T) {
 	dir := t.TempDir()
 	gitIn(t, dir, "init", "-q")
