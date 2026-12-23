@@ -311,6 +311,21 @@ func TestWorktreeBudgetRunsOutInTheRefFileAndInTheIndexEntries(t *testing.T) {
 	}
 }
 
+// A packed-refs that is one byte more than what is left is read whole and
+// refused by the charge, under that name.
+func TestWorktreePackedRefsOneByteOverIsRefusedByTheCharge(t *testing.T) {
+	dir := wtRepo(t)
+	git(t, dir, "pack-refs", "--all", "--prune")
+	floor := minBudget(t, dir)
+	for b := int64(1); b < floor; b++ {
+		_, err := wtCheck(t, dir, gitproto.WorktreeOptions{MaxTotalBytes: b})
+		if err != nil && strings.Contains(err.Error(), "reading packed-refs would pass") {
+			return
+		}
+	}
+	t.Error("no budget below the floor was refused by the packed-refs charge")
+}
+
 // A gitfile that cannot be opened is refused with the reason it gives.
 func TestWorktreeGitfileOpenErrorIsReported(t *testing.T) {
 	if runtime.GOOS == "windows" || os.Geteuid() == 0 {

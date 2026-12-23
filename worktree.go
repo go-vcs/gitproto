@@ -321,7 +321,7 @@ func packedHead(r *repo.Repository, name string, opt WorktreeOptions) (objects.I
 		return objects.ID{}, ErrUnbornHead
 	}
 	if errors.Is(err, packfile.ErrLimit) && left < limit {
-		return objects.ID{}, fmt.Errorf("gitproto: worktree: reading packed-refs would pass the total of %d bytes (MaxTotalBytes)", opt.MaxTotalBytes)
+		return objects.ID{}, fmt.Errorf("gitproto: worktree: packed-refs is larger than what is left of the total of %d bytes (MaxTotalBytes)", opt.MaxTotalBytes)
 	}
 	if err != nil {
 		return objects.ID{}, fmt.Errorf("gitproto: worktree: reading packed-refs: %w", refRead(err, "packed-refs"))
