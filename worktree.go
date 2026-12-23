@@ -226,7 +226,17 @@ func checkWorktree(ctx context.Context, r *repo.Repository, opt WorktreeOptions,
 	if err != nil {
 		return nil, err
 	}
-	store, err := r.ObjectsContext(ctx, opt.Objects)
+	// The pack indexes the store holds in memory come out of the shared budget
+	// too: its bounds are clamped to what is left, and what it held is charged.
+	lim := opt.Objects
+	left := max(opt.MaxTotalBytes-*opt.spent, 1)
+	if lim.MaxIdxBytes <= 0 || lim.MaxIdxBytes > left {
+		lim.MaxIdxBytes = left
+	}
+	if lim.MaxIdxTotalBytes <= 0 || lim.MaxIdxTotalBytes > left {
+		lim.MaxIdxTotalBytes = left
+	}
+	store, err := r.ObjectsContext(ctx, lim)
 	if err != nil {
 		return nil, fmt.Errorf("gitproto: worktree: object store: %w", err)
 	}
@@ -238,6 +248,9 @@ func checkWorktree(ctx context.Context, r *repo.Repository, opt WorktreeOptions,
 	}
 	want, err := flattenTree(ctx, store, tree, opt)
 	if err != nil {
+		return nil, err
+	}
+	if err := opt.charge("pack indexes", store.IdxBytes()); err != nil {
 		return nil, err
 	}
 	have, err := readIndex(ctx, r, opt)
@@ -528,10 +541,10 @@ func readIndex(ctx context.Context, r *repo.Repository, opt WorktreeOptions) ([]
 	// The parsed entries can hold far more than the file (a version 4 index
 	// stores each path as a suffix of the last), so what Parse may build is what
 	// is left of the budget, and what it built is charged.
-	left := opt.MaxTotalBytes - *opt.spent
-	if left <= 0 {
-		return nil, opt.charge("the index entries", 1)
-	}
+	// A spent budget leaves Parse a bound of one byte, which any entry exceeds,
+	// so the default bound of Parse is never the one that applies.
+	left := max(opt.MaxTotalBytes-*opt.spent, 1)
+	// (the index entries are charged below, once built)
 	es, err := index.Parse(b, index.Limits{MaxEntries: opt.MaxTracked, MaxPath: maxWorktreePath, MaxBytes: left})
 	if err != nil {
 		return nil, fmt.Errorf("gitproto: worktree: %w", err)
@@ -960,6 +973,8 @@ func (c *wtCheck) openSubmodule(p string) (*repo.Repository, *os.Root, error) {
 				sub.WorkTree = dir
 				sub.Bare = false
 			}
+		} else {
+			err = fmt.Errorf("%w (its gitfile: %v)", err, gerr)
 		}
 	}
 	if err != nil {

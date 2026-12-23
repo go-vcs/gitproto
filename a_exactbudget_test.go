@@ -1,0 +1,308 @@
+package gitproto_test
+
+import (
+	"errors"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+
+	"github.com/go-vcs/gitproto"
+	"github.com/go-vcs/gitproto/repo"
+)
+
+// These tests compare two fixtures that differ by a known number of bytes at
+// ONE site and assert that the smallest budget under which the check answers
+// rises by exactly that many bytes (times the number of places the check holds
+// that site). A bound only asserted at "the budget is refused somewhere" lets a
+// check that stops charging a site pass, because the smaller floor is judged
+// against itself.
+
+// shaped is wtRepo's kind of repository with a directory of three one-byte
+// files whose names have the given lengths.
+func shaped(t *testing.T, dirLen, fileLen int) string {
+	t.Helper()
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not installed")
+	}
+	dir := t.TempDir()
+	git(t, dir, "init", "-q", "-b", "main")
+	d := filepath.Join(dir, strings.Repeat("d", dirLen))
+	if err := os.Mkdir(d, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 3; i++ {
+		write(t, filepath.Join(d, string(rune('a'+i))+strings.Repeat("f", fileLen-1)), "x")
+	}
+	git(t, dir, "add", "-A")
+	git(t, dir, "commit", "-q", "-m", "c1")
+	return dir
+}
+
+// A name longer by 8 bytes costs, per path, the bytes of the tree entry, the
+// tree path, the index entry, the path held for the comparison and the two
+// clash lists: six holdings of each file name. A directory name adds five of
+// those per file plus the root tree entry, its own tree path, the directory
+// table twice and the cache-tree extension.
+func TestWorktreeChargesEachPathHolding(t *testing.T) {
+	base := minBudget(t, shaped(t, 4, 4))
+	if got := minBudget(t, shaped(t, 4, 12)) - base; got != 3*6*8 {
+		t.Fatalf("file names 8 bytes longer raised the floor by %d, want %d", got, 3*6*8)
+	}
+	if got := minBudget(t, shaped(t, 12, 4)) - base; got != 20*8 {
+		t.Fatalf("a directory name 8 bytes longer raised the floor by %d, want %d", got, 20*8)
+	}
+}
+
+// The reason for the refusal is named at every stage of the walk: lowering the
+// budget one byte at a time visits the stages in order, and the one that holds
+// the index file's size leaves no budget for the entries, so the parser is
+// refused with the smallest bound it can be given.
+func TestWorktreeIndexEntriesAreRefusedOnTheLastByte(t *testing.T) {
+	dir := wtRepo(t)
+	floor := minBudget(t, dir)
+	first := int64(-1)
+	for b := int64(1); b < floor; b++ {
+		_, err := wtCheck(t, dir, gitproto.WorktreeOptions{MaxTotalBytes: b})
+		if err != nil && strings.Contains(err.Error(), "would hold more than") {
+			first = b
+			wantErr(t, err, "more than 1 bytes")
+			break
+		}
+	}
+	if first < 0 {
+		t.Fatal("the index entries were never refused as holding more than the budget")
+	}
+	_, err := wtCheck(t, dir, gitproto.WorktreeOptions{MaxTotalBytes: first - 1})
+	wantErr(t, err, "reading the index would pass the total")
+}
+
+// What is packed-refs is charged byte for byte, in the repository and in a
+// submodule.
+func TestWorktreeChargesPackedRefsByTheByte(t *testing.T) {
+	plain := wtRepo(t)
+	git(t, plain, "pack-refs", "--all", "--prune")
+	base := minBudget(t, plain)
+
+	padded := wtRepo(t)
+	git(t, padded, "pack-refs", "--all", "--prune")
+	pr := filepath.Join(padded, ".git", "packed-refs")
+	old, err := os.ReadFile(pr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const pad = 4096
+	// Names the same ref again with a longer hash-free comment tail: the
+	// header line is the one place a reader accepts free text.
+	lines := strings.SplitN(string(old), "\n", 2)
+	write(t, pr, lines[0]+strings.Repeat(" ", pad)+"\n"+lines[1])
+	if got := minBudget(t, padded) - base; got != pad {
+		t.Fatalf("%d more bytes of packed-refs raised the floor by %d", pad, got)
+	}
+}
+
+func TestWorktreeChargesSubmodulePackedRefsByTheByte(t *testing.T) {
+	mk := func(pad int) string {
+		dir := sharedModuleRepo(t, 1, 16)
+		mod := filepath.Join(dir, ".git", "modules", "x")
+		git(t, mod, "pack-refs", "--all", "--prune")
+		if pad > 0 {
+			pr := filepath.Join(mod, "packed-refs")
+			old, err := os.ReadFile(pr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			lines := strings.SplitN(string(old), "\n", 2)
+			write(t, pr, lines[0]+strings.Repeat(" ", pad)+"\n"+lines[1])
+		}
+		return dir
+	}
+	base := minBudget(t, mk(0))
+	if got := minBudget(t, mk(2048)) - base; got != 2048 {
+		t.Fatalf("2048 more bytes of submodule packed-refs raised the floor by %d", got)
+	}
+}
+
+// A file longer by a known amount costs that much more to compare.
+func TestWorktreeChargesFileSizeByTheByte(t *testing.T) {
+	mk := func(extra int) string {
+		dir := wtRepo(t)
+		write(t, filepath.Join(dir, "a.txt"), "alpha\n"+strings.Repeat("z", extra))
+		return dir
+	}
+	base := minBudget(t, mk(0))
+	if got := minBudget(t, mk(3000)) - base; got != 3000 {
+		t.Fatalf("3000 more bytes of file raised the floor by %d", got)
+	}
+}
+
+// A longer branch name lengthens HEAD, which is a ref file read under the
+// budget.
+func TestWorktreeChargesTheHEADFile(t *testing.T) {
+	mk := func(name string) string {
+		dir := wtRepo(t)
+		git(t, dir, "branch", "-m", name)
+		return dir
+	}
+	base := minBudget(t, mk("m"))
+	if got := minBudget(t, mk("m"+strings.Repeat("n", 40))) - base; got != 40 {
+		t.Fatalf("a branch name 40 bytes longer raised the floor by %d", got)
+	}
+}
+
+// idxSize is the size of the only pack index under gitdir.
+func idxSize(t *testing.T, gitdir string) int64 {
+	t.Helper()
+	m, err := filepath.Glob(filepath.Join(gitdir, "objects", "pack", "*.idx"))
+	if err != nil || len(m) != 1 {
+		t.Fatalf("want one pack index under %s, got %v (%v)", gitdir, m, err)
+	}
+	fi, err := os.Stat(m[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fi.Size()
+}
+
+// The index of every pack is held in memory, so it is charged to the budget
+// in full, the one of a submodule's store as much as the top one.
+func TestWorktreeChargesPackIndexesByTheByte(t *testing.T) {
+	loose := minBudget(t, wtRepo(t))
+	packed := wtRepo(t)
+	git(t, packed, "repack", "-adq")
+	if got, want := minBudget(t, packed)-loose, idxSize(t, filepath.Join(packed, ".git")); got != want {
+		t.Fatalf("a pack index of %d bytes raised the floor by %d", want, got)
+	}
+	// and the budget bounds what is read of it, not only what is charged after
+	_, err := wtCheck(t, packed, gitproto.WorktreeOptions{MaxTotalBytes: 500})
+	wantErr(t, err, "bound is")
+}
+
+func TestWorktreeChargesSubmodulePackIndexesByTheByte(t *testing.T) {
+	loose := minBudget(t, sharedModuleRepo(t, 1, 16))
+	dir := sharedModuleRepo(t, 1, 16)
+	mod := filepath.Join(dir, ".git", "modules", "x")
+	git(t, mod, "repack", "-adq")
+	if got, want := minBudget(t, dir)-loose, idxSize(t, mod); got != want {
+		t.Fatalf("a submodule pack index of %d bytes raised the floor by %d", want, got)
+	}
+}
+
+// gitfileInfo is what a stat of a submodule's `.git` returns in the tests
+// below: the real file's, with the mode and size replaced.
+type gitfileInfo struct {
+	fs.FileInfo
+	mode fs.FileMode
+	size int64
+}
+
+func (g gitfileInfo) Mode() fs.FileMode { return g.mode }
+func (g gitfileInfo) Size() int64       { return g.size }
+
+// judgeGitfile makes the handle of any file named .git answer with fn's verdict.
+func judgeGitfile(t *testing.T, fn func(fs.FileInfo) (fs.FileInfo, error)) {
+	t.Helper()
+	gitproto.SeamStatFile(t, func(f *os.File) (fs.FileInfo, error) {
+		fi, err := f.Stat()
+		if err == nil && !fi.IsDir() && filepath.Base(f.Name()) == ".git" {
+			return fn(fi)
+		}
+		return fi, err
+	})
+}
+
+// Every way the gitfile read for the narrower confinement can be refused says
+// so, next to the confinement error it was meant to resolve.
+func TestWorktreeGitfileRefusalsAreNamed(t *testing.T) {
+	const usable = "usable size"
+	cases := []struct {
+		name string
+		do   func(t *testing.T, wt string)
+	}{
+		{"larger than the bound", func(t *testing.T, wt string) {
+			gitfile := filepath.Join(wt, "sub", ".git")
+			b, err := os.ReadFile(gitfile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			write(t, gitfile, string(b)+strings.Repeat("\n", 5000))
+		}},
+		{"not a regular file", func(t *testing.T, wt string) {
+			judgeGitfile(t, func(fi fs.FileInfo) (fs.FileInfo, error) {
+				return gitfileInfo{fi, fs.ModeNamedPipe, 10}, nil
+			})
+		}},
+		{"stat fails", func(t *testing.T, wt string) {
+			judgeGitfile(t, func(fi fs.FileInfo) (fs.FileInfo, error) {
+				return nil, errors.New("stat refused")
+			})
+		}},
+		{"grows after the stat", func(t *testing.T, wt string) {
+			gitfile := filepath.Join(wt, "sub", ".git")
+			b, err := os.ReadFile(gitfile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			write(t, gitfile, string(b)+strings.Repeat("\n", 5000))
+			judgeGitfile(t, func(fi fs.FileInfo) (fs.FileInfo, error) {
+				return gitfileInfo{fi, fi.Mode(), 10}, nil
+			})
+		}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			wt, _ := separateTop(t)
+			c.do(t, wt)
+			_, err := wtCheck(t, wt, gitproto.WorktreeOptions{})
+			if !errors.Is(err, repo.ErrConfined) {
+				t.Fatalf("the confinement error is lost: %v", err)
+			}
+			wantErr(t, err, "its gitfile:")
+			wantErr(t, err, usable)
+		})
+	}
+}
+
+// A gitfile that cannot be read is an error carrying the reason.
+func TestWorktreeUnreadableGitfileIsAnError(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("modes are not enforced")
+	}
+	wt, _ := separateTop(t)
+	gitfile := filepath.Join(wt, "sub", ".git")
+	if err := os.Chmod(gitfile, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(gitfile, 0o644) })
+	_, err := wtCheck(t, wt, gitproto.WorktreeOptions{})
+	if err == nil {
+		t.Fatal("a gitfile that cannot be read was accepted")
+	}
+	wantErr(t, err, "permission denied")
+}
+
+// A directory of the work tree that cannot be opened is an error, not an empty
+// directory.
+func TestWorktreeUnopenableDirectoryIsAnError(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("modes are not enforced")
+	}
+	dir := wtRepo(t)
+	d := filepath.Join(dir, "closed")
+	if err := os.Mkdir(d, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(d, "u.txt"), "u")
+	if err := os.Chmod(d, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(d, 0o755) })
+	_, err := wtCheck(t, dir, gitproto.WorktreeOptions{})
+	if err == nil {
+		t.Fatal("a directory that cannot be opened was passed over")
+	}
+	wantErr(t, err, "permission denied")
+}
