@@ -257,7 +257,16 @@ func TestWorktreeRefusesATreeThatWasReadButDoesNotFit(t *testing.T) {
 func TestWorktreeRefusesPackIndexesThatDoNotFitAsSoonAsTheStoreOpens(t *testing.T) {
 	dir := wtRepo(t)
 	floor := minBudget(t, dir)
-	gitproto.SeamIdxBytes(t, func(*odb.Store) int64 { return floor + 1<<20 })
+	// Only the first report is too large: the charge after the walk would be
+	// within the budget, so only the first refusal can answer.
+	calls := 0
+	gitproto.SeamIdxBytes(t, func(s *odb.Store) int64 {
+		calls++
+		if calls == 1 {
+			return floor + 1<<20
+		}
+		return s.IdxBytes()
+	})
 	_, err := wtCheck(t, dir, gitproto.WorktreeOptions{MaxTotalBytes: floor})
 	if err == nil {
 		t.Fatal("a store holding more pack index bytes than the budget was answered")
