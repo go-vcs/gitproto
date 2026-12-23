@@ -7,3 +7,14 @@ func (s *Store) IdxBytes() int64 {
 	defer s.mu.Unlock()
 	return s.idxTotal
 }
+
+// DefaultMaxIdxBytes is the bound on one pack index that Limits applies when
+// MaxIdxBytes is zero. It always fits the address space, so a caller that
+// lowers a bound to what is left of its budget starts from it, never from an
+// unset value.
+func DefaultMaxIdxBytes() int64 {
+	if intBits == 32 {
+		return 1 << 27
+	}
+	return 1 << 30
+}

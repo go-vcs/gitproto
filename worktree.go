@@ -231,12 +231,16 @@ func checkWorktree(ctx context.Context, r *repo.Repository, opt WorktreeOptions,
 	// too: its bounds are clamped to what is left, and what it held is charged.
 	lim := opt.Objects
 	left := max(opt.MaxTotalBytes-*opt.spent, 1)
-	if lim.MaxIdxBytes <= 0 || lim.MaxIdxBytes > left {
-		lim.MaxIdxBytes = left
+	// An unset bound keeps the store's own default (which fits the address
+	// space), so only a smaller remainder lowers it.
+	if lim.MaxIdxBytes <= 0 {
+		lim.MaxIdxBytes = odb.DefaultMaxIdxBytes()
 	}
-	if lim.MaxIdxTotalBytes <= 0 || lim.MaxIdxTotalBytes > left {
-		lim.MaxIdxTotalBytes = left
+	lim.MaxIdxBytes = min(lim.MaxIdxBytes, left)
+	if lim.MaxIdxTotalBytes <= 0 {
+		lim.MaxIdxTotalBytes = 2 * lim.MaxIdxBytes
 	}
+	lim.MaxIdxTotalBytes = min(lim.MaxIdxTotalBytes, left)
 	store, err := r.ObjectsContext(ctx, lim)
 	if err != nil {
 		return nil, fmt.Errorf("gitproto: worktree: object store: %w", err)
