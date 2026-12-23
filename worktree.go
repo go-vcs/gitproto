@@ -284,9 +284,12 @@ func checkWorktree(ctx context.Context, r *repo.Repository, opt WorktreeOptions,
 		idxCharged = max(n, idxCharged)
 		return nil
 	}
-	if err := chargeIdx(); err != nil {
-		return nil, err
-	}
+	// This first charge cannot be refused: the store opened under bounds
+	// clamped to what is left, so what it holds (zero or at least one pack
+	// index header) is within it. It is made so the reads below start from the
+	// budget that remains.
+	idxCharged = store.IdxBytes()
+	*opt.spent += idxCharged
 
 	tree, err := commitTree(ctx, store, head, opt)
 	if err != nil {

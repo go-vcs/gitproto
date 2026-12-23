@@ -218,7 +218,7 @@ func TestWorktreeChargesAPackIndexLoadedDuringTheWalk(t *testing.T) {
 	n := idxSize(t, filepath.Join(ref, ".git"))
 	dir := wtRepo(t)
 	floor := minBudget(t, dir) // loose: no index charged at all
-	var once sync.Once
+	once := new(sync.Once)
 	gitproto.SeamDecodeTree(t, func(b []byte) (*objects.TreeObject, error) {
 		once.Do(func() { git(t, dir, "repack", "-adq") })
 		return objects.DecodeTree(b)
@@ -227,9 +227,34 @@ func TestWorktreeChargesAPackIndexLoadedDuringTheWalk(t *testing.T) {
 		t.Fatalf("floor plus the index %d must hold: %v", n, err)
 	}
 	_, err := wtCheck(t, dir, gitproto.WorktreeOptions{MaxTotalBytes: floor + n - 1})
-	// the index was charged after the walk, so the last byte it needs is the
-	// one a later file read finds missing
 	wantErr(t, err, "would pass the total of")
+	// and some budget is refused by that charge itself, naming the indexes:
+	// the one that holds what was read before it but not the index.
+	// Each try gets a fresh loose repository, since the repack happens once.
+	var named bool
+	// The budgets the charge refuses form an interval n bytes wide, so a step
+	// of n/2 cannot jump over it.
+	for b := floor + n - 1; b > 0 && !named; b -= n / 2 {
+		d := wtRepo(t)
+		once = new(sync.Once)
+		dir = d
+		_, err = wtCheck(t, d, gitproto.WorktreeOptions{MaxTotalBytes: b})
+		named = err != nil && strings.Contains(err.Error(), "pack indexes")
+	}
+	if !named {
+		t.Fatalf("no budget below %d was refused by the charge of the pack index (last error: %v)", floor+n, err)
+	}
+}
+
+// A budget the config alone passes is refused as a budget, not reported as a
+// ref storage that is not the files backend.
+func TestWorktreeConfigRefusalIsABudgetRefusal(t *testing.T) {
+	dir := wtRepo(t)
+	_, err := wtCheck(t, dir, gitproto.WorktreeOptions{MaxTotalBytes: 1})
+	wantErr(t, err, "reading the config would pass the total of 1 bytes")
+	if strings.Contains(err.Error(), "files backend") {
+		t.Fatalf("a budget refusal was reported as a backend mismatch: %v", err)
+	}
 }
 
 func TestWorktreeChargesSubmodulePackIndexesByTheByte(t *testing.T) {
