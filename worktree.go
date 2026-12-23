@@ -1033,7 +1033,10 @@ func (c *wtCheck) gitfileTarget(sroot *os.Root, dir string) (string, error) {
 		return "", errors.New("not a gitfile of a usable size")
 	}
 	b, err := io.ReadAll(io.LimitReader(f, maxGitfile+1))
-	if err != nil || len(b) > maxGitfile {
+	if err != nil {
+		return "", fmt.Errorf("not a gitfile of a usable size: %w", err)
+	}
+	if len(b) > maxGitfile {
 		return "", errors.New("not a gitfile of a usable size")
 	}
 	t, _ := strings.CutPrefix(strings.TrimRight(string(b), "\r\n"), "gitdir: ")
