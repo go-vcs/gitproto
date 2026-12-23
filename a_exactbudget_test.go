@@ -15,6 +15,7 @@ import (
 
 	"github.com/go-vcs/gitproto"
 	"github.com/go-vcs/gitproto/objects"
+	"github.com/go-vcs/gitproto/odb"
 	"github.com/go-vcs/gitproto/repo"
 )
 
@@ -246,6 +247,23 @@ func TestWorktreeRefusesATreeThatWasReadButDoesNotFit(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("no budget below the floor was refused by the charge of a tree's own bytes")
+	}
+}
+
+// The pack indexes the store holds are charged as soon as it opens, so the
+// reads that follow start from the budget that remains. A store that reports
+// more than the budget leaves is refused there, by that charge, and the refusal
+// names the pack indexes.
+func TestWorktreeRefusesPackIndexesThatDoNotFitAsSoonAsTheStoreOpens(t *testing.T) {
+	dir := wtRepo(t)
+	floor := minBudget(t, dir)
+	gitproto.SeamIdxBytes(t, func(*odb.Store) int64 { return floor + 1<<20 })
+	_, err := wtCheck(t, dir, gitproto.WorktreeOptions{MaxTotalBytes: floor})
+	if err == nil {
+		t.Fatal("a store holding more pack index bytes than the budget was answered")
+	}
+	if !strings.Contains(err.Error(), "pack indexes") {
+		t.Fatalf("the refusal does not name the pack indexes: %v", err)
 	}
 }
 

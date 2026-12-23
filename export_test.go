@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/go-vcs/gitproto/objects"
+	"github.com/go-vcs/gitproto/odb"
 	"github.com/go-vcs/gitproto/repo"
 )
 
@@ -21,6 +22,13 @@ func SeamDecodeTree(t *testing.T, f func([]byte) (*objects.TreeObject, error)) {
 	old := wtSeam.decodeTree
 	wtSeam.decodeTree = f
 	t.Cleanup(func() { wtSeam.decodeTree = old })
+}
+
+func SeamIdxBytes(t *testing.T, f func(*odb.Store) int64) {
+	t.Helper()
+	old := wtSeam.idxBytes
+	wtSeam.idxBytes = f
+	t.Cleanup(func() { wtSeam.idxBytes = old })
 }
 
 func SeamLstat(t *testing.T, f func(*os.Root, string) (fs.FileInfo, error)) {

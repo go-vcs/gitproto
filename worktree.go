@@ -277,19 +277,20 @@ func checkWorktree(ctx context.Context, r *repo.Repository, opt WorktreeOptions,
 	// difference.
 	idxCharged := int64(0)
 	chargeIdx := func() error {
-		n := store.IdxBytes()
+		n := wtSeam.idxBytes(store)
 		if err := opt.charge("pack indexes", max(n-idxCharged, 0)); err != nil {
 			return err
 		}
 		idxCharged = max(n, idxCharged)
 		return nil
 	}
-	// This first charge cannot be refused: the store opened under bounds
-	// clamped to what is left, so what it holds (zero or at least one pack
-	// index header) is within it. It is made so the reads below start from the
-	// budget that remains.
-	idxCharged = store.IdxBytes()
-	*opt.spent += idxCharged
+	// The store opened under bounds clamped to what is left, so this first
+	// charge is not refused with a real store; it is kept as a refusal (a test
+	// forces it through the seam) so the reads below start from the budget that
+	// remains whatever the store reports.
+	if err := chargeIdx(); err != nil {
+		return nil, err
+	}
 
 	tree, err := commitTree(ctx, store, head, opt)
 	if err != nil {
@@ -767,7 +768,9 @@ var wtSeam = struct {
 	openRepo    func(string, repo.Options) (*repo.Repository, error)
 	openRoot    func(*os.Root, string) (*os.Root, error)
 	readDir     func(*os.File, int) ([]fs.DirEntry, error)
+	idxBytes    func(*odb.Store) int64
 }{
+	idxBytes:    (*odb.Store).IdxBytes,
 	readDir:     func(f *os.File, n int) ([]fs.DirEntry, error) { return f.ReadDir(n) },
 	openRepo:    repo.Open,
 	openRoot:    func(r *os.Root, p string) (*os.Root, error) { return r.OpenRoot(p) },
