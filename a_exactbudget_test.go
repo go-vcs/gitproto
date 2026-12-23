@@ -3,6 +3,7 @@ package gitproto_test
 import (
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -324,6 +325,31 @@ func TestWorktreePackedRefsOneByteOverIsRefusedByTheCharge(t *testing.T) {
 		}
 	}
 	t.Error("no budget below the floor was refused by the packed-refs charge")
+}
+
+type failingReader struct{}
+
+func (failingReader) Read([]byte) (int, error) { return 0, errors.New("read refused") }
+
+// A gitfile that cannot be read to the end is refused, with the reason.
+func TestWorktreeGitfileReadErrorIsReported(t *testing.T) {
+	wt, _ := separateTop(t)
+	gitproto.SeamOpenRepo(t, func(p string, _ repo.Options) (*repo.Repository, error) {
+		return nil, fmt.Errorf("%s: %w", p, repo.ErrConfined)
+	})
+	gitproto.SeamBody(t, func(r io.Reader) io.Reader {
+		if f, ok := r.(*os.File); ok && filepath.Base(f.Name()) == ".git" {
+			return failingReader{}
+		}
+		return r
+	})
+	_, err := wtCheck(t, wt, gitproto.WorktreeOptions{})
+	if !errors.Is(err, repo.ErrConfined) {
+		t.Fatalf("the confinement error is lost: %v", err)
+	}
+	wantErr(t, err, "its gitfile:")
+	wantErr(t, err, "usable size")
+	wantErr(t, err, "read refused")
 }
 
 // A gitfile that cannot be opened is refused with the reason it gives.
