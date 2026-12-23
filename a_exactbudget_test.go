@@ -10,9 +10,11 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/go-vcs/gitproto"
+	"github.com/go-vcs/gitproto/objects"
 	"github.com/go-vcs/gitproto/repo"
 )
 
@@ -182,6 +184,52 @@ func TestWorktreeChargesPackIndexesByTheByte(t *testing.T) {
 	// and the budget bounds what is read of it, not only what is charged after
 	_, err := wtCheck(t, packed, gitproto.WorktreeOptions{MaxTotalBytes: 500})
 	wantErr(t, err, "bound is")
+}
+
+// The pack indexes are charged as soon as the store is open, before the commit
+// is read: with room for the indexes and one byte more, it is the commit read
+// that is refused, not a later step.
+func TestWorktreeChargesPackIndexesBeforeTheCommitIsRead(t *testing.T) {
+	packed := wtRepo(t)
+	git(t, packed, "repack", "-adq")
+	n := idxSize(t, filepath.Join(packed, ".git"))
+	// the smallest budget that opens the store: what is charged before it, and
+	// the indexes, with nothing left for an object.
+	var err error
+	budget := n
+	for ; budget < n+4096; budget++ {
+		_, err = wtCheck(t, packed, gitproto.WorktreeOptions{MaxTotalBytes: budget})
+		if err != nil && !strings.Contains(err.Error(), "object store") {
+			break
+		}
+	}
+	wantErr(t, err, "reading a commit would pass the total of")
+	if strings.Contains(err.Error(), "a tree") {
+		t.Fatalf("budget %d: the commit was read before the pack indexes were charged: %v", budget, err)
+	}
+}
+
+// A pack that appears while the trees are read (a concurrent repack) has its
+// index loaded then, not when the store opened: it is charged after the walk,
+// and a budget one byte short of everything else plus that index is refused.
+func TestWorktreeChargesAPackIndexLoadedDuringTheWalk(t *testing.T) {
+	ref := wtRepo(t)
+	git(t, ref, "repack", "-adq")
+	n := idxSize(t, filepath.Join(ref, ".git"))
+	dir := wtRepo(t)
+	floor := minBudget(t, dir) // loose: no index charged at all
+	var once sync.Once
+	gitproto.SeamDecodeTree(t, func(b []byte) (*objects.TreeObject, error) {
+		once.Do(func() { git(t, dir, "repack", "-adq") })
+		return objects.DecodeTree(b)
+	})
+	if _, err := wtCheck(t, dir, gitproto.WorktreeOptions{MaxTotalBytes: floor + n}); err != nil {
+		t.Fatalf("floor plus the index %d must hold: %v", n, err)
+	}
+	_, err := wtCheck(t, dir, gitproto.WorktreeOptions{MaxTotalBytes: floor + n - 1})
+	// the index was charged after the walk, so the last byte it needs is the
+	// one a later file read finds missing
+	wantErr(t, err, "would pass the total of")
 }
 
 func TestWorktreeChargesSubmodulePackIndexesByTheByte(t *testing.T) {
