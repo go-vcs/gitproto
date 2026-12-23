@@ -441,21 +441,16 @@ func TestWorktreeRefusesAlternates(t *testing.T) {
 
 func TestWorktreeBounds(t *testing.T) {
 	dir := wtRepo(t)
-	if _, err := wtCheck(t, dir, gitproto.WorktreeOptions{MaxTracked: 1}); err == nil {
-		t.Error("MaxTracked not enforced")
-	}
-	if _, err := wtCheck(t, dir, gitproto.WorktreeOptions{MaxIndexBytes: 10}); err == nil {
-		t.Error("MaxIndexBytes not enforced")
-	}
-	if _, err := wtCheck(t, dir, gitproto.WorktreeOptions{MaxFileBytes: 3}); err == nil {
-		t.Error("MaxFileBytes not enforced")
-	}
-	if _, err := wtCheck(t, dir, gitproto.WorktreeOptions{MaxTreeWork: 100}); err == nil {
-		t.Error("MaxTreeWork not enforced")
-	}
-	if _, err := wtCheck(t, dir, gitproto.WorktreeOptions{MaxWalk: 1}); err == nil {
-		t.Error("MaxWalk not enforced")
-	}
+	_, err := wtCheck(t, dir, gitproto.WorktreeOptions{MaxTracked: 1})
+	wantErr(t, err, "more than 1 paths")
+	_, err = wtCheck(t, dir, gitproto.WorktreeOptions{MaxIndexBytes: 10})
+	wantErr(t, err, "index larger than 10 bytes")
+	_, err = wtCheck(t, dir, gitproto.WorktreeOptions{MaxFileBytes: 3})
+	wantErr(t, err, "over 3")
+	_, err = wtCheck(t, dir, gitproto.WorktreeOptions{MaxTreeWork: 100})
+	wantErr(t, err, "trees worth more than 100 bytes of work")
+	_, err = wtCheck(t, dir, gitproto.WorktreeOptions{MaxWalk: 1})
+	wantErr(t, err, "more than 1 directory entries")
 }
 
 func TestWorktreeCancelled(t *testing.T) {

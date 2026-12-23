@@ -45,17 +45,18 @@ func shaped(t *testing.T, dirLen, fileLen int) string {
 }
 
 // A name longer by 8 bytes costs, per path, the bytes of the tree entry, the
-// tree path, the index entry, the path held for the comparison and the two
-// clash lists: six holdings of each file name. A directory name adds five of
-// those per file plus the root tree entry, its own tree path, the directory
-// table twice and the cache-tree extension.
+// tree path, the decoded tree entry, the index entry, the path held for the
+// comparison and the two clash lists: seven holdings of each file name. A
+// directory name adds six of those per file plus the root tree entry, the
+// decoded root entry, its own tree path, the directory table twice and the
+// cache-tree extension.
 func TestWorktreeChargesEachPathHolding(t *testing.T) {
 	base := minBudget(t, shaped(t, 4, 4))
-	if got := minBudget(t, shaped(t, 4, 12)) - base; got != 3*6*8 {
-		t.Fatalf("file names 8 bytes longer raised the floor by %d, want %d", got, 3*6*8)
+	if got := minBudget(t, shaped(t, 4, 12)) - base; got != 3*7*8 {
+		t.Fatalf("file names 8 bytes longer raised the floor by %d, want %d", got, 3*7*8)
 	}
-	if got := minBudget(t, shaped(t, 12, 4)) - base; got != 20*8 {
-		t.Fatalf("a directory name 8 bytes longer raised the floor by %d, want %d", got, 20*8)
+	if got := minBudget(t, shaped(t, 12, 4)) - base; got != 21*8 {
+		t.Fatalf("a directory name 8 bytes longer raised the floor by %d, want %d", got, 21*8)
 	}
 }
 

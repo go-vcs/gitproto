@@ -232,12 +232,32 @@ func (g *GitRepo) refsOf(ctx context.Context, r *repo.Repository, wantPeel bool)
 // per-worktree refs from its own git directory, the rest from the common one
 // (the Repository routes each name, as git rev-parse --git-path does).
 func checkFilesBackend(r *repo.Repository) error {
+	return checkFilesBackendCharged(r, nil)
+}
+
+// budgetRefusal is an error of the shared byte budget, as opposed to a verdict
+// about the repository: a caller that wraps the other kind must pass this one
+// through as it is.
+type budgetRefusal struct{ err error }
+
+func (e budgetRefusal) Error() string { return e.err.Error() }
+func (e budgetRefusal) Unwrap() error { return e.err }
+
+// checkFilesBackendCharged is checkFilesBackend with the bytes of the config
+// read charged through charge (nil: not charged). A charge that refuses comes
+// back as a budgetRefusal.
+func checkFilesBackendCharged(r *repo.Repository, charge func(what string, n int64) error) error {
 	if _, err := r.Lstat("reftable"); !errors.Is(err, fs.ErrNotExist) {
 		return errUnsupported // present, or unreadable: not "plain files"
 	}
 	cfg, err := r.ReadFile("config", int64(maxConfigBytes))
 	if errors.Is(err, repo.ErrNotRepository) {
 		return refRead(err, "config") // a FIFO or device: git would block on it
+	}
+	if err == nil && charge != nil {
+		if cerr := charge("the config", int64(len(cfg))); cerr != nil {
+			return budgetRefusal{cerr}
+		}
 	}
 	if err != nil || !configIsFilesBackend(cfg) {
 		return errUnsupported

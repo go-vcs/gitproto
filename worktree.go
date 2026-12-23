@@ -35,6 +35,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/go-vcs/gitproto/index"
@@ -161,6 +162,23 @@ func (o WorktreeOptions) charge(what string, n int64) error {
 	return nil
 }
 
+// worktreeBounds are the defaults of the three bounds that size what the check
+// holds in memory.
+type worktreeBounds struct{ treeWork, indexBytes, totalBytes int64 }
+
+// defaultBoundsFor returns the defaults for an int of the given width. The
+// budget is spent on memory, so on a 32-bit build it must stay well under the
+// 2 GiB address space of a process (a version 4 index expands about 61 times,
+// so 66 MB of file reaches 4 GiB of entries).
+func defaultBoundsFor(intBits int) worktreeBounds {
+	if intBits == 32 {
+		return worktreeBounds{treeWork: 64 << 20, indexBytes: 32 << 20, totalBytes: 256 << 20}
+	}
+	return worktreeBounds{treeWork: 512 << 20, indexBytes: 1 << 30, totalBytes: 4 << 30}
+}
+
+func defaultBounds() worktreeBounds { return defaultBoundsFor(strconv.IntSize) }
+
 func (o WorktreeOptions) withDefaults() WorktreeOptions {
 	def := func(v *int, d int) {
 		if *v <= 0 {
@@ -172,14 +190,15 @@ func (o WorktreeOptions) withDefaults() WorktreeOptions {
 			*v = d
 		}
 	}
+	d := defaultBounds()
 	def(&o.MaxTracked, 1<<20)
-	def64(&o.MaxTreeWork, 512<<20)
-	def64(&o.MaxIndexBytes, 1<<30)
+	def64(&o.MaxTreeWork, d.treeWork)
+	def64(&o.MaxIndexBytes, d.indexBytes)
 	def64(&o.MaxFileBytes, 1<<30)
 	def(&o.MaxWalk, 4<<20)
 	def(&o.MaxDifferences, 4096)
 	def(&o.MaxGitlinkDepth, 4)
-	def64(&o.MaxTotalBytes, 4<<30)
+	def64(&o.MaxTotalBytes, d.totalBytes)
 	def(&o.MaxSubmodules, 4096)
 	if o.spent == nil {
 		o.spent = new(int64)
@@ -198,6 +217,9 @@ const (
 	// mapEntryCost is what one key of a map costs beyond its bytes (the string
 	// header, the value and the bucket), as charged to the budget.
 	mapEntryCost = 64
+	// decodedEntryCost is what one decoded tree entry holds beyond its name (the
+	// mode, the id and the string header).
+	decodedEntryCost = 64
 	// readAll asks odb for the most it allows: the store clamps it to its own
 	// Limits.MaxObjectBytes, which is the real bound.
 	readAll = 1<<31 - 1
@@ -220,7 +242,11 @@ func checkWorktree(ctx context.Context, r *repo.Repository, opt WorktreeOptions,
 	if r.WorkTree == "" || r.Bare {
 		return nil, errors.New("gitproto: worktree: the repository has no work tree")
 	}
-	if err := checkFilesBackend(r); err != nil {
+	if err := checkFilesBackendCharged(r, opt.charge); err != nil {
+		var br budgetRefusal
+		if errors.As(err, &br) {
+			return nil, br.err
+		}
 		return nil, fmt.Errorf("gitproto: worktree: ref storage is not the files backend: %w", err)
 	}
 	head, err := resolveHead(r, opt)
@@ -246,6 +272,21 @@ func checkWorktree(ctx context.Context, r *repo.Repository, opt WorktreeOptions,
 		return nil, fmt.Errorf("gitproto: worktree: object store: %w", err)
 	}
 	defer store.Close()
+	// What the store holds of its pack indexes is charged as soon as it is
+	// open, before any object is read; what it loads later is charged by the
+	// difference.
+	idxCharged := int64(0)
+	chargeIdx := func() error {
+		n := store.IdxBytes()
+		if err := opt.charge("pack indexes", max(n-idxCharged, 0)); err != nil {
+			return err
+		}
+		idxCharged = max(n, idxCharged)
+		return nil
+	}
+	if err := chargeIdx(); err != nil {
+		return nil, err
+	}
 
 	tree, err := commitTree(ctx, store, head, opt)
 	if err != nil {
@@ -255,7 +296,7 @@ func checkWorktree(ctx context.Context, r *repo.Repository, opt WorktreeOptions,
 	if err != nil {
 		return nil, err
 	}
-	if err := opt.charge("pack indexes", store.IdxBytes()); err != nil {
+	if err := chargeIdx(); err != nil {
 		return nil, err
 	}
 	have, err := readIndex(ctx, r, opt)
@@ -352,8 +393,29 @@ func lookupPacked(b []byte, name string) (string, bool) {
 	return "", false
 }
 
+// readBounded is the number of bytes a read may return when it is paid out of
+// the shared budget: what is left, plus one byte, so that an object that does not
+// fit is seen to be larger than what is left (the store refuses it from the size
+// in its header, before it inflates anything) and is refused as a budget error.
+func readBounded(opt WorktreeOptions, limit int64) int64 {
+	left := max(opt.MaxTotalBytes-*opt.spent, 0)
+	return min(limit, min(left, math.MaxInt64-1)+1)
+}
+
+// readObject reads the object id, never more than what is left of the budget.
+func readObject(ctx context.Context, s *odb.Store, id objects.ID, what string, opt WorktreeOptions) (packfile.Type, []byte, error) {
+	b := readBounded(opt, readAll)
+	t, data, err := s.Read(ctx, id, int(b))
+	if errors.Is(err, packfile.ErrLimit) && b < readAll {
+		// Either what is left of the budget or the store's own object bound
+		// stopped the read: both are limits, and neither answer was read.
+		return 0, nil, fmt.Errorf("gitproto: worktree: reading %s would pass the total of %d bytes (MaxTotalBytes) or the object bound: %w", what, opt.MaxTotalBytes, err)
+	}
+	return t, data, err
+}
+
 func commitTree(ctx context.Context, s *odb.Store, id objects.ID, opt WorktreeOptions) (objects.ID, error) {
-	t, data, err := s.Read(ctx, id, readAll)
+	t, data, err := readObject(ctx, s, id, "a commit", opt)
 	if err != nil {
 		return objects.ID{}, fmt.Errorf("gitproto: worktree: commit %s: %w", id, err)
 	}
@@ -397,7 +459,7 @@ func flattenTree(ctx context.Context, s *odb.Store, root objects.ID, opt Worktre
 		}
 		es, ok := decoded[id]
 		if !ok {
-			t, data, err := s.Read(ctx, id, readAll)
+			t, data, err := readObject(ctx, s, id, "a tree", opt)
 			if err != nil {
 				return fmt.Errorf("gitproto: worktree: tree %s: %w", id, err)
 			}
@@ -418,6 +480,11 @@ func flattenTree(ctx context.Context, s *odb.Store, root objects.ID, opt Worktre
 				return fmt.Errorf("gitproto: worktree: tree %s: %w", id, err)
 			}
 			es = tr.Entries
+			// The decoded entries stay in the cache until the walk ends: what
+			// they hold beyond the tree's own bytes is paid for.
+			if err := opt.charge("decoded tree entries", decodedTreeCost(es)); err != nil {
+				return err
+			}
 			decoded[id] = es
 		}
 		for _, e := range es {
@@ -461,6 +528,16 @@ func flattenTree(ctx context.Context, s *odb.Store, root objects.ID, opt Worktre
 		return nil, err
 	}
 	return out, nil
+}
+
+// decodedTreeCost is what the decoded entries of a tree hold in memory: one
+// objects.Entry each and the bytes of its name.
+func decodedTreeCost(es []objects.Entry) int64 {
+	n := int64(len(es)) * decodedEntryCost
+	for _, e := range es {
+		n += int64(len(e.Name))
+	}
+	return n
 }
 
 // foldPath is the name a case-insensitive file system (APFS, HFS+, NTFS by
@@ -533,10 +610,15 @@ func checkPathClashes(ctx context.Context, paths []string, opt WorktreeOptions) 
 // ---- index ----
 
 func readIndex(ctx context.Context, r *repo.Repository, opt WorktreeOptions) ([]index.Entry, error) {
-	b, err := r.ReadFile("index", opt.MaxIndexBytes)
+	// The read is cut at what is left of the budget (plus one byte), so that an
+	// index that does not fit is refused from its size, before it is read.
+	bound := readBounded(opt, opt.MaxIndexBytes)
+	b, err := r.ReadFile("index", bound)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
 		return nil, nil // git reads a missing index as an empty one
+	case errors.Is(err, packfile.ErrLimit) && bound < opt.MaxIndexBytes:
+		return nil, fmt.Errorf("gitproto: worktree: reading the index would pass the total of %d bytes (MaxTotalBytes)", opt.MaxTotalBytes)
 	case errors.Is(err, packfile.ErrLimit):
 		return nil, fmt.Errorf("gitproto: worktree: index larger than %d bytes", opt.MaxIndexBytes)
 	case err != nil:
@@ -1043,7 +1125,20 @@ func (c *wtCheck) gitfileTarget(sroot *os.Root, dir string) (string, error) {
 	if len(b) > maxGitfile {
 		return "", errors.New("not a gitfile of a usable size")
 	}
-	t, _ := strings.CutPrefix(strings.TrimRight(string(b), "\r\n"), "gitdir: ")
+	return parseGitfile(b, dir)
+}
+
+// parseGitfile returns the directory a gitfile names, made absolute against dir.
+// As git does (read_gitfile_gently), a file that does not start with "gitdir: "
+// is not a gitfile.
+func parseGitfile(b []byte, dir string) (string, error) {
+	t, ok := strings.CutPrefix(strings.TrimRight(string(b), "\r\n"), "gitdir: ")
+	if !ok {
+		return "", errors.New("not a gitfile: no \"gitdir: \" prefix")
+	}
+	if t == "" || strings.ContainsRune(t, 0) {
+		return "", errors.New("not a gitfile: no usable path")
+	}
 	if !filepath.IsAbs(t) {
 		t = filepath.Join(dir, t)
 	}

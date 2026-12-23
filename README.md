@@ -612,9 +612,13 @@ directory anywhere else is refused with `ErrConfined`, and so is a directory
 reached through a symbolic link. `MaxSubmodules` (default 4096) bounds the
 submodules opened in one call, nested ones included.
 
-`MaxTotalBytes` (default 4 GiB) bounds the bytes hashed or read in one call,
-shared by every submodule (the index bytes, symlink targets and every commit
-and tree read from an object store count too); the per-file `MaxFileBytes`
+`MaxTotalBytes` (default 4 GiB; 256 MiB on a 32-bit platform, where
+`MaxIndexBytes` and `MaxTreeWork` default to 32 MiB and 64 MiB instead of 1 GiB
+and 512 MiB) bounds the bytes hashed or read in one call,
+shared by every submodule (the index bytes and their decoded size, the configs,
+the pack indexes, the decoded trees, symlink targets and every commit
+and tree read from an object store count too; a read larger than what is left
+is refused from its size, before it is read); the per-file `MaxFileBytes`
 alone does not bound the sum. A `ctx` deadline is
 still recommended: hashing a large tree takes time. Directory nesting in the
 untracked walk is capped at 256 levels (one open descriptor per level).

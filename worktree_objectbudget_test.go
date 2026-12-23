@@ -92,9 +92,22 @@ func TestWorktreeTreeReadsAreCharged(t *testing.T) {
 		t.Fatal("a 100 byte budget read a whole repository")
 	}
 	wantErr(t, err, "MaxTotalBytes")
-	// one byte short of every object: the last tree read is the one refused
-	_, err = wtCheck(t, dir, gitproto.WorktreeOptions{MaxTotalBytes: objectBytes(t, dir) - 1})
-	wantErr(t, err, "a tree")
+	// The budget pays for the config, the refs and the pack indexes before the
+	// first object, and every object read is cut at what is left: raising the
+	// budget from the bytes of the objects alone reaches a budget that holds the
+	// commit and refuses a tree.
+	floor := minBudget(t, dir)
+	var found string
+	for b := objectBytes(t, dir); b < floor; b++ {
+		_, err = wtCheck(t, dir, gitproto.WorktreeOptions{MaxTotalBytes: b})
+		if err != nil && strings.Contains(err.Error(), "reading a tree would pass") {
+			found = err.Error()
+			break
+		}
+	}
+	if found == "" {
+		t.Fatalf("no budget below the floor %d was refused at a tree read", floor)
+	}
 }
 
 func TestWorktreeSubmoduleCountIsBounded(t *testing.T) {
