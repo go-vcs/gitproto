@@ -209,6 +209,46 @@ func TestWorktreeChargesPackIndexesBeforeTheCommitIsRead(t *testing.T) {
 	}
 }
 
+// The commit object is charged by the byte: a message longer by 300 bytes, with
+// the same tree, raises the smallest budget that answers by exactly 300.
+func TestWorktreeChargesTheCommitByTheByte(t *testing.T) {
+	dir := wtRepo(t)
+	before := minBudget(t, dir)
+	git(t, dir, "commit", "--amend", "-q", "-m", strings.Repeat("m", 300))
+	short := minBudget(t, dir)
+	git(t, dir, "commit", "--amend", "-q", "-m", strings.Repeat("m", 600))
+	long := minBudget(t, dir)
+	if got := long - short; got != 300 {
+		t.Fatalf("300 more bytes of commit message raised the floor by %d (floor %d before the amend)", got, before)
+	}
+}
+
+// A tree that is read but does not fit is refused by the charge of its own
+// bytes, not by the charge of its decoded entries that comes next: lowering the
+// budget one byte at a time, one budget leaves exactly one byte too few for the
+// tree, and the refusal there names "a tree" and the budget alone (the read's
+// own refusal also names the object bound).
+func TestWorktreeRefusesATreeThatWasReadButDoesNotFit(t *testing.T) {
+	dir := wtRepo(t)
+	floor := minBudget(t, dir)
+	const want = "reading a tree would pass the total of "
+	found := false
+	for b := int64(1); b < floor; b++ {
+		_, err := wtCheck(t, dir, gitproto.WorktreeOptions{MaxTotalBytes: b})
+		if err == nil {
+			t.Fatalf("budget %d, below the floor %d, was answered", b, floor)
+		}
+		msg := err.Error()
+		if strings.Contains(msg, want) && strings.HasSuffix(msg, fmt.Sprintf("%d bytes (MaxTotalBytes)", b)) {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatal("no budget below the floor was refused by the charge of a tree's own bytes")
+	}
+}
+
 // A pack that appears while the trees are read (a concurrent repack) has its
 // index loaded then, not when the store opened: it is charged after the walk,
 // and a budget one byte short of everything else plus that index is refused.
