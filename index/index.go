@@ -25,10 +25,18 @@ import (
 type Limits struct {
 	MaxEntries int // entries
 	MaxPath    int // bytes of one path
+	// MaxBytes bounds what the parsed entries hold in memory: every entry costs
+	// len(Path)+EntryOverhead. A version 4 index stores a path as a suffix of the
+	// previous one, so the entries can be far larger than the file.
+	MaxBytes int64
 }
 
+// EntryOverhead is what Parse counts for an entry beyond the bytes of its path
+// (the size of an Entry and a margin for the slice that holds it).
+const EntryOverhead = 128
+
 // DefaultLimits are the bounds used when Limits is the zero value.
-var DefaultLimits = Limits{MaxEntries: 4 << 20, MaxPath: 4096}
+var DefaultLimits = Limits{MaxEntries: 4 << 20, MaxPath: 4096, MaxBytes: 1 << 30}
 
 // Index flag bits (gitformat-index).
 const (
@@ -69,6 +77,9 @@ func Parse(b []byte, lim Limits) ([]Entry, error) {
 	if lim.MaxPath <= 0 {
 		lim.MaxPath = DefaultLimits.MaxPath
 	}
+	if lim.MaxBytes <= 0 {
+		lim.MaxBytes = DefaultLimits.MaxBytes
+	}
 	if len(b) < 12+20 {
 		return nil, errors.New("index: too short")
 	}
@@ -89,6 +100,11 @@ func Parse(b []byte, lim Limits) ([]Entry, error) {
 	// the slice is made, so a lying header costs nothing.
 	if uint64(count) > uint64(lim.MaxEntries) || uint64(count)*62 > uint64(len(body)) {
 		return nil, fmt.Errorf("index: %d entries (more than the file holds or %d)", count, lim.MaxEntries)
+	}
+	// The entries are held before any path is: the slice first, then each path.
+	held := int64(count) * EntryOverhead
+	if held > lim.MaxBytes {
+		return nil, fmt.Errorf("index: %d entries would hold more than %d bytes (MaxBytes)", count, lim.MaxBytes)
 	}
 	es := make([]Entry, 0, count)
 	var prev []byte
@@ -170,6 +186,9 @@ func Parse(b []byte, lim Limits) ([]Entry, error) {
 		}
 		if len(path) > lim.MaxPath || bytes.IndexByte(path, 0) >= 0 {
 			return nil, errors.New("index: bad path")
+		}
+		if held += int64(len(path)); held > lim.MaxBytes {
+			return nil, fmt.Errorf("index: the entries hold more than %d bytes (MaxBytes)", lim.MaxBytes)
 		}
 		e.Path = string(path)
 		if i > 0 {

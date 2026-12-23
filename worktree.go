@@ -194,6 +194,9 @@ const (
 	maxWorktreePath = 4096
 	treeOpenCost    = 4096
 	maxHeadFile     = 4096
+	// mapEntryCost is what one key of a map costs beyond its bytes (the string
+	// header, the value and the bucket), as charged to the budget.
+	mapEntryCost = 64
 	// readAll asks odb for the most it allows: the store clamps it to its own
 	// Limits.MaxObjectBytes, which is the real bound.
 	readAll = 1<<31 - 1
@@ -219,7 +222,7 @@ func checkWorktree(ctx context.Context, r *repo.Repository, opt WorktreeOptions,
 	if err := checkFilesBackend(r); err != nil {
 		return nil, fmt.Errorf("gitproto: worktree: ref storage is not the files backend: %w", err)
 	}
-	head, err := resolveHead(r)
+	head, err := resolveHead(r, opt)
 	if err != nil {
 		return nil, err
 	}
@@ -237,7 +240,7 @@ func checkWorktree(ctx context.Context, r *repo.Repository, opt WorktreeOptions,
 	if err != nil {
 		return nil, err
 	}
-	have, err := readIndex(r, opt)
+	have, err := readIndex(ctx, r, opt)
 	if err != nil {
 		return nil, err
 	}
@@ -264,15 +267,18 @@ func checkWorktree(ctx context.Context, r *repo.Repository, opt WorktreeOptions,
 // ---- HEAD ----
 
 // resolveHead follows HEAD to a commit id through the ref files only.
-func resolveHead(r *repo.Repository) (objects.ID, error) {
+func resolveHead(r *repo.Repository, opt WorktreeOptions) (objects.ID, error) {
 	name := "HEAD"
 	for i := 0; i <= maxSymrefDepth; i++ {
 		b, err := r.ReadFile(name, maxHeadFile)
 		if errors.Is(err, fs.ErrNotExist) && name != "HEAD" {
-			return packedHead(r, name)
+			return packedHead(r, name, opt)
 		}
 		if err != nil {
 			return objects.ID{}, fmt.Errorf("gitproto: worktree: reading %s: %w", name, err)
+		}
+		if err := opt.charge("a ref file", int64(len(b))); err != nil {
+			return objects.ID{}, err
 		}
 		target, id, err := parseRefContent(b)
 		if err != nil {
@@ -288,13 +294,24 @@ func resolveHead(r *repo.Repository) (objects.ID, error) {
 
 // packedHead looks name up in packed-refs, scanning in place: one pass, no
 // per-line allocation, however many lines (or newlines) the file holds.
-func packedHead(r *repo.Repository, name string) (objects.ID, error) {
-	b, err := r.ReadFile("packed-refs", int64(maxPackedRefsBytes))
+//
+// The file is read in the shared budget (a submodule reads its own), so the
+// read is cut at what is left of it and then charged.
+func packedHead(r *repo.Repository, name string, opt WorktreeOptions) (objects.ID, error) {
+	limit := int64(maxPackedRefsBytes)
+	left := max(opt.MaxTotalBytes-*opt.spent, 0)
+	b, err := r.ReadFile("packed-refs", min(limit, left))
 	if errors.Is(err, fs.ErrNotExist) {
 		return objects.ID{}, ErrUnbornHead
 	}
+	if errors.Is(err, packfile.ErrLimit) && left < limit {
+		return objects.ID{}, fmt.Errorf("gitproto: worktree: reading packed-refs would pass the total of %d bytes (MaxTotalBytes)", opt.MaxTotalBytes)
+	}
 	if err != nil {
 		return objects.ID{}, fmt.Errorf("gitproto: worktree: reading packed-refs: %w", refRead(err, "packed-refs"))
+	}
+	if err := opt.charge("packed-refs", int64(len(b))); err != nil {
+		return objects.ID{}, err
 	}
 	if id, ok := lookupPacked(b, name); ok {
 		return packfile.ParseID(id)
@@ -384,12 +401,20 @@ func flattenTree(ctx context.Context, s *odb.Store, root objects.ID, opt Worktre
 			decoded[id] = es
 		}
 		for _, e := range es {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if total++; total > opt.MaxTracked {
 				return fmt.Errorf("gitproto: worktree: more than %d paths in the HEAD tree", opt.MaxTracked)
 			}
 			p := prefix + e.Name
 			if len(p) > maxWorktreePath {
 				return fmt.Errorf("gitproto: worktree: path of more than %d bytes in the tree", maxWorktreePath)
+			}
+			// Every listing of a tree builds the path again, whether or not the
+			// tree was decoded before, so each is paid for.
+			if err := opt.charge("a tree path", int64(len(p))); err != nil {
+				return err
 			}
 			m := e.Mode.Canonical()
 			switch {
@@ -412,7 +437,7 @@ func flattenTree(ctx context.Context, s *odb.Store, root objects.ID, opt Worktre
 	for p := range out {
 		paths = append(paths, p)
 	}
-	if err := checkPathClashes(paths); err != nil {
+	if err := checkPathClashes(ctx, paths, opt); err != nil {
 		return nil, err
 	}
 	return out, nil
@@ -437,28 +462,46 @@ func foldPath(p string) string {
 // next to `sub/x`). On such a file system the disk keeps only one of them, and a
 // symlink that took the place of a directory would make every file "below" it a
 // read of whatever it points to.
-func checkPathClashes(paths []string) error {
+//
+// What the two maps hold (every folded path, and every distinct folded directory
+// of them) is charged to the budget, and the context is read at every path.
+func checkPathClashes(ctx context.Context, paths []string, opt WorktreeOptions) error {
 	// The caller builds paths from a map: sort, so the pair named in the error
 	// (and which clash is reported first) is the same on every run.
+	if err := opt.charge("the path table", int64(len(paths))*mapEntryCost); err != nil {
+		return err
+	}
 	paths = slices.Clone(paths)
 	slices.Sort(paths)
 	leaves := make(map[string]string, len(paths))
 	dirs := make(map[string]string)
 	for _, p := range paths {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		f := foldPath(p)
 		if other, dup := leaves[f]; dup {
 			return fmt.Errorf("gitproto: worktree: paths %q and %q are one name on a case-insensitive file system", other, p)
+		}
+		if err := opt.charge("the path table", int64(len(f))); err != nil {
+			return err
 		}
 		leaves[f] = p
 		for i := 0; i < len(f); i++ {
 			if f[i] == '/' {
 				if _, ok := dirs[f[:i]]; !ok {
+					if err := opt.charge("the path table", int64(i)+mapEntryCost); err != nil {
+						return err
+					}
 					dirs[f[:i]] = p
 				}
 			}
 		}
 	}
 	for _, p := range paths {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		f := foldPath(p)
 		if q, ok := dirs[f]; ok {
 			return fmt.Errorf("gitproto: worktree: path %q is a file or link, and a directory of %q, on a case-insensitive file system", p, q)
@@ -469,7 +512,7 @@ func checkPathClashes(paths []string) error {
 
 // ---- index ----
 
-func readIndex(r *repo.Repository, opt WorktreeOptions) ([]index.Entry, error) {
+func readIndex(ctx context.Context, r *repo.Repository, opt WorktreeOptions) ([]index.Entry, error) {
 	b, err := r.ReadFile("index", opt.MaxIndexBytes)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
@@ -482,33 +525,53 @@ func readIndex(r *repo.Repository, opt WorktreeOptions) ([]index.Entry, error) {
 	if err := opt.charge("the index", int64(len(b))); err != nil {
 		return nil, err
 	}
-	es, err := index.Parse(b, index.Limits{MaxEntries: opt.MaxTracked, MaxPath: maxWorktreePath})
+	// The parsed entries can hold far more than the file (a version 4 index
+	// stores each path as a suffix of the last), so what Parse may build is what
+	// is left of the budget, and what it built is charged.
+	left := opt.MaxTotalBytes - *opt.spent
+	if left <= 0 {
+		return nil, opt.charge("the index entries", 1)
+	}
+	es, err := index.Parse(b, index.Limits{MaxEntries: opt.MaxTracked, MaxPath: maxWorktreePath, MaxBytes: left})
 	if err != nil {
 		return nil, fmt.Errorf("gitproto: worktree: %w", err)
 	}
+	held := int64(len(es)) * index.EntryOverhead
 	paths := make([]string, 0, len(es))
 	for _, e := range es {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if err := validIndexPath(e.Path); err != nil {
 			return nil, err
 		}
+		held += int64(len(e.Path))
 		if e.Stage == 0 {
 			paths = append(paths, e.Path)
 		}
 	}
-	if err := checkPathClashes(paths); err != nil {
+	if err := opt.charge("the index entries", held); err != nil {
+		return nil, err
+	}
+	if err := checkPathClashes(ctx, paths, opt); err != nil {
 		return nil, err
 	}
 	return es, nil
 }
 
 // validIndexPath refuses what git never stores: an empty, "." or ".." component,
-// a leading or trailing "/", and any spelling of ".git".
+// a leading or trailing "/", and any spelling of ".git"; and a path of more
+// components than a tree of maxTreeDepth levels holds.
 func validIndexPath(p string) error {
+	n := 0
 	for rest, more := p, true; more; {
 		var c string
 		c, rest, more = strings.Cut(rest, "/")
 		if c == "" || c == "." || c == ".." || packfile.IsDotGit(c) {
 			return fmt.Errorf("gitproto: worktree: index path %q has a component git never stores", p)
+		}
+		if n++; n > maxTreeDepth+1 {
+			return fmt.Errorf("gitproto: worktree: index path of more than %d components", maxTreeDepth+1)
 		}
 	}
 	return nil
@@ -769,7 +832,7 @@ func (c *ctxReader) Read(p []byte) (int, error) {
 // git status finds it); otherwise it must be a repository whose HEAD is the
 // recorded commit and whose own work tree is clean, by the same reader.
 func (c *wtCheck) gitlink(p string, id objects.ID) error {
-	f, err := c.root.Open(p)
+	f, err := openDir(c.root, p)
 	if err != nil {
 		return fmt.Errorf("gitproto: worktree: %w", err)
 	}
@@ -912,18 +975,47 @@ func (c *wtCheck) openSubmodule(p string) (*repo.Repository, *os.Root, error) {
 	return sub, sroot, nil
 }
 
+// openDir opens the directory name below root for listing. It never blocks (a
+// FIFO swapped in for the directory opens at once), and what was opened, judged
+// on the handle, must be a directory.
+func openDir(root *os.Root, name string) (*os.File, error) {
+	f, err := root.OpenFile(name, os.O_RDONLY|nonblock.Flag, 0)
+	if err != nil {
+		return nil, err
+	}
+	fi, err := wtSeam.statFile(f)
+	if err == nil && !fi.IsDir() {
+		err = fmt.Errorf("%q is not a directory any more", name)
+	}
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
+// maxGitfile bounds the `.git` file of a submodule.
+const maxGitfile = 4096
+
 // gitfileTarget reads the `.git` gitfile of the submodule held by sroot, at
-// most 4 KiB of it, and returns the directory it names, made absolute against
-// dir. A `.git` that is not a regular gitfile is an error.
+// most maxGitfile bytes of it, and returns the directory it names, made absolute
+// against dir. The file is opened once, without blocking, and judged on that
+// handle: it must be a regular file of a usable size, and the read stops at the
+// bound however the file grows.
 func (c *wtCheck) gitfileTarget(sroot *os.Root, dir string) (string, error) {
-	fi, err := sroot.Lstat(".git")
-	if err != nil || fi.Size() > 4096 {
+	f, err := sroot.OpenFile(".git", os.O_RDONLY|nonblock.Flag, 0)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	fi, err := wtSeam.statFile(f)
+	if err != nil || !nonblock.IsRegular(fi) || fi.Size() > maxGitfile {
 		return "", errors.New("not a gitfile of a usable size")
 	}
-	// The repository package has just parsed this same file (and refused a link
-	// or a device in its place), so its form is known; what is named is judged by where it lands (the confinement), so a
-	// read that fails or a path that is wrong only fails to open.
-	b, _ := sroot.ReadFile(".git")
+	b, err := io.ReadAll(io.LimitReader(f, maxGitfile+1))
+	if err != nil || len(b) > maxGitfile {
+		return "", errors.New("not a gitfile of a usable size")
+	}
 	t, _ := strings.CutPrefix(strings.TrimRight(string(b), "\r\n"), "gitdir: ")
 	if !filepath.IsAbs(t) {
 		t = filepath.Join(dir, t)
@@ -952,7 +1044,7 @@ func (c *wtCheck) untracked(have []index.Entry) error {
 		if name == "" {
 			name = "."
 		}
-		f, err := c.root.Open(name)
+		f, err := openDir(c.root, name)
 		if err != nil {
 			return fmt.Errorf("gitproto: worktree: %w", err)
 		}

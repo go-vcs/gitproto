@@ -3,6 +3,7 @@
 package gitproto
 
 import (
+	"context"
 	"math/rand/v2"
 	"testing"
 )
@@ -44,7 +45,7 @@ func TestCheckPathClashesIsOrderIndependent(t *testing.T) {
 		for i := 0; i < 200; i++ {
 			ps := append([]string(nil), c.paths...)
 			rng.Shuffle(len(ps), func(a, b int) { ps[a], ps[b] = ps[b], ps[a] })
-			err := checkPathClashes(ps)
+			err := checkPathClashes(context.Background(), ps, WorktreeOptions{}.withDefaults())
 			if err == nil || err.Error() != c.want {
 				t.Fatalf("%s, order %q: error %v, want %q", c.name, ps, err, c.want)
 			}

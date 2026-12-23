@@ -265,9 +265,18 @@ func FuzzParse(f *testing.F) {
 		f.Add(build(ver, sample()))
 	}
 	f.Fuzz(func(t *testing.T, b []byte) {
-		es, err := Parse(b, Limits{MaxEntries: 1 << 12, MaxPath: 1 << 12})
+		lim := Limits{MaxEntries: 1 << 12, MaxPath: 1 << 12, MaxBytes: 1 << 20}
+		es, err := Parse(b, lim)
 		if err != nil {
 			return
+		}
+		// the amplification invariant: whatever the encoding, a parse that
+		// succeeded holds no more than it was allowed to
+		if h := held(es); h > lim.MaxBytes {
+			t.Fatalf("a parse holding %d bytes passed a bound of %d", h, lim.MaxBytes)
+		}
+		if _, err := Parse(b, Limits{MaxEntries: 1 << 12, MaxPath: 1 << 12, MaxBytes: held(es) - 1}); err == nil && len(es) > 0 {
+			t.Fatalf("a bound one byte under what %d entries hold still passed", len(es))
 		}
 		for i, e := range es {
 			if e.Path == "" || strings.IndexByte(e.Path, 0) >= 0 {

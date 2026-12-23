@@ -74,11 +74,16 @@ func TestWorktreeSymlinkTargetCountsAgainstTheTotal(t *testing.T) {
 	}
 	git(t, dir, "add", "-A")
 	git(t, dir, "commit", "-q", "-m", "c")
-	idx := objectBytes(t, dir) + fileSize(t, filepath.Join(dir, ".git", "index"))
-	if _, err := wtCheck(t, dir, gitproto.WorktreeOptions{MaxTotalBytes: idx + int64(len("a-long-target"))}); err != nil {
+	floor := objectBytes(t, dir) + fileSize(t, filepath.Join(dir, ".git", "index")) + int64(len("a-long-target"))
+	need := minBudget(t, dir)
+	if need < floor {
+		t.Fatalf("a budget of %d passed, under the %d bytes read", need, floor)
+	}
+	if _, err := wtCheck(t, dir, gitproto.WorktreeOptions{MaxTotalBytes: need}); err != nil {
 		t.Fatal(err)
 	}
-	mustFail(t, dir, gitproto.WorktreeOptions{MaxTotalBytes: idx + int64(len("a-long-target")) - 1}, "a symlink target")
+	// the target is the last thing charged: one byte less is refused there
+	mustFail(t, dir, gitproto.WorktreeOptions{MaxTotalBytes: need - 1}, "a symlink target")
 }
 
 func TestOpenSubmoduleRefusesWhatIsMissing(t *testing.T) {

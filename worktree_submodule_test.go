@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/go-vcs/gitproto"
@@ -200,17 +201,28 @@ func TestWorktreeIgnoreUntrackedSeesTopRelativePaths(t *testing.T) {
 
 func TestWorktreeTotalBytesBudget(t *testing.T) {
 	dir := wtRepo(t)
-	need := objectBytes(t, dir) + fileSize(t, filepath.Join(dir, ".git", "index")) + wtFilesBytes()
-	// the exact total is enough, one byte less is not
+	// what is read from disk, at the least: the index is charged as it decodes
+	// as well, so the smallest budget that passes is more than this
+	floor := objectBytes(t, dir) + fileSize(t, filepath.Join(dir, ".git", "index")) + wtFilesBytes()
+	need := minBudget(t, dir)
+	if need < floor {
+		t.Fatalf("a budget of %d passed, under the %d bytes read", need, floor)
+	}
+	// the smallest passing total is enough, one byte less is not
 	st, err := wtCheck(t, dir, gitproto.WorktreeOptions{MaxTotalBytes: need})
 	if err != nil || !st.Clean() {
 		t.Fatalf("the exact total: %v %+v", err, st)
 	}
 	_, err = wtCheck(t, dir, gitproto.WorktreeOptions{MaxTotalBytes: need - 1})
 	wantErr(t, err, "MaxTotalBytes")
-	// the index counts: a total below its size is refused before any file
-	_, err = wtCheck(t, dir, gitproto.WorktreeOptions{MaxTotalBytes: objectBytes(t, dir) + 100})
-	wantErr(t, err, "the index")
+	// the index counts: some budget below the total is refused at the index
+	// file, before any work tree file is read
+	for b := int64(0); b < need; b += 4 {
+		if _, err := wtCheck(t, dir, gitproto.WorktreeOptions{MaxTotalBytes: b}); err != nil && strings.Contains(err.Error(), "the index") {
+			return
+		}
+	}
+	t.Fatal("no budget was refused at the index file")
 }
 
 func fileSize(t *testing.T, p string) int64 {
@@ -235,10 +247,14 @@ func TestWorktreeTotalBytesIsSharedWithSubmodules(t *testing.T) {
 	dir := submoduleRepo(t)
 	// both repositories together: the top index, its files (and .gitmodules),
 	// the submodule index and its files
-	need := objectBytes(t, dir) + fileSize(t, filepath.Join(dir, ".git", "index")) +
+	floor := objectBytes(t, dir) + fileSize(t, filepath.Join(dir, ".git", "index")) +
 		fileSize(t, filepath.Join(dir, ".gitmodules")) + wtFilesBytes() +
 		objectBytes(t, filepath.Join(dir, "mod")) +
 		fileSize(t, filepath.Join(dir, ".git", "modules", "mod", "index")) + wtFilesBytes()
+	need := minBudget(t, dir)
+	if need < floor {
+		t.Fatalf("a budget of %d passed, under the %d bytes of both repositories", need, floor)
+	}
 	st, err := wtCheck(t, dir, gitproto.WorktreeOptions{MaxTotalBytes: need})
 	if err != nil || !st.Clean() {
 		t.Fatalf("the exact total: %v %+v", err, st)

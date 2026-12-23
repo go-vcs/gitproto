@@ -587,8 +587,14 @@ reads HEAD (loose ref, packed-refs, detached), the commit and its tree through
 
 An error is no answer and must not be read as clean. Bounds: `MaxTracked`,
 `MaxTreeWork` (bytes of distinct trees read, memoised by id: a tree bomb is
-refused), `MaxIndexBytes`, `MaxFileBytes`, `MaxWalk`, `MaxDifferences`, plus the
-`odb` limits (inflate, delta depth and work, cycle detection).
+refused), `MaxIndexBytes`, `MaxFileBytes`, `MaxWalk`, `MaxDifferences`,
+`MaxSubmodules`, and `MaxTotalBytes`, one budget for everything read: files,
+index entries as held in memory (`index.Limits.MaxBytes`, a fixed cost per entry
+plus its path), tree paths, the path tables, ref files and each submodule's
+`packed-refs`. A path of more than 256 directories, in the tree or in the index,
+is refused. A directory or a gitfile that is not what it was a moment ago (a
+FIFO, a file over 4 KiB) is refused without being read. The `odb` limits
+(inflate, delta depth and work, cycle detection) apply as well.
 
 "Clean" means the bytes on disk equal HEAD. It is not the same as an empty
 `git status`: a clean filter (or `core.autocrlf`) can make `git status` call a
