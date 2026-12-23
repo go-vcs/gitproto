@@ -29,6 +29,7 @@ import (
 	"io"
 	"io/fs"
 	"maps"
+	"math"
 	"os"
 	"path"
 	"path/filepath"
@@ -313,7 +314,9 @@ func resolveHead(r *repo.Repository, opt WorktreeOptions) (objects.ID, error) {
 func packedHead(r *repo.Repository, name string, opt WorktreeOptions) (objects.ID, error) {
 	limit := int64(maxPackedRefsBytes)
 	left := max(opt.MaxTotalBytes-*opt.spent, 0)
-	b, err := r.ReadFile("packed-refs", min(limit, left))
+	// One byte more than is left is read, so that a file that does not fit is
+	// seen to be larger than what is left and refused by the charge below.
+	b, err := r.ReadFile("packed-refs", min(limit, min(left, math.MaxInt64-1)+1))
 	if errors.Is(err, fs.ErrNotExist) {
 		return objects.ID{}, ErrUnbornHead
 	}
@@ -543,8 +546,10 @@ func readIndex(ctx context.Context, r *repo.Repository, opt WorktreeOptions) ([]
 	// is left of the budget, and what it built is charged.
 	// A spent budget leaves Parse a bound of one byte, which any entry exceeds,
 	// so the default bound of Parse is never the one that applies.
-	left := max(opt.MaxTotalBytes-*opt.spent, 1)
-	// (the index entries are charged below, once built)
+	// One byte more than is left is allowed to Parse, so that entries that do
+	// not fit are seen to hold more than what is left and refused by the charge
+	// below.
+	left := min(max(opt.MaxTotalBytes-*opt.spent, 0), math.MaxInt64-1) + 1
 	es, err := index.Parse(b, index.Limits{MaxEntries: opt.MaxTracked, MaxPath: maxWorktreePath, MaxBytes: left})
 	if err != nil {
 		return nil, fmt.Errorf("gitproto: worktree: %w", err)

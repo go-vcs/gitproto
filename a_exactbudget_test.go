@@ -2,6 +2,7 @@ package gitproto_test
 
 import (
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -280,6 +281,53 @@ func TestWorktreeUnreadableGitfileIsAnError(t *testing.T) {
 	_, err := wtCheck(t, wt, gitproto.WorktreeOptions{})
 	if err == nil {
 		t.Fatal("a gitfile that cannot be read was accepted")
+	}
+	wantErr(t, err, "permission denied")
+}
+
+// Somewhere between "nothing fits" and "everything fits" the budget runs out
+// while reading the HEAD file, and while holding the index entries: each is
+// refused under its own name.
+func TestWorktreeBudgetRunsOutInTheRefFileAndInTheIndexEntries(t *testing.T) {
+	dir := wtRepo(t)
+	floor := minBudget(t, dir)
+	whats := []string{"reading a ref file would pass", "reading the index entries would pass"}
+	seen := map[string]bool{}
+	for b := int64(1); b < floor; b++ {
+		_, err := wtCheck(t, dir, gitproto.WorktreeOptions{MaxTotalBytes: b})
+		if err == nil {
+			continue
+		}
+		for _, what := range whats {
+			if strings.Contains(err.Error(), what) {
+				seen[what] = true
+			}
+		}
+	}
+	for _, what := range whats {
+		if !seen[what] {
+			t.Errorf("no budget below the floor was refused with %q", what)
+		}
+	}
+}
+
+// A gitfile that cannot be opened is refused with the reason it gives.
+func TestWorktreeGitfileOpenErrorIsReported(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("modes are not enforced")
+	}
+	wt, _ := separateTop(t)
+	gitfile := filepath.Join(wt, "sub", ".git")
+	if err := os.Chmod(gitfile, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(gitfile, 0o644) })
+	gitproto.SeamOpenRepo(t, func(p string, _ repo.Options) (*repo.Repository, error) {
+		return nil, fmt.Errorf("%s: %w", p, repo.ErrConfined)
+	})
+	_, err := wtCheck(t, wt, gitproto.WorktreeOptions{})
+	if !errors.Is(err, repo.ErrConfined) {
+		t.Fatalf("the confinement error is lost: %v", err)
 	}
 	wantErr(t, err, "permission denied")
 }
