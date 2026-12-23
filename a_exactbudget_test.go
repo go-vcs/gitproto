@@ -246,6 +246,25 @@ func TestWorktreeChargesAPackIndexLoadedDuringTheWalk(t *testing.T) {
 	}
 }
 
+// What a decoded tree holds beyond its own bytes is charged, and a budget that
+// covers everything read before it but not that charge is refused by it, with
+// the charge named.
+func TestWorktreeRefusesTheDecodedTreeEntriesByName(t *testing.T) {
+	dir := wtRepo(t)
+	floor := minBudget(t, dir)
+	var named bool
+	var err error
+	// each decoded tree is charged at least one entry's cost (64 bytes), so a
+	// step of 8 cannot jump over the interval its refusal covers
+	for b := floor; b > 0 && !named; b -= 8 {
+		_, err = wtCheck(t, dir, gitproto.WorktreeOptions{MaxTotalBytes: b})
+		named = err != nil && strings.Contains(err.Error(), "decoded tree entries")
+	}
+	if !named {
+		t.Fatalf("no budget up to %d was refused by the charge of the decoded entries (last error: %v)", floor, err)
+	}
+}
+
 // A budget the config alone passes is refused as a budget, not reported as a
 // ref storage that is not the files backend.
 func TestWorktreeConfigRefusalIsABudgetRefusal(t *testing.T) {
