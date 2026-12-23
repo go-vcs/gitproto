@@ -348,7 +348,6 @@ func TestWorktreeGitfileReadErrorIsReported(t *testing.T) {
 		t.Fatalf("the confinement error is lost: %v", err)
 	}
 	wantErr(t, err, "its gitfile:")
-	wantErr(t, err, "usable size")
 	wantErr(t, err, "read refused")
 }
 
