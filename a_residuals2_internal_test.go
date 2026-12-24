@@ -79,6 +79,8 @@ func TestParseGitfile(t *testing.T) {
 		{"empty", "", "", false},
 		{"prefix only", "gitdir: \n", "", false},
 		{"nul", "gitdir: " + abs + "\x00/x\n", "", false},
+		{"embedded newline", "gitdir: a\nb", "", false},
+		{"embedded carriage return", "gitdir: a\rb", "", false},
 	} {
 		got, err := parseGitfile([]byte(c.in), dir)
 		if (err == nil) != c.ok || got != c.want {

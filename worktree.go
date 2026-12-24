@@ -1142,7 +1142,7 @@ func parseGitfile(b []byte, dir string) (string, error) {
 	if !ok {
 		return "", errors.New("not a gitfile: no \"gitdir: \" prefix")
 	}
-	if t == "" || strings.ContainsRune(t, 0) {
+	if t == "" || strings.ContainsRune(t, 0) || strings.ContainsAny(t, "\r\n") {
 		return "", errors.New("not a gitfile: no usable path")
 	}
 	if !filepath.IsAbs(t) {
