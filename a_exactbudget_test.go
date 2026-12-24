@@ -250,6 +250,30 @@ func TestWorktreeRefusesATreeThatWasReadButDoesNotFit(t *testing.T) {
 	}
 }
 
+// The commit likewise: the read is bounded at one byte past what remains, so a
+// budget one byte short of the commit reads it whole, and only the charge of its
+// bytes refuses it, naming the budget and no object bound.
+func TestWorktreeRefusesACommitThatWasReadButDoesNotFit(t *testing.T) {
+	dir := wtRepo(t)
+	floor := minBudget(t, dir)
+	const want = "reading a commit would pass the total of "
+	found := false
+	for b := int64(1); b < floor; b++ {
+		_, err := wtCheck(t, dir, gitproto.WorktreeOptions{MaxTotalBytes: b})
+		if err == nil {
+			t.Fatalf("budget %d, below the floor %d, was answered", b, floor)
+		}
+		msg := err.Error()
+		if strings.Contains(msg, want) && strings.HasSuffix(msg, fmt.Sprintf("%d bytes (MaxTotalBytes)", b)) {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatal("no budget below the floor was refused by the charge of the commit's own bytes")
+	}
+}
+
 // The pack indexes the store holds are charged as soon as it opens, so the
 // reads that follow start from the budget that remains. A store that reports
 // more than the budget leaves is refused there, by that charge, and the refusal
