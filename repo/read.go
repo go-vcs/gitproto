@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/go-vcs/gitproto/internal/nonblock"
+	"github.com/go-vcs/gitproto/internal/winpath"
 	"github.com/go-vcs/gitproto/packfile"
 )
 
@@ -287,6 +288,11 @@ func (c *opener) resolve(from, s string) (string, error) {
 	// Neither Join nor Clean: they remove `x/..` lexically, before the
 	// symlink x is followed, and git applies `..` to what x resolves to.
 	// EvalSymlinks (walkSymlinks) pops `..` from the resolved prefix.
+	// Absolute to git as well, which gives it the current drive; that of from is
+	// the one git has when it runs in the repository.
+	if isWindows && winpath.Rooted(s) {
+		return volumeName(from) + s, nil
+	}
 	if filepath.IsAbs(s) {
 		return s, nil
 	}

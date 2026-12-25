@@ -551,11 +551,92 @@ value is `-`, not `none` (`none::x` would run `git-remote-none`) and not empty
 (`::x` selects the empty name). It does not constrain a helper that
 `remote.<name>.vcs` names, which is why the configuration check comes first.
 
+## Index and work-tree cleanliness: `index`, `CheckWorktree`
+
+`index.Parse(b, index.Limits{})` reads a `.git/index` (DIRC versions 2, 3 and 4,
+prefix-compressed paths included) into `[]index.Entry` (path, mode, id, stage,
+assume-valid, skip-worktree, intent-to-add). Extensions are skipped, never
+trusted (the cache tree is not read); `link` (split index) and an unknown
+required extension are refused. Entries must be strictly ordered, the declared
+count must fit the file, and the trailer must match, or be all zero
+(`index.skipHash`). Fuzzed, corpus committed.
+
+`gitproto.CheckWorktree(ctx, r, opt)` answers "is the work tree identical to
+HEAD?" without running `git`, so no configuration (`core.fsmonitor`, a clean
+filter, a promisor remote's `uploadpack`) can run code or answer for us. It
+reads HEAD (loose ref, packed-refs, detached), the commit and its tree through
+`odb` (every object is hashed on read), the index, and compares the three:
+
+- index against the HEAD tree: a staged change is a difference;
+- every tracked file is hashed (blob header + content, symlink target as git
+  does); cached stat data is never trusted; the executable bit is compared
+  (not on Windows);
+- assume-unchanged and skip-worktree entries are reported (`DiffHidden`), since
+  nothing vouches for them;
+- a file not in the index is untracked: `.gitignore`, `info/exclude` and
+  `core.excludesFile` are not read; `WorktreeOptions.IgnoreUntracked` is the
+  caller's own allow-list;
+- a submodule is compared at its recorded commit and recursed into (depth
+  bound `MaxGitlinkDepth`);
+- never followed: a symlinked parent directory (`DiffType`); a FIFO is not opened
+  blocking;
+- refused with an error: SHA-256 and `compatObjectFormat` (by `repo.Open`),
+  alternates, a split index, paths that clash or collide when case-folded, a
+  `.git` spelling (NTFS, HFS) in a path, a mode other than file, executable,
+  symlink, gitlink or tree.
+
+An error is no answer and must not be read as clean. Bounds: `MaxTracked`,
+`MaxTreeWork` (bytes of distinct trees read, memoised by id: a tree bomb is
+refused), `MaxIndexBytes`, `MaxFileBytes`, `MaxWalk`, `MaxDifferences`,
+`MaxSubmodules`, and `MaxTotalBytes`, one budget for everything read: files,
+index entries as held in memory (`index.Limits.MaxBytes`, a fixed cost per entry
+plus its path), tree paths, the path tables, ref files and each submodule's
+`packed-refs`. A path of more than 256 directories, in the tree or in the index,
+is refused. A directory or a gitfile that is not what it was a moment ago (a
+FIFO, a file over 4 KiB) is refused without being read. The `odb` limits
+(inflate, delta depth and work, cycle detection) apply as well.
+
+"Clean" means the bytes on disk equal HEAD. It is not the same as an empty
+`git status`: a clean filter (or `core.autocrlf`) can make `git status` call a
+file unchanged whose bytes differ, and this check reports that file.
+
+A submodule is opened with the caller's `WorktreeOptions.Repo` (ownership,
+`Confine`, `NoHops`, `Limits`), set to the submodule's work tree and confined to
+the top work tree, at any nesting depth: git's layout of a submodule inside a
+submodule (its git directory under the top `.git/modules`) is supported. Its
+`.git` must be a directory or a gitdir file, never a symbolic link, naming a
+git directory inside the top work tree or, when the top repository's git
+directory lies outside its work tree (`--separate-git-dir`, a linked worktree),
+inside that top git directory (its `modules/`, nested ones included); a git
+directory anywhere else is refused with `ErrConfined`, and so is a directory
+reached through a symbolic link. `MaxSubmodules` (default 4096) bounds the
+submodules opened in one call, nested ones included.
+
+`MaxTotalBytes` (default 4 GiB; 256 MiB on a 32-bit platform, where
+`MaxIndexBytes` and `MaxTreeWork` default to 32 MiB and 64 MiB instead of 1 GiB
+and 512 MiB) bounds the bytes hashed or read in one call,
+shared by every submodule (the index bytes and their decoded size, the configs,
+the pack indexes, the decoded trees, symlink targets and every commit
+and tree read from an object store count too; a read larger than what is left
+is refused from its size, before it is read); the per-file `MaxFileBytes`
+alone does not bound the sum. A `ctx` deadline is
+still recommended: hashing a large tree takes time. Directory nesting in the
+untracked walk is capped at 256 levels (one open descriptor per level).
+`IgnoreUntracked` always receives paths relative to the top work tree, a
+submodule's included.
+
 ## Benchmark
 
 See [BENCHMARK.md](BENCHMARK.md).
 
 ## Bibliography
+
+Opened and used for the index and the clean check (`index/`, `worktree.go`):
+
+- `gitformat-index` (https://git-scm.com/docs/index-format, read 2026-12-19) —
+  header, entry layout v2/v3/v4, flags and extended flags, optional versus
+  required extensions (`link`, `sdir`), trailer checksum. The all-zero trailer
+  of `index.skipHash` is not on that page; it is taken from git's behaviour.
 
 Opened and used (git v2.47.0, `Documentation/`):
 

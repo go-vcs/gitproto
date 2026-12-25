@@ -206,6 +206,13 @@ func isNTFSDotGitmodules(name string) bool {
 // NTFS spellings.
 func isDotGit(name string) bool { return isHFSDotGit(name) || isNTFSDotGit(name) }
 
+// IsDotGit reports whether the path component name is ".git" or one of its
+// spellings that a case-insensitive or Unicode-normalising file system maps to
+// it (".GIT", "git~1", ".git " and ".git." on NTFS, HFS+ ignorable code points),
+// the same test ParseObject applies to a tree entry. A caller that reads paths
+// from an index must refuse such a component too: git never stores one.
+func IsDotGit(name string) bool { return isDotGit(name) }
+
 // isDotGitmodules is the same for ".gitmodules", which must not be a symbolic
 // link (a link to a file outside the tree that git would then read as the
 // submodule configuration).
