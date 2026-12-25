@@ -2,6 +2,7 @@ package gitproto
 
 import (
 	"bytes"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -62,13 +63,15 @@ func TestDecodedTreeCost(t *testing.T) {
 }
 
 func TestParseGitfile(t *testing.T) {
-	dir := filepath.Join(string(filepath.Separator), "w", "sub")
-	abs := filepath.Join(string(filepath.Separator), "g", "x")
+	// A Windows path is absolute only with its volume ("\g\x" is not).
+	root := filepath.VolumeName(os.TempDir()) + string(filepath.Separator)
+	dir := filepath.Join(root, "w", "sub")
+	abs := filepath.Join(root, "g", "x")
 	for _, c := range []struct {
 		name, in, want string
 		ok             bool
 	}{
-		{"relative", "gitdir: ../.git/modules/x\n", filepath.Join(string(filepath.Separator), "w", ".git", "modules", "x"), true},
+		{"relative", "gitdir: ../.git/modules/x\n", filepath.Join(root, "w", ".git", "modules", "x"), true},
 		{"absolute", "gitdir: " + abs + "\n", abs, true},
 		{"no newline", "gitdir: " + abs, abs, true},
 		{"crlf", "gitdir: " + abs + "\r\n", abs, true},
