@@ -30,6 +30,16 @@ func TestWorktreeIOFailuresAreErrors(t *testing.T) {
 		wantErr(t, err, "injected failure")
 		wantErr(t, err, "tree ")
 	})
+	// objects.DecodeTree refuses such a mode today; a decoder that let one
+	// through must not have the path silently left out of the comparison.
+	t.Run("a decoded entry of a kind no checkout has", func(t *testing.T) {
+		dir := wtRepo(t)
+		gitproto.SeamDecodeTree(t, func([]byte) (*objects.TreeObject, error) {
+			return &objects.TreeObject{Entries: []objects.Entry{{Mode: 0o10644, Name: "fifo"}}}, nil
+		})
+		_, err := wtCheck(t, dir, gitproto.WorktreeOptions{})
+		wantErr(t, err, `"fifo" has mode 10644`)
+	})
 	t.Run("a parent that cannot be looked up", func(t *testing.T) {
 		dir := wtRepo(t)
 		gitproto.SeamLstat(t, func(r *os.Root, p string) (fs.FileInfo, error) {

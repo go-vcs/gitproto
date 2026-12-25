@@ -216,6 +216,15 @@ func TestParseRefusals(t *testing.T) {
 	}
 }
 
+// A split index is refused by name, not as one more unknown extension: the
+// message is what tells the user to turn core.splitIndex off.
+func TestParseRefusesASplitIndexByName(t *testing.T) {
+	_, err := Parse(build(2, sample(), extension("link", make([]byte, 4))), Limits{MaxEntries: 100})
+	if err == nil || !strings.Contains(err.Error(), "split index") {
+		t.Fatalf("error %v does not say it is a split index", err)
+	}
+}
+
 func TestParseV4Bad(t *testing.T) {
 	good := build(4, sample())
 	for _, name := range []string{"strip past previous", "unterminated"} {
