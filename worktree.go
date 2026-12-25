@@ -40,6 +40,7 @@ import (
 
 	"github.com/go-vcs/gitproto/index"
 	"github.com/go-vcs/gitproto/internal/nonblock"
+	"github.com/go-vcs/gitproto/internal/winpath"
 	"github.com/go-vcs/gitproto/objects"
 	"github.com/go-vcs/gitproto/odb"
 	"github.com/go-vcs/gitproto/packfile"
@@ -1134,6 +1135,13 @@ func (c *wtCheck) gitfileTarget(sroot *os.Root, dir string) (string, error) {
 	return parseGitfile(b, dir)
 }
 
+// The platform rules of parseGitfile; variables so that a test on any platform
+// can apply the Windows ones.
+var (
+	gitfileWindows = runtime.GOOS == "windows"
+	gitfileVolume  = filepath.VolumeName
+)
+
 // parseGitfile returns the directory a gitfile names, made absolute against dir.
 // As git does (read_gitfile_gently), a file that does not start with "gitdir: "
 // is not a gitfile.
@@ -1145,7 +1153,12 @@ func parseGitfile(b []byte, dir string) (string, error) {
 	if t == "" || strings.ContainsRune(t, 0) || strings.ContainsAny(t, "\r\n") {
 		return "", errors.New("not a gitfile: no usable path")
 	}
-	if !filepath.IsAbs(t) {
+	switch {
+	case gitfileWindows && winpath.Rooted(t):
+		// Absolute to git, which gives it the current drive; that of dir is the
+		// one git has when it runs in the work tree.
+		t = gitfileVolume(dir) + t
+	case !filepath.IsAbs(t):
 		t = filepath.Join(dir, t)
 	}
 	return filepath.Clean(t), nil

@@ -63,7 +63,7 @@ func TestDecodedTreeCost(t *testing.T) {
 }
 
 func TestParseGitfile(t *testing.T) {
-	// A Windows path is absolute only with its volume ("\g\x" is not).
+	// root carries the volume a path rooted on no drive is given on Windows.
 	root := filepath.VolumeName(os.TempDir()) + string(filepath.Separator)
 	dir := filepath.Join(root, "w", "sub")
 	abs := filepath.Join(root, "g", "x")
@@ -73,6 +73,8 @@ func TestParseGitfile(t *testing.T) {
 	}{
 		{"relative", "gitdir: ../.git/modules/x\n", filepath.Join(root, "w", ".git", "modules", "x"), true},
 		{"absolute", "gitdir: " + abs + "\n", abs, true},
+		{"rooted on no drive", "gitdir: /g/x\n", abs, true},
+		{"rooted, native separators", "gitdir: " + filepath.FromSlash("/g/x"), abs, true},
 		{"no newline", "gitdir: " + abs, abs, true},
 		{"crlf", "gitdir: " + abs + "\r\n", abs, true},
 		{"no prefix", abs + "\n", "", false},
