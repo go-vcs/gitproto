@@ -79,6 +79,53 @@ with a minimal environment (`GIT_DIR`, no user or system config, no replace
 objects). A pure-Go object store is a later decision, to be taken from
 measurements; it only has to implement `Repository`.
 
+## Security: a repository names no program to run
+
+A repository's configuration and files can name programs that `git` runs:
+`core.fsmonitor`, hooks, filters, diff and merge drivers, credential helpers,
+aliases and more ([git-config](https://git-scm.com/docs/git-config),
+[githooks](https://git-scm.com/docs/githooks)). gitproto runs `git` itself (see
+above), and is tested to run nothing the repository names. The tests
+(`noexec_unix_test.go`) plant a marker program, hand the hostile repository to
+gitproto and assert the marker was never written. gitproto serves it, except
+with `include.path` and `includeIf`, where it refuses to start `git`
+(`ErrConfigRefused`). For each case below real `git` then runs the marker, as
+the positive control:
+
+- `core.fsmonitor`, `core.hooksPath`, `.git/hooks`, `hook.<name>.command`
+  (control needs git 2.54);
+- filters (`filter.<d>.clean`, `.smudge`, `.process`), also through `attr.tree`;
+- `diff.external`, `diff.<d>.textconv` and `.command`, `difftool.<t>.cmd`,
+  `interactive.diffFilter`, `mergetool.<t>.cmd`, `merge.<d>.driver`;
+- `trailer.<a>.command` and `.cmd`, `tar.<format>.command`,
+  `gc.recentObjectsHook`;
+- `credential.helper`, `core.askPass`, `core.sshCommand`, `core.gitProxy`,
+  `core.editor`, `sequence.editor`, `core.pager`;
+- `gpg.program`, `gpg.openpgp.program`, `gpg.x509.program`, `gpg.ssh.program`,
+  `gpg.ssh.defaultKeyCommand`;
+- `uploadpack.packObjectsHook` (git reads it from protected configuration only,
+  so the control sets it in the global file);
+- `remote.<n>.uploadpack` and `.receivepack`, `ext::` URLs,
+  `core.alternateRefsCommand`, `submodule.<n>.update` (the configuration value;
+  the `.gitmodules` one has no control), `alias`, `include.path`, `includeIf`.
+
+Not tested, because no control runs them unattended: `pager.<command>`,
+`browser.<tool>.cmd`, `man.<tool>.cmd`, the `*.path` keys of `mergetool`,
+`difftool`, `man` and `browser`, `guitool.<name>.cmd`, `sendemail.*`,
+`imap.tunnel` and the `receive-report` hook.
+
+`noexec_static_test.go` reads this module's non-test source, except `testdata`
+and `internal/ci`, under every build tag. It pins the files importing `os/exec`,
+the one `exec.CommandContext` call, every git subcommand passed to it, and every
+symbol taken from `syscall` and `golang.org/x/sys`; `os.StartProcess`, cgo,
+`plugin` and assembly files are refused. It does not see processes started by a
+dependency or another standard package, by `go:linkname` or through reflection.
+The attack tests are Unix only; this is what the tests cover, not a sandbox.
+
+Discovery follows a `.git` file and `commondir` as `git` does, which can lead to
+another repository. A caller serving untrusted directories sets
+`repo.Options.Confine`.
+
 ## What is supported, what is refused
 
 Supported: capability advertisement (`version 2`, `agent`, `ls-refs=unborn`,
