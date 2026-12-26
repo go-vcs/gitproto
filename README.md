@@ -209,6 +209,29 @@ links to it. A store that keeps unreachable objects it did not verify must
 verify them itself or not report them; walking the whole store on every push
 is not done. `TestConnectivityTrustsADanglingStoreObject` holds both sides.
 
+`packfile.CheckReachable(ctx, res, store, refs, tips, opt)` closes that case. It
+runs `CheckConnectivity` first, so it never accepts a push the latter refuses,
+then does what git does: it walks from the tips down to what `refs` (the values
+of the visible refs, peeled or not) reach, and verifies the trees of the commits
+it finds. It is a port of git 2.98's `transfer.connectivityCheck`:
+
+- `ReachFull` (the default, and git's) verifies every tree of every new commit;
+- `ReachIncremental` compares each new commit's trees with its parents' trees and
+  descends only into what differs (git's `tree-verify.c`);
+- `ReachAuto` is incremental for up to 1000 new commits (`AutoCommits`), full
+  beyond.
+
+`ParseReachMode` reads the value of the git setting (`full`, `incremental`,
+`auto`, `auto=<n>`). The work and the live memory of the walk are bounded
+(`MaxWorkBytes`, `MaxLiveBytes`), and a tree deeper than 2048 is refused. With
+no ref in the repository the check is full. One known difference with git: its
+full check does not read what a blob entry names, so it accepts a tree entry
+with a blob mode that points to a tree; this package refuses it in every mode,
+as git's incremental check does. The verdicts are tested against git 2.98's
+`receive-pack` in all modes (`GITPROTO_GIT298`), on adversarial and random
+pushes, and fuzzed (`FuzzReachable`). Timings are in
+[BENCHMARK.md](BENCHMARK.md).
+
 `packfile.CheckReferenced` is the other
 direction: it refuses with `ErrUnreferenced` a pack carrying an object that no
 tip reaches (the bases a thin pack was completed with excepted), so a push

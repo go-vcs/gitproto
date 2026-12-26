@@ -148,6 +148,11 @@ func CheckConnectivity(ctx context.Context, res *Result, st Store, tips []Tip) e
 		return err
 	}
 	defer release()
+	return res.linkCheck(ctx, st, tips)
+}
+
+// linkCheck is CheckConnectivity on a Result already taken.
+func (res *Result) linkCheck(ctx context.Context, st Store, tips []Tip) error {
 	if err := res.alive(ctx); err != nil {
 		return err
 	}
