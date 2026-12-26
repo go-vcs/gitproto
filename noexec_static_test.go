@@ -125,8 +125,10 @@ func TestNoRepoExecStatic(t *testing.T) {
 				switch n := n.(type) {
 				case *ast.SelectorExpr:
 					// Any receiver: GitRepo's cmd and run, called or taken
-					// as a value.
-					if at := map[string]int{"cmd": 1, "run": 2}[n.Sel.Name]; at > 0 {
+					// as a value. They are unexported, so only this
+					// directory's package can name them; a run method in
+					// another package is something else.
+					if at := map[string]int{"cmd": 1, "run": 2}[n.Sel.Name]; at > 0 && !strings.Contains(p, "/") {
 						call, ok := parent.(*ast.CallExpr)
 						if !ok || call.Fun != n || len(call.Args) <= at {
 							t.Errorf("%s: %s: %q used other than in a call with a subcommand", p, fn, n.Sel.Name)
