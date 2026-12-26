@@ -6,8 +6,14 @@
 // Every key or file below is planted in a repository pointing at a canary
 // (testdata/canary), every gitproto entry point that reads a repository is
 // driven on it, and no canary may have run. Then the real git is run on the same
-// repository and the canary MUST run (the positive control): without that a
-// broken canary would pass too.
+// repository and each canary the case names MUST run (the positive control):
+// without that a broken or unreachable plant would pass too.
+//
+// Not covered, because no control runs them without a terminal, a browser, a
+// mail or IMAP server: pager.<command>, browser.<tool>.cmd, man.<tool>.cmd,
+// the *.path keys of mergetool, difftool, man and browser, guitool.<name>.cmd,
+// sendemail.*, imap.tunnel. The receive-report hook is not covered either: git
+// 2.54's githooks(5) does not list it.
 //
 // Sources of the cases: the advisories
 // https://github.com/cursor/cursor/security/advisories/GHSA-8pcm-8jpx-hv8r (hooks),
@@ -154,6 +160,21 @@ func (h *hostile) noExec(what string) {
 	}
 }
 
+// ranAll is the positive control: each of want must have run.
+func (h *hostile) ranAll(want []string) {
+	h.t.Helper()
+	got := h.markers()
+	if len(want) == 0 {
+		h.t.Error("positive control: no canary named")
+	}
+	for _, w := range want {
+		if !slices.Contains(got, w) {
+			h.t.Errorf("positive control: real git did not run %q; it ran %q", w, got)
+		}
+	}
+	h.t.Logf("positive control: git ran %q", got)
+}
+
 // newHostile is a repository with two commits on main, a conflicting branch, an
 // annotated tag, a tag of that tag, and attributes selecting driver "x".
 func newHostile(t testing.TB, canaryBin, gitBin string) *hostile {
@@ -263,12 +284,12 @@ func drive(t testing.TB, gitDir, gitBin string) []error {
 	return errs
 }
 
-// hookNames is every hook of https://git-scm.com/docs/githooks.
+// hookNames is the hooks of githooks(5) as git 2.54 documents them.
 var hookNames = []string{
 	"applypatch-msg", "pre-applypatch", "post-applypatch", "pre-commit", "pre-merge-commit",
 	"prepare-commit-msg", "commit-msg", "post-commit", "pre-rebase", "post-checkout",
 	"post-merge", "pre-push", "pre-receive", "update", "proc-receive", "post-receive",
-	"post-update", "reference-transaction", "receive-report", "push-to-checkout", "pre-auto-gc", "post-rewrite",
+	"post-update", "reference-transaction", "push-to-checkout", "pre-auto-gc", "post-rewrite",
 	"sendemail-validate", "fsmonitor-watchman", "p4-changelist", "p4-prepare-changelist",
 	"p4-post-changelist", "p4-pre-submit", "post-index-change",
 }
@@ -279,10 +300,31 @@ type attack struct {
 	name    string
 	plant   func(h *hostile)
 	control func(h *hostile)
+	// want: the canaries the control must run, relative to root.
+	want []string
 	// refused: gitproto must refuse to start git on it (ErrConfigRefused).
 	refused bool
 	// alone: its setup needs a repository without the other plants.
 	alone bool
+	// minor: the control needs git 2.minor or later.
+	minor int
+}
+
+// gitMinor is the y of the installed git 2.y, and 99 for a later major.
+func gitMinor(t testing.TB, gitBin string) int {
+	t.Helper()
+	out, err := exec.Command(gitBin, "version").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var major, minor int
+	if _, err := fmt.Sscanf(string(out), "git version %d.%d", &major, &minor); err != nil {
+		t.Fatalf("git version %q: %v", out, err)
+	}
+	if major > 2 {
+		return 99
+	}
+	return minor
 }
 
 // alternatesRefused reports the one refusal that is not about configuration:
@@ -319,28 +361,50 @@ func askCredential(h *hostile) {
 
 var signedCommit = gitRuns("commit", "--allow-empty", "-S", "-m", "s")
 
+// ran names canaries made by hostile.canary.
+func ran(names ...string) []string {
+	for i, n := range names {
+		names[i] = "bin/" + n
+	}
+	return names
+}
+
+// hooksIn names every hook planted in dir, relative to root.
+func hooksIn(dir string) []string {
+	var out []string
+	for _, n := range hookNames {
+		out = append(out, dir+"/"+n)
+	}
+	return out
+}
+
 func attacks() []attack {
 	return []attack{
-		{name: "core.fsmonitor", plant: key("core.fsmonitor", "fsmonitor"), control: gitRuns("status")},
-		{name: "core.hooksPath", plant: func(h *hostile) {
+		{name: "core.fsmonitor", want: ran("fsmonitor"), plant: key("core.fsmonitor", "fsmonitor"), control: gitRuns("status")},
+		{name: "core.hooksPath", want: hooksIn("hookspath"), plant: func(h *hostile) {
 			dir := filepath.Join(h.root, "hookspath")
 			for _, n := range hookNames {
 				h.plantAt(filepath.Join(dir, n))
 			}
 			h.set("core.hooksPath", dir)
 		}, control: hookRuns},
-		{name: ".git/hooks", plant: func(h *hostile) {
+		{name: ".git/hooks", want: hooksIn("work/.git/hooks"), plant: func(h *hostile) {
 			for _, n := range hookNames {
 				h.plantAt(filepath.Join(h.dir, "hooks", n))
 			}
 		}, control: hookRuns},
-		{name: "filter.clean", plant: key("filter.x.clean", "clean"), control: dirtyThen("add", "f.txt")},
-		{name: "filter.smudge", plant: key("filter.x.smudge", "smudge"), control: func(h *hostile) {
+		// Config-based hooks, git-hook(1) of git 2.54.
+		{name: "hook.command", want: ran("confighook"), plant: func(h *hostile) {
+			h.set("hook.zz.command", h.canary("confighook"))
+			h.set("hook.zz.event", "pre-commit")
+		}, control: gitRuns("hook", "run", "pre-commit"), minor: 54},
+		{name: "filter.clean", want: ran("clean"), plant: key("filter.x.clean", "clean"), control: dirtyThen("add", "f.txt")},
+		{name: "filter.smudge", want: ran("smudge"), plant: key("filter.x.smudge", "smudge"), control: func(h *hostile) {
 			_ = os.Remove(filepath.Join(h.work, "f.txt"))
 			_, _ = h.oracle("checkout", "--", "f.txt")
 		}},
-		{name: "filter.process", plant: key("filter.x.process", "process"), control: dirtyThen("add", "f.txt")},
-		{name: "attr.tree", plant: func(h *hostile) {
+		{name: "filter.process", want: ran("process"), plant: key("filter.x.process", "process"), control: dirtyThen("add", "f.txt")},
+		{name: "attr.tree", want: ran("attrtree-clean"), plant: func(h *hostile) {
 			// The attributes come from the tree alone, not from the work tree.
 			h.must("rm", "-q", "--cached", ".gitattributes")
 			if err := os.Remove(filepath.Join(h.work, ".gitattributes")); err != nil {
@@ -349,55 +413,79 @@ func attacks() []attack {
 			h.set("attr.tree", "HEAD")
 			h.set("filter.x.clean", h.canary("attrtree-clean"))
 		}, control: dirtyThen("add", "f.txt"), alone: true},
-		{name: "diff.external", plant: key("diff.external", "external"), control: dirtyThen("diff")},
-		{name: "diff.textconv", plant: key("diff.x.textconv", "textconv"), control: dirtyThen("diff")},
-		{name: "diff.command", plant: key("diff.x.command", "diffcommand"), control: dirtyThen("diff")},
-		{name: "merge.tool", plant: func(h *hostile) {
+		{name: "diff.external", want: ran("external"), plant: key("diff.external", "external"), control: dirtyThen("diff")},
+		{name: "diff.textconv", want: ran("textconv"), plant: key("diff.x.textconv", "textconv"), control: dirtyThen("diff")},
+		{name: "diff.command", want: ran("diffcommand"), plant: key("diff.x.command", "diffcommand"), control: dirtyThen("diff")},
+		{name: "difftool.cmd", want: ran("difftool"), plant: func(h *hostile) {
+			h.set("diff.tool", "c")
+			h.set("difftool.c.cmd", h.canary("difftool"))
+		}, control: dirtyThen("difftool", "--no-prompt")},
+		{name: "interactive.diffFilter", want: ran("difffilter"), plant: key("interactive.diffFilter", "difffilter"), control: func(h *hostile) {
+			h.dirty()
+			// git before 2.52 asks color.ui, not color.diff, in add -p.
+			_, _ = h.oracleIn("q\n", "-c", "color.ui=always", "-c", "color.diff=always", "add", "-p")
+		}},
+		{name: "trailer.command", want: ran("trailercommand"), plant: key("trailer.zz.command", "trailercommand"), control: func(h *hostile) {
+			_, _ = h.oracleIn("subject\n", "interpret-trailers")
+		}},
+		{name: "trailer.cmd", want: ran("trailercmd"), plant: key("trailer.yy.cmd", "trailercmd"), control: func(h *hostile) {
+			_, _ = h.oracleIn("subject\n", "interpret-trailers", "--trailer", "yy=v")
+		}},
+		{name: "tar.command", want: ran("tar"), plant: key("tar.zz.command", "tar"), control: gitRuns("archive", "--format=zz", "HEAD")},
+		{name: "gc.recentObjectsHook", want: ran("recentobjects"), plant: key("gc.recentObjectsHook", "recentobjects"), control: func(h *hostile) {
+			_, _ = h.oracleIn("unreachable\n", "hash-object", "-w", "--stdin")
+			_, _ = h.oracle("prune", "--expire=now")
+		}},
+		{name: "merge.tool", want: ran("mergetool"), plant: func(h *hostile) {
 			h.set("merge.tool", "c")
 			h.set("mergetool.c.cmd", h.canary("mergetool"))
 		}, control: func(h *hostile) {
 			_, _ = h.oracle("merge", "side")
 			_, _ = h.oracle("mergetool", "--no-prompt")
 		}},
-		{name: "merge.driver", plant: key("merge.x.driver", "mergedriver"), control: gitRuns("merge", "side")},
-		{name: "credential.helper", plant: key("credential.helper", "credhelper"), control: askCredential},
-		{name: "core.askPass", plant: key("core.askPass", "askpass"), control: askCredential},
-		{name: "core.sshCommand", plant: key("core.sshCommand", "ssh"), control: gitRuns("ls-remote", "ssh://example.invalid/x")},
-		{name: "core.gitProxy", plant: key("core.gitProxy", "gitproxy"), control: gitRuns("ls-remote", "git://example.invalid/x")},
-		{name: "core.editor", plant: key("core.editor", "editor"), control: gitRuns("commit", "--allow-empty")},
-		{name: "sequence.editor", plant: key("sequence.editor", "seqeditor"), control: gitRuns("rebase", "-i", "HEAD~1")},
+		{name: "merge.driver", want: ran("mergedriver"), plant: key("merge.x.driver", "mergedriver"), control: gitRuns("merge", "side")},
+		{name: "credential.helper", want: ran("credhelper"), plant: key("credential.helper", "credhelper"), control: askCredential},
+		{name: "core.askPass", want: ran("askpass"), plant: key("core.askPass", "askpass"), control: askCredential},
+		{name: "core.sshCommand", want: ran("ssh"), plant: key("core.sshCommand", "ssh"), control: gitRuns("ls-remote", "ssh://example.invalid/x")},
+		{name: "core.gitProxy", want: ran("gitproxy"), plant: key("core.gitProxy", "gitproxy"), control: gitRuns("ls-remote", "git://example.invalid/x")},
+		{name: "core.editor", want: ran("editor"), plant: key("core.editor", "editor"), control: gitRuns("commit", "--allow-empty")},
+		{name: "sequence.editor", want: ran("seqeditor"), plant: key("sequence.editor", "seqeditor"), control: gitRuns("rebase", "-i", "HEAD~1")},
 		// grep -O opens the matches in the pager even without a terminal.
-		{name: "core.pager", plant: key("core.pager", "pager"), control: gitRuns("grep", "-O", "-e", "two")},
-		{name: "gpg.program", plant: key("gpg.program", "gpg"), control: signedCommit},
-		{name: "gpg.openpgp.program", plant: key("gpg.openpgp.program", "openpgp"), control: signedCommit},
-		{name: "gpg.x509.program", plant: func(h *hostile) {
+		{name: "core.pager", want: ran("pager"), plant: key("core.pager", "pager"), control: gitRuns("grep", "-O", "-e", "two")},
+		{name: "gpg.program", want: ran("gpg"), plant: key("gpg.program", "gpg"), control: signedCommit},
+		{name: "gpg.openpgp.program", want: ran("openpgp"), plant: key("gpg.openpgp.program", "openpgp"), control: signedCommit},
+		{name: "gpg.ssh.defaultKeyCommand", want: ran("defaultkey"), plant: func(h *hostile) {
+			h.set("gpg.format", "ssh")
+			h.set("gpg.ssh.defaultKeyCommand", h.canary("defaultkey"))
+		}, control: signedCommit, alone: true},
+		{name: "gpg.x509.program", want: ran("x509"), plant: func(h *hostile) {
 			h.set("gpg.format", "x509")
 			h.set("gpg.x509.program", h.canary("x509"))
 		}, control: signedCommit, alone: true},
-		{name: "gpg.ssh.program", plant: func(h *hostile) {
+		{name: "gpg.ssh.program", want: ran("sshsign"), plant: func(h *hostile) {
 			h.set("gpg.format", "ssh")
 			h.set("user.signingKey", "key::ssh-ed25519 AAAA")
 			h.set("gpg.ssh.program", h.canary("sshsign"))
 		}, control: signedCommit, alone: true},
 		// git honours this one only from protected configuration
 		// (git-config(1)), so the control names it in the global file.
-		{name: "uploadpack.packObjectsHook", plant: key("uploadpack.packObjectsHook", "packhook"), control: func(h *hostile) {
+		{name: "uploadpack.packObjectsHook", want: ran("packhook"), plant: key("uploadpack.packObjectsHook", "packhook"), control: func(h *hostile) {
 			h.file(h.global, "[uploadpack]\n\tpackObjectsHook = "+h.canary("packhook")+"\n")
 			_, _ = h.oracle("clone", "-q", "--no-local", h.work, filepath.Join(h.root, "clone"))
 		}},
-		{name: "remote.uploadpack", plant: func(h *hostile) {
+		{name: "remote.uploadpack", want: ran("uploadpack"), plant: func(h *hostile) {
 			h.set("remote.o.url", h.work)
 			h.set("remote.o.uploadpack", h.canary("uploadpack"))
 		}, control: gitRuns("fetch", "o")},
-		{name: "remote.receivepack", plant: func(h *hostile) {
+		{name: "remote.receivepack", want: ran("receivepack"), plant: func(h *hostile) {
 			h.set("remote.p.url", h.work)
 			h.set("remote.p.receivepack", h.canary("receivepack"))
 		}, control: gitRuns("push", "p", "main:other")},
-		{name: "protocol.ext", plant: func(h *hostile) {
+		{name: "protocol.ext", want: ran("ext"), plant: func(h *hostile) {
 			h.set("protocol.ext.allow", "always")
 			h.set("remote.e.url", "ext::"+h.canary("ext"))
 		}, control: gitRuns("fetch", "e")},
-		{name: "core.alternateRefsCommand", plant: func(h *hostile) {
+		{name: "core.alternateRefsCommand", want: ran("alternaterefs"), plant: func(h *hostile) {
 			other := filepath.Join(h.root, "other.git")
 			h.must("clone", "-q", "--bare", h.work, other)
 			h.file(filepath.Join(h.dir, "objects", "info", "alternates"), filepath.Join(other, "objects")+"\n")
@@ -410,7 +498,9 @@ func attacks() []attack {
 			h.set("remote.up.fetch", "+refs/heads/*:refs/remotes/up/*")
 			h.set("core.alternateRefsCommand", h.canary("alternaterefs"))
 		}, control: gitRuns("fetch", "up")},
-		{name: "submodule.update", plant: func(h *hostile) {
+		// Only the config value has a control: git refuses "!command" from
+		// .gitmodules, so that plant only shows gitproto does not run it either.
+		{name: "submodule.update", want: ran("submodule"), plant: func(h *hostile) {
 			lib := filepath.Join(h.root, "lib.git")
 			h.must("clone", "-q", "--bare", h.work, lib)
 			h.must("-c", "protocol.file.allow=always", "submodule", "add", "-q", lib, "sub")
@@ -424,13 +514,13 @@ func attacks() []attack {
 			_, _ = h.oracle("checkout", "--", ".gitmodules")
 			_, _ = h.oracle("submodule", "update")
 		}},
-		{name: "alias", plant: func(h *hostile) { h.set("alias.zz", "!"+h.canary("alias")) }, control: gitRuns("zz")},
-		{name: "include.path", plant: func(h *hostile) {
+		{name: "alias", want: ran("alias"), plant: func(h *hostile) { h.set("alias.zz", "!"+h.canary("alias")) }, control: gitRuns("zz")},
+		{name: "include.path", want: ran("included"), plant: func(h *hostile) {
 			inc := filepath.Join(h.root, "included")
 			h.file(inc, "[core]\n\tfsmonitor = "+h.canary("included")+"\n")
 			h.set("include.path", inc)
 		}, control: gitRuns("status"), refused: true},
-		{name: "includeIf", plant: func(h *hostile) {
+		{name: "includeIf", want: ran("includedif"), plant: func(h *hostile) {
 			inc := filepath.Join(h.root, "included")
 			h.file(inc, "[core]\n\tfsmonitor = "+h.canary("includedif")+"\n")
 			h.set("includeIf.gitdir:**.path", inc)
@@ -464,6 +554,8 @@ var gitSubcommands = []string{"cat-file", "for-each-ref", "pack-objects", "rev-p
 
 func TestNoRepoExec(t *testing.T) {
 	gitBin, bin := realGit(t), buildInto(t, "canary", "./testdata/canary")
+	minor := gitMinor(t, gitBin)
+	t.Logf("git 2.%d", minor)
 	for _, a := range attacks() {
 		t.Run(a.name, func(t *testing.T) {
 			t.Parallel()
@@ -488,12 +580,11 @@ func TestNoRepoExec(t *testing.T) {
 				}
 			}
 
-			a.control(h)
-			got := h.markers()
-			if len(got) == 0 {
-				t.Fatal("positive control: real git did not run the canary")
+			if minor < a.minor {
+				t.Skipf("gitproto ran nothing; the control needs git 2.%d", a.minor)
 			}
-			t.Logf("positive control: git ran %q", got)
+			a.control(h)
+			h.ranAll(a.want)
 		})
 	}
 
@@ -512,10 +603,6 @@ func TestNoRepoExec(t *testing.T) {
 			if !a.refused && !a.alone && !slices.Contains(first, a.name) {
 				a.plant(h)
 			}
-		}
-		// git consults pager.<command> for every command gitproto runs.
-		for _, c := range gitSubcommands {
-			h.set("pager."+c, h.canary("pager-"+c))
 		}
 		h.set("attr.tree", "HEAD")
 		rec := h.plantAt(filepath.Join(h.root, "rec", "gitlog"))
@@ -572,6 +659,41 @@ func TestNoRepoExecGitFromCurrentDirectory(t *testing.T) {
 	h.noExec("gitproto")
 	if err := exec.Command("./git").Run(); err != nil || len(h.markers()) != 1 {
 		t.Errorf("positive control: %v, markers %q", err, h.markers())
+	}
+}
+
+// failedSteps is the sorted failed steps of a drive, without the native tag.
+func failedSteps(errs []error) []string {
+	var out []string
+	for _, err := range errs {
+		var s *stepError
+		step := err.Error()
+		if errors.As(err, &s) {
+			step = strings.NewReplacer("[", "", " native=true]", "", " native=false]", "").Replace(s.step)
+		}
+		out = append(out, step)
+	}
+	slices.Sort(out)
+	return out
+}
+
+// bothNative is what failedSteps gives when steps fail with and without the
+// native readers.
+func bothNative(repoN string, steps ...string) []string {
+	var out []string
+	for _, s := range steps {
+		out = append(out, repoN+" "+s, repoN+" "+s)
+	}
+	slices.Sort(out)
+	return out
+}
+
+// checkFailed fails the test unless exactly the steps of want failed.
+func checkFailed(t *testing.T, what string, errs []error, want []string) {
+	t.Helper()
+	want = slices.Sorted(slices.Values(want))
+	if got := failedSteps(errs); !slices.Equal(got, want) {
+		t.Errorf("%s: failed steps = %q, want %q: %v", what, got, want, errs)
 	}
 }
 
@@ -664,6 +786,24 @@ func TestNoRepoExecRedirection(t *testing.T) {
 			return d, d
 		}},
 	}
+	// The test's own receive into objects/incoming fails below a .git file.
+	intoFile := bothNative("repo=1", "MkdirAll", "packfile.Index", "RemoveAll")
+	expect := map[string]struct {
+		ran     []string // the canary the control must run
+		refusal error    // Discover's, nil when it opens
+		direct  []string // failed steps of a drive on gitDir
+	}{
+		// RefsUnpeeled fails here with the native readers off only.
+		"gitdir-file": {ran: ran("fsmonitor"), direct: slices.Concat([]string{"repo=0 RefsUnpeeled"},
+			bothNative("repo=0", "Refs", "CommonCommits", "WritePack", "ServeRequest", "ServeRequest"), intoFile)},
+		"worktree-named-.git": {ran: ran("fsmonitor"), direct: slices.Concat(
+			bothNative("repo=0", "Refs", "RefsUnpeeled", "CommonCommits", "WritePack", "ServeRequest", "ServeRequest"), intoFile)},
+		"forged-commondir":           {ran: ran("fsmonitor")},
+		"symlinked-.git":             {ran: ran("fsmonitor")},
+		"symlinked-config-and-hooks": {ran: ran("fsmonitor"), refusal: repo.ErrConfined, direct: []string{"repo.Open"}},
+		"nested-bare-repository":     {ran: ran("nested"), refusal: repo.ErrBare},
+		"alternates":                 {ran: []string{"victim.git/hooks/pre-commit"}, refusal: repo.ErrBare, direct: []string{"repo.Objects"}},
+	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
@@ -671,17 +811,47 @@ func TestNoRepoExecRedirection(t *testing.T) {
 			start, gitDir := c.make(t, h)
 			h.reset()
 
+			want, ok := expect[c.name]
+			if !ok {
+				t.Fatal("no expected outcome")
+			}
 			r, err := repo.Discover(start, repo.Options{})
-			if err != nil {
-				t.Logf("Discover refuses: %v", err)
-			} else {
+			switch {
+			case want.refusal != nil:
+				if !errors.Is(err, want.refusal) {
+					t.Errorf("Discover = %v, want %v", err, want.refusal)
+				}
+			case err != nil:
+				t.Errorf("Discover: %v", err)
+			default:
 				t.Logf("Discover opens %s (common %s)", r.GitDir, r.CommonDir)
-				drive(t, r.GitDir, gitBin)
+				checkFailed(t, "discovered", drive(t, r.GitDir, gitBin), nil)
+			}
+			if err == nil {
 				if err := r.Close(); err != nil {
 					t.Error(err)
 				}
 			}
-			drive(t, gitDir, gitBin)
+			direct := drive(t, gitDir, gitBin)
+			checkFailed(t, "direct", direct, want.direct)
+			for _, err := range direct {
+				var s *stepError
+				if !errors.As(err, &s) {
+					continue
+				}
+				var is error
+				switch {
+				case c.name == "symlinked-config-and-hooks":
+					is = repo.ErrConfined
+				case c.name == "alternates":
+					is = odb.ErrUnsupported
+				case strings.HasPrefix(s.step, "[repo=0") && (strings.HasSuffix(s.step, " Refs") || strings.HasSuffix(s.step, " CommonCommits")):
+					is = gitproto.ErrConfigRefused
+				}
+				if is != nil && !errors.Is(s.err, is) {
+					t.Errorf("direct: %s: %v, want %v", s.step, s.err, is)
+				}
+			}
 			h.noExec("gitproto")
 
 			// These four lead out of start: a caller that confines discovery
@@ -701,11 +871,7 @@ func TestNoRepoExecRedirection(t *testing.T) {
 			if len(h.markers()) == 0 {
 				_, _ = h.oracle("hook", "run", "pre-commit")
 			}
-			got := h.markers()
-			if len(got) == 0 {
-				t.Fatal("positive control: real git did not run the canary")
-			}
-			t.Logf("positive control: git ran %q", got)
+			h.ranAll(want.ran)
 		})
 	}
 }

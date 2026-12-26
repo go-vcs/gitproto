@@ -85,11 +85,37 @@ A repository's configuration and files can name programs that `git` runs:
 `core.fsmonitor`, hooks, filters, diff and merge drivers, credential helpers,
 aliases and more ([git-config](https://git-scm.com/docs/git-config),
 [githooks](https://git-scm.com/docs/githooks)). gitproto runs `git` itself (see
-above), and nothing the repository names. The tests (`noexec_unix_test.go`)
-plant a marker program under each such key, serve the hostile repository and
-assert the marker was never written, with real `git` as the positive control.
-`noexec_static_test.go` pins the one place production code starts a process.
-Unix only; this is what the tests cover, not a sandbox.
+above), and is tested to run nothing the repository names. The tests
+(`noexec_unix_test.go`) plant a marker program, serve the hostile repository and
+assert the marker was never written; for each case below real `git` then runs
+the marker, as the positive control:
+
+- `core.fsmonitor`, `core.hooksPath`, `.git/hooks`, `hook.<name>.command`
+  (control needs git 2.54);
+- filters (`filter.<d>.clean`, `.smudge`, `.process`), also through `attr.tree`;
+- `diff.external`, `diff.<d>.textconv` and `.command`, `difftool.<t>.cmd`,
+  `interactive.diffFilter`, `mergetool.<t>.cmd`, `merge.<d>.driver`;
+- `trailer.<a>.command` and `.cmd`, `tar.<format>.command`,
+  `gc.recentObjectsHook`;
+- `credential.helper`, `core.askPass`, `core.sshCommand`, `core.gitProxy`,
+  `core.editor`, `sequence.editor`, `core.pager`;
+- `gpg.program`, `gpg.openpgp.program`, `gpg.x509.program`, `gpg.ssh.program`,
+  `gpg.ssh.defaultKeyCommand`;
+- `uploadpack.packObjectsHook` (git reads it from protected configuration only,
+  so the control sets it in the global file);
+- `remote.<n>.uploadpack` and `.receivepack`, `ext::` URLs,
+  `core.alternateRefsCommand`, `submodule.<n>.update` (the configuration value;
+  the `.gitmodules` one has no control), `alias`, `include.path`, `includeIf`.
+
+Not tested, because no control runs them unattended: `pager.<command>`,
+`browser.<tool>.cmd`, `man.<tool>.cmd`, the `*.path` keys of `mergetool`,
+`difftool`, `man` and `browser`, `guitool.<name>.cmd`, `sendemail.*`,
+`imap.tunnel` and the `receive-report` hook.
+
+`noexec_static_test.go` pins where this module's library and command start a
+process and every git subcommand they pass. It reads this module's source only:
+not dependencies, `go:linkname` or reflection. The attack tests are Unix only; this is what the tests cover, not
+a sandbox.
 
 Discovery follows a `.git` file and `commondir` as `git` does, which can lead to
 another repository. A caller serving untrusted directories sets
