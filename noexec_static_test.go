@@ -25,14 +25,34 @@ var gitCalls = []string{
 	"refs_files.go:catFileLines:run:cat-file",
 }
 
+// systemSymbols is everything non-test code takes from syscall and
+// golang.org/x/sys. None starts a process or loads code; look at what a new one
+// can do before adding it.
+var systemSymbols = map[string]string{
+	"syscall": "FILETYPE_REGULAR_FILE Kill O_NONBLOCK SIGKILL SIGSTOP Signal Stat_t SysProcAttr",
+	"golang.org/x/sys/unix": "AT_SYMLINK_NOFOLLOW ELOOP ENOTDIR Fstatat O_CLOEXEC O_DIRECTORY " +
+		"O_NOFOLLOW O_RDONLY Open Openat S_IFLNK S_IFMT Stat_t",
+	"golang.org/x/sys/windows": "ByHandleFileInformation CloseHandle CreateFile CreateWellKnownSid " +
+		"ERROR_NONE_MAPPED FILE_ATTRIBUTE_DIRECTORY FILE_ATTRIBUTE_REPARSE_POINT " +
+		"FILE_FLAG_BACKUP_SEMANTICS FILE_FLAG_OPEN_REPARSE_POINT FILE_LIST_DIRECTORY " +
+		"FILE_READ_ATTRIBUTES FILE_SHARE_READ FILE_SHARE_WRITE GetCurrentProcessToken " +
+		"GetFileInformationByHandle GetSecurityInfo Handle OPEN_EXISTING OWNER_SECURITY_INFORMATION " +
+		"SE_FILE_OBJECT Token UTF16PtrFromString WinBuiltinAdministratorsSid",
+}
+
 // TestNoRepoExecStatic pins how this module's library and command start a
 // process: GitRepo.cmd runs git, and every subcommand it can be given is listed
 // in gitCalls. It parses every non-test file, whatever its build tags.
 // testdata and internal/ci (a CI tool that runs "go test", not part of the
 // library) are left out.
 //
+// A process can also be started through syscall or golang.org/x/sys, under too
+// many names to list (Syscall9, a LazyProc's Call), so every symbol taken from
+// them must be in systemSymbols. Assembly files are refused.
+//
 // It reads this module's source only. It does not see processes started by a
-// dependency, by go:linkname, or through reflection.
+// dependency or by a standard package other than those above, by go:linkname,
+// or through reflection.
 func TestNoRepoExecStatic(t *testing.T) {
 	// Files allowed to import os/exec: gitproc_*.go only configure the *exec.Cmd.
 	execFiles := []string{"gitproc_other.go", "gitproc_unix.go", "gitrepo.go"}
@@ -50,6 +70,9 @@ func TestNoRepoExecStatic(t *testing.T) {
 				return fs.SkipDir
 			}
 			return nil
+		}
+		if ext := filepath.Ext(p); ext == ".s" || ext == ".syso" {
+			t.Errorf("%s: code this test cannot read", p)
 		}
 		if !strings.HasSuffix(p, ".go") || strings.HasSuffix(p, "_test.go") {
 			return nil
@@ -115,20 +138,20 @@ func TestNoRepoExecStatic(t *testing.T) {
 					if !ok {
 						return true
 					}
-					switch q := names[x.Name] + "." + n.Sel.Name; q {
+					path := names[x.Name]
+					if path == "syscall" || strings.HasPrefix(path, "golang.org/x/sys/") {
+						if !slices.Contains(strings.Fields(systemSymbols[path]), n.Sel.Name) {
+							t.Errorf("%s: %s: %s.%s is not in systemSymbols", p, fn, path, n.Sel.Name)
+						}
+					}
+					switch path + "." + n.Sel.Name {
 					case "os/exec.Cmd":
 						// Only *exec.Cmd: a value (literal, variable,
 						// new, embedding) could be started without Command.
 						if _, ok := parent.(*ast.StarExpr); !ok {
 							starts = append(starts, p+":"+fn+":exec.Cmd")
 						}
-					case "os/exec.Command", "os/exec.CommandContext", "os.StartProcess",
-						"syscall.Exec", "syscall.ForkExec", "syscall.StartProcess", "syscall.CreateProcess",
-						"syscall.Syscall", "syscall.Syscall6", "syscall.RawSyscall", "syscall.RawSyscall6",
-						"golang.org/x/sys/unix.Exec", "golang.org/x/sys/unix.Syscall", "golang.org/x/sys/unix.Syscall6",
-						"golang.org/x/sys/unix.RawSyscall", "golang.org/x/sys/unix.RawSyscall6",
-						"golang.org/x/sys/windows.CreateProcess", "golang.org/x/sys/windows.CreateProcessAsUser",
-						"golang.org/x/sys/windows.ShellExecute":
+					case "os/exec.Command", "os/exec.CommandContext", "os.StartProcess":
 						starts = append(starts, p+":"+fn+":"+n.Sel.Name)
 					}
 				case *ast.AssignStmt:

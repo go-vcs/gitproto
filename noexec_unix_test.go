@@ -752,6 +752,11 @@ func TestNoRepoExecRedirection(t *testing.T) {
 			h.file(filepath.Join(d, "HEAD"), "ref: refs/heads/main\n")
 			evil(h)
 			h.plantAt(filepath.Join(d, "hooks", "pre-commit"))
+			// A work tree, so that a git status on the victim would run its
+			// fsmonitor.
+			h.must("-C", d, "config", "core.bare", "false")
+			h.must("-C", d, "config", "core.worktree", h.work)
+			h.must("-C", d, "config", "core.fsmonitor", h.canary("victim"))
 			return d, d
 		}},
 		{"symlinked-config-and-hooks", func(t *testing.T, h *hostile) (string, string) {
@@ -802,7 +807,7 @@ func TestNoRepoExecRedirection(t *testing.T) {
 		"symlinked-.git":             {ran: ran("fsmonitor")},
 		"symlinked-config-and-hooks": {ran: ran("fsmonitor"), refusal: repo.ErrConfined, direct: []string{"repo.Open"}},
 		"nested-bare-repository":     {ran: ran("nested"), refusal: repo.ErrBare},
-		"alternates":                 {ran: []string{"victim.git/hooks/pre-commit"}, refusal: repo.ErrBare, direct: []string{"repo.Objects"}},
+		"alternates":                 {ran: append(ran("victim"), "victim.git/hooks/pre-commit"), refusal: repo.ErrBare, direct: []string{"repo.Objects"}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -868,9 +873,7 @@ func TestNoRepoExecRedirection(t *testing.T) {
 			// Positive control: the real git, started where gitproto was.
 			h.work = start
 			_, _ = h.oracle("status")
-			if len(h.markers()) == 0 {
-				_, _ = h.oracle("hook", "run", "pre-commit")
-			}
+			_, _ = h.oracle("hook", "run", "pre-commit")
 			h.ranAll(want.ran)
 		})
 	}

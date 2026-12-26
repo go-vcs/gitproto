@@ -86,9 +86,11 @@ A repository's configuration and files can name programs that `git` runs:
 aliases and more ([git-config](https://git-scm.com/docs/git-config),
 [githooks](https://git-scm.com/docs/githooks)). gitproto runs `git` itself (see
 above), and is tested to run nothing the repository names. The tests
-(`noexec_unix_test.go`) plant a marker program, serve the hostile repository and
-assert the marker was never written; for each case below real `git` then runs
-the marker, as the positive control:
+(`noexec_unix_test.go`) plant a marker program, hand the hostile repository to
+gitproto and assert the marker was never written. gitproto serves it, except
+with `include.path` and `includeIf`, where it refuses to start `git`
+(`ErrConfigRefused`). For each case below real `git` then runs the marker, as
+the positive control:
 
 - `core.fsmonitor`, `core.hooksPath`, `.git/hooks`, `hook.<name>.command`
   (control needs git 2.54);
@@ -112,10 +114,13 @@ Not tested, because no control runs them unattended: `pager.<command>`,
 `difftool`, `man` and `browser`, `guitool.<name>.cmd`, `sendemail.*`,
 `imap.tunnel` and the `receive-report` hook.
 
-`noexec_static_test.go` pins where this module's library and command start a
-process and every git subcommand they pass. It reads this module's source only:
-not dependencies, `go:linkname` or reflection. The attack tests are Unix only; this is what the tests cover, not
-a sandbox.
+`noexec_static_test.go` reads this module's non-test source, except `testdata`
+and `internal/ci`, under every build tag. It pins the files importing `os/exec`,
+the one `exec.CommandContext` call, every git subcommand passed to it, and every
+symbol taken from `syscall` and `golang.org/x/sys`; `os.StartProcess`, cgo,
+`plugin` and assembly files are refused. It does not see processes started by a
+dependency or another standard package, by `go:linkname` or through reflection.
+The attack tests are Unix only; this is what the tests cover, not a sandbox.
 
 Discovery follows a `.git` file and `commondir` as `git` does, which can lead to
 another repository. A caller serving untrusted directories sets
