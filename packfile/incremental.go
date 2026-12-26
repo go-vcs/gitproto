@@ -177,6 +177,9 @@ func CheckReachable(ctx context.Context, res *Result, st Store, refs []ID, tips 
 		blobs:   map[ID]struct{}{},
 		types:   map[ID]Type{},
 	}
+	if h := res.ix.hooks; h != nil && h.budget != nil {
+		h.budget(r.b)
+	}
 	if len(refs) == 0 {
 		o.Mode = ReachFull // nothing to stop at
 	}

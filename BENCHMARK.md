@@ -202,6 +202,47 @@ git pays at this point of a push too.
 was written (limit 8), so the run is deferred, not skipped silently; the
 numbers go here when it is run.
 
+## `CheckReachable` against git 2.98's `transfer.connectivityCheck`
+
+Harness: `GITPROTO_BENCH=1 GITPROTO_GIT298=<git 2.98> go test -run
+TestBenchReachableAgainstGit -v ./packfile`, one core (`GOMAXPROCS=1`), a
+history of 3000 commits over 2000 files, pushes of 1, 10 and 100 commits,
+medians of 14 ABBA rounds. Measured 2026-12-26 at commit `63aa244` with
+`offload bench` on one 32-core Linux host (1-min load 4.47), git 2.98.0 built
+from source. One run, no A/A control.
+
+| push | 1 commit | 10 | 100 |
+|---|---:|---:|---:|
+| `CheckConnectivity` (links only, the check before this one) | 21 µs | 117 µs | 858 µs |
+| `CheckReachable` full | 0.56 ms | 1.28 ms | 7.86 ms |
+| `CheckReachable` incremental | 0.19 ms | 1.08 ms | 8.76 ms |
+| `git rev-list` full | 2.71 ms | 3.57 ms | 9.03 ms |
+| `git rev-list` incremental | 1.72 ms | 2.65 ms | 10.42 ms |
+| `git rev-list` auto | 1.89 ms | 3.12 ms | 12.34 ms |
+| `Index` + `CheckReachable` full | 79 ms | 175 ms | 276 ms |
+| `Index` + `CheckReachable` incremental | 65 ms | 130 ms | 318 ms |
+| `git receive-pack` full | 7.4 ms | 16.5 ms | 236 ms |
+| `git receive-pack` incremental | 6.3 ms | 15.6 ms | 156 ms |
+| `git receive-pack` auto | 6.1 ms | 15.5 ms | 204 ms |
+
+| allocations / bytes | 1 commit | 10 | 100 |
+|---|---:|---:|---:|
+| `CheckConnectivity` | 14 / 5968 | 18 / 24464 | 34 / 196768 |
+| `CheckReachable` full | 230 / 268096 | 903 / 407685 | 7473 / 1746754 |
+| `CheckReachable` incremental | 221 / 95048 | 983 / 349789 | 7977 / 2279864 |
+
+What this does and does not show:
+
+- `CheckReachable` costs more than `CheckConnectivity`: it is an added
+  guarantee (no hole under an object no ref reaches), not a speed-up.
+- The check alone is not comparable one to one: the `gitproto` store is in
+  memory, which favours it, and git's figures include starting the process.
+- Incremental is slower than full at 100 commits, as with `git rev-list` here.
+- **End to end, `Index` plus the check is slower than `git receive-pack`** (up
+  to 10 times). The cause is not measured:
+  [#68](https://github.com/go-vcs/gitproto/issues/68).
+- git's allocations are not measured.
+
 ## `odb` read of every object against `git cat-file --batch-all-objects --batch`
 
 Harness: `GITPROTO_BENCH_REPO=<clone of go-fleettools/fleettools> go test -run
