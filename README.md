@@ -79,6 +79,22 @@ with a minimal environment (`GIT_DIR`, no user or system config, no replace
 objects). A pure-Go object store is a later decision, to be taken from
 measurements; it only has to implement `Repository`.
 
+## Security: a repository names no program to run
+
+A repository's configuration and files can name programs that `git` runs:
+`core.fsmonitor`, hooks, filters, diff and merge drivers, credential helpers,
+aliases and more ([git-config](https://git-scm.com/docs/git-config),
+[githooks](https://git-scm.com/docs/githooks)). gitproto runs `git` itself (see
+above), and nothing the repository names. The tests (`noexec_unix_test.go`)
+plant a marker program under each such key, serve the hostile repository and
+assert the marker was never written, with real `git` as the positive control.
+`noexec_static_test.go` pins the one place production code starts a process.
+Unix only; this is what the tests cover, not a sandbox.
+
+Discovery follows a `.git` file and `commondir` as `git` does, which can lead to
+another repository. A caller serving untrusted directories sets
+`repo.Options.Confine`.
+
 ## What is supported, what is refused
 
 Supported: capability advertisement (`version 2`, `agent`, `ls-refs=unborn`,
