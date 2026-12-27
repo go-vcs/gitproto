@@ -142,19 +142,37 @@ func TestReachCaptureOfADuplicate(t *testing.T) {
 		if len(seen) != 3 || seen[idX] != 1 || seen[idZ] != 1 || seen[hashObject(Tree, d)] != 1 {
 			t.Errorf("id(Z) < id(X) is %v: delivered %v, want each object once", zFirst, seen)
 		}
-		for _, e := range res.ix.ents {
-			twice = twice || e.dupBase
+		held := func(what string) {
+			r := newReach(t.Context(), res, st)
+			if err := r.capture(); err != nil {
+				t.Fatal(err)
+			}
+			var want int64
+			for _, b := range r.packed {
+				want += int64(len(b)) + seenEntryBytes
+			}
+			if len(r.packed) != 3 || r.b.live != want {
+				t.Errorf("id(Z) < id(X) is %v, %s: %d objects held, %d bytes charged, want 3 and %d", zFirst, what, len(r.packed), r.b.live, want)
+			}
 		}
-		r := newReach(t.Context(), res, st)
-		if err := r.capture(); err != nil {
-			t.Fatal(err)
-		}
-		var want int64
-		for _, b := range r.packed {
-			want += int64(len(b)) + seenEntryBytes
-		}
-		if len(r.packed) != 3 || r.b.live != want {
-			t.Errorf("id(Z) < id(X) is %v: %d objects held, %d bytes charged, want 3 and %d", zFirst, len(r.packed), r.b.live, want)
+		held("as indexed")
+
+		// capture does not lean on the replay for that: with the mark of the
+		// second copy gone, the replay delivers it, and it is still held once.
+		for i := range res.ix.ents {
+			if !res.ix.ents[i].dupBase {
+				continue
+			}
+			res.ix.ents[i].dupBase = false
+			clear(seen)
+			if err := res.Walk(t.Context(), func(id ID, _ Type, _ []byte) error { seen[id]++; return nil }); err != nil {
+				t.Fatal(err)
+			}
+			if seen[idZ] != 2 {
+				t.Errorf("unmarked: delivered %v, want Z twice", seen)
+			}
+			held("delivered twice")
+			twice = true
 		}
 	}
 	if !twice {
