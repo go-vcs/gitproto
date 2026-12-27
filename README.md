@@ -284,8 +284,9 @@ The known differences with git 2.98, each held by a test:
 - a tag whose `object` line is in upper case is refused; git reads it;
 - when what the refs already name gives an object a type it does not have, or
   two different types (a ref to a tag of a commit that says `type blob`), git
-  can refuse every push; here such a ref vouches for nothing and the push is
-  judged.
+  can refuse every later push; here the push itself is still judged. A ref to
+  such a tag excludes nothing from the walk; a ref to a commit whose parent has
+  the wrong type still excludes that commit and its tree.
 
 The verdicts are tested against git 2.98's `receive-pack` in all modes
 (`GITPROTO_GIT298`), on adversarial and random pushes. `FuzzReachable` checks
@@ -463,12 +464,13 @@ returns an `*odb.Entry` (kind `Kind*`, sizes, pack name, offset, header and data
 length, the delta base offset and id, the idx CRC32 and the pack checksum), and
 `s.ObjectAt(ctx, pack, offset)` finds the object that starts there. `e.Raw()` /
 `e.RawEntry()` read the compressed data / the whole entry in place, and
-`e.VerifyCRC(ctx)` checks the entry against the idx CRC32 (`ErrNoCRC` when the
-idx carries none). An `Entry` holds its pack open: call `e.Close()`. Entry ends
+`e.VerifyCRC(ctx)` checks the entry against the idx CRC32. An `Entry` holds its pack open: call `e.Close()`. Entry ends
 come from the pack's `.rev` file when present (refused when wrong, never
 silently ignored) or from a reverse index built from the idx (one allocation,
 4 bytes per object); both count against `Limits.MaxIdxTotalBytes`. Loose
-objects are located too (`Entry.Loose`); they have no raw entry.
+objects are located too, but they have no raw entry: check `e.Loose` first, as
+`e.Raw()` is then empty (copying it writes nothing, without an error) and
+`e.VerifyCRC` answers `ErrNoCRC`.
 
 `odb.OpenRoot(root *os.Root, lim)` opens the store on a handle of the objects
 directory that the caller has already checked, so nothing is resolved by path

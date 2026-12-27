@@ -239,9 +239,39 @@ What this does and does not show:
   memory, which favours it, and git's figures include starting the process.
 - Incremental is slower than full at 100 commits, as with `git rev-list` here.
 - **End to end, `Index` plus the check is slower than `git receive-pack`** (up
-  to 10 times). The cause is not measured:
-  [#68](https://github.com/go-vcs/gitproto/issues/68).
+  to 10 times), but at 1 and 10 commits the two do not do the same work: `Index`
+  syncs a pack and its idx to disk, and git, under `receive.unpackLimit` (100
+  objects), writes loose objects, which it does not sync by default. The next
+  section separates the syncs from the rest.
 - git's allocations are not measured.
+
+### Where the time of `Index` goes
+
+Harness: `GITPROTO_BENCH=1 GITPROTO_GIT298=<git 2.98> go test -run
+TestBenchIndexPhases -v ./packfile`, one core (`GOMAXPROCS=1`), the same pushes
+(4, 40 and 400 objects), medians of 14 interleaved rounds, each subject there
+twice (A / B). Measured 2026-12-27 at `v0.15.0` with `offload bench` on a shared
+32-core Linux host (1-min load 6.01 at the start). `Index` alone, without the
+connectivity check. git's figure includes starting the process and its own check
+(`incremental`).
+
+| push | 1 commit | 10 | 100 |
+|---|---:|---:|---:|
+| `Index` | 165 / 78 ms | 289 / 216 ms | 1362 / 752 ms |
+| of which in `Sync` | 165 / 78 ms | 288 / 215 ms | 1355 / 744 ms |
+| `Index`, garbage collected before the clock | 98 / 389 ms | 421 / 265 ms | 1368 / 2199 ms |
+| `Index` without `Sync` (measurement only) | 0.22 / 0.26 ms | 0.85 / 0.88 ms | 7.60 / 7.38 ms |
+| `git receive-pack`, forced to loose objects (not synced) | 6.85 / 6.56 ms | 17.0 / 17.1 ms | 100 / 103 ms |
+| `git receive-pack`, forced to a pack (synced) | 323 / 709 ms | 2195 / 1206 ms | 2090 / 1615 ms |
+
+- About 99 % of `Index` is the two syncs. The garbage collector is not the cause:
+  no collection ran during the 1 and 10 commit pushes.
+- Two copies of the same subject differ by up to 4 times when they sync: that is
+  the disk of a shared host. The rows that sync do not rank `Index` and git.
+- The rows that do not sync repeat within 20 %. There `Index` takes 13 to 32
+  times less than git, whose figure also holds the process start and the check.
+- `Index` keeps its syncs: both files are synced before it returns, so before a
+  caller moves a ref to them.
 
 ## `odb` read of every object against `git cat-file --batch-all-objects --batch`
 
