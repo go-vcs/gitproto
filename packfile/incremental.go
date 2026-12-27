@@ -149,7 +149,18 @@ type ReachReport struct {
 // The store's invariant is relaxed accordingly: only what refs reach is trusted
 // to be complete.
 //
-// The verdict of ReachIncremental and of ReachFull is git's for the same mode.
+// The verdict of ReachIncremental and of ReachFull is meant to be git's for the
+// same mode. The known differences, which the tests hold, are three refusals of
+// what git accepts and one acceptance of what it refuses:
+//
+//   - a tree entry with a blob mode that names a tree, which only git's full
+//     check accepts;
+//   - a tree entry of a mode git does not know (0, 644, 170000) that names an
+//     absent object: git takes it for a gitlink;
+//   - a tag whose object line is in upper case;
+//   - two refs to tags that give one absent object different types: git refuses
+//     every push, here such refs vouch for nothing and the push is judged.
+//
 // ErrNotConnected names a missing object, ErrCorrupt a type mismatch or a
 // malformed object, ErrLimit a bound (including a tree nesting deeper than
 // 2048). The push's deadline applies, as to CheckConnectivity.
@@ -429,30 +440,62 @@ func commitDate(ident []byte) uint64 {
 	return n
 }
 
-// peel follows tags to the object they end on.
+// peel follows tags to the object they end on. With an error, the id is that of
+// the object that could not be read, or is not what the tag before it says.
 func (r *reach) peel(id ID) (ID, Type, error) {
-	for {
-		t, err := r.typeOf(id)
-		if err != nil || t != Tag {
-			return id, t, err
+	t, err := r.typeOf(id)
+	for err == nil && t == Tag {
+		var data []byte
+		var done func()
+		if data, done, err = r.content(id, Tag); err != nil {
+			break
 		}
-		data, done, err := r.content(id, Tag)
-		if err != nil {
-			return id, t, err
-		}
-		line, _, ok := nextLine(data)
-		v, has := bytes.CutPrefix(line, []byte("object "))
-		next, isID := hexID(v)
+		next, declared, ok := tagTarget(data)
 		done()
-		if !ok || !has || !isID {
-			return id, t, corrupt("tag %s: no object line", id)
+		if !ok {
+			return id, t, corrupt("tag %s: malformed", id)
 		}
 		// Charged so that a store that answers a loop of tags ends.
-		if err := r.b.chargeWork(chScan, int64(len(line))); err != nil {
-			return id, t, err
+		if err = r.b.chargeWork(chScan, tagScanBytes); err != nil {
+			break
 		}
+		tag := id
 		id = next
+		if t, err = r.typeOf(id); err == nil && t != declared {
+			err = corrupt("tag %s: object %s is a %s, not a %s", tag, id, t, declared)
+		}
 	}
+	return id, t, err
+}
+
+const tagScanBytes = 64 // the smallest tag git reads
+
+// tagTarget is git's parse_tag_buffer: what a tag names, and the type it says
+// that has. It is laxer than parseTag, as git is with the tags a repository
+// already holds: the tag's name and its tagger may be anything.
+func tagTarget(data []byte) (to ID, declared Type, ok bool) {
+	if len(data) < tagScanBytes {
+		return to, 0, false
+	}
+	line, rest, _ := nextLine(data)
+	v, has := bytes.CutPrefix(line, []byte("object "))
+	to, isID := hexID(v)
+	if !has || !isID {
+		return to, 0, false
+	}
+	line, rest, _ = nextLine(rest)
+	v, has = bytes.CutPrefix(line, []byte("type "))
+	if !has || len(v) >= 20 {
+		return to, 0, false
+	}
+	name, _, _ := bytes.Cut(v, []byte{0}) // git compares C strings
+	for _, t := range []Type{Commit, Tree, Blob, Tag} {
+		if string(name) == t.String() {
+			declared = t
+		}
+	}
+	line, _, _ = nextLine(rest)
+	return to, declared, declared != 0 && bytes.HasPrefix(line, []byte("tag "))
 }
 
 // commitQueue is git's prio_queue by commit date: newest first, and first in,
@@ -527,7 +570,7 @@ func (w *walk) processParents(c *commitNode) error {
 		}
 		if err := w.parse(p); err != nil {
 			// The history behind the boundary is not checked.
-			if c.uninteresting && errors.Is(err, ErrNotConnected) {
+			if c.uninteresting && isVerdict(err) {
 				continue
 			}
 			return err
@@ -605,27 +648,48 @@ type pendingObject struct {
 	t  Type
 }
 
+// isVerdict tells an object that is missing or malformed from a failure to know
+// (the store's, a bound, the deadline).
+func isVerdict(err error) bool {
+	return errors.Is(err, ErrNotConnected) || errors.Is(err, ErrCorrupt)
+}
+
+// start resolves what a ref or a tip names: the object behind the tags and, for
+// a commit, its parsed node. With an error, at is the object it is about.
+func (r *reach) start(id ID) (at ID, t Type, c *commitNode, err error) {
+	if at, t, err = r.peel(id); err != nil || t != Commit {
+		return at, t, nil, err
+	}
+	if c, err = r.node(at); err == nil {
+		err = r.parse(c)
+	}
+	return at, t, c, err
+}
+
 func (r *reach) run(refs []ID, tips []Tip, o ReachOptions, rep *ReachReport) error {
 	r.report = rep
 	w := &walk{reach: r}
 	var others, known []pendingObject
+	broken := map[ID]bool{} // refs to a tag that leads to nothing readable
 	// The refs first: what they name is uninteresting even when a tip names it
 	// too.
 	for _, ref := range refs {
-		id, t, err := r.peel(ref)
+		id, t, c, err := r.start(ref)
 		if err != nil {
-			return err
+			// As git: the object a ref names has to be readable; what the tag it
+			// names leads to does not, and then the ref vouches for nothing.
+			if id == ref || !isVerdict(err) {
+				return err
+			}
+			if err := r.b.chargeLive(seenEntryBytes); err != nil {
+				return err
+			}
+			broken[ref] = true
+			continue
 		}
 		if t != Commit {
 			known = append(known, pendingObject{id, t})
 			continue
-		}
-		c, err := r.node(id)
-		if err != nil {
-			return err
-		}
-		if err := r.parse(c); err != nil {
-			return err
 		}
 		c.uninteresting = true
 		if err := w.markParents(c); err != nil {
@@ -636,20 +700,16 @@ func (r *reach) run(refs []ID, tips []Tip, o ReachOptions, rep *ReachReport) err
 		}
 	}
 	for _, tip := range tips {
-		id, t, err := r.peel(tip.ID)
+		if broken[tip.ID] {
+			continue // a ref already names it: nothing new
+		}
+		id, t, c, err := r.start(tip.ID)
 		if err != nil {
 			return err
 		}
 		if t != Commit {
 			others = append(others, pendingObject{id, t})
 			continue
-		}
-		c, err := r.node(id)
-		if err != nil {
-			return err
-		}
-		if err := r.parse(c); err != nil {
-			return err
 		}
 		if !c.seen {
 			w.put(c)
@@ -1060,7 +1120,7 @@ func (r *reach) scanBase(id ID, items []treeItem, subtrees bool, charge func(int
 }
 
 // markTree is mark_tree_uninteresting: the whole tree is trusted, and what is
-// missing under it is not looked for.
+// missing under it, or is not the tree it is named as, is passed over.
 func (r *reach) markTree(id ID, depth int) error {
 	if depth > maxTreeDepth {
 		return limitErr("trees nested more than %d deep", maxTreeDepth)
@@ -1072,7 +1132,7 @@ func (r *reach) markTree(id ID, depth int) error {
 		return err
 	}
 	data, done, err := r.content(id, Tree)
-	if errors.Is(err, ErrNotConnected) {
+	if isVerdict(err) {
 		return nil
 	}
 	if err != nil {

@@ -85,7 +85,17 @@ type verdicts struct {
 	reportFull, reportInc             ReachReport
 }
 
+// goVerdicts is modeVerdicts for a scenario on which the modes must agree.
 func (s *scenario) goVerdicts(t testing.TB) verdicts {
+	t.Helper()
+	v := s.modeVerdicts(t)
+	if (v.full == nil) != (v.incremental == nil) || (v.full == nil) != (v.auto == nil) {
+		t.Fatalf("verdicts differ: full %v, incremental %v, auto %v", v.full, v.incremental, v.auto)
+	}
+	return v
+}
+
+func (s *scenario) modeVerdicts(t testing.TB) verdicts {
 	t.Helper()
 	ctx := context.Background()
 	res, err := Index(ctx, bytes.NewReader(s.pack()), t.TempDir(), s.store, Limits{})
@@ -107,9 +117,6 @@ func (s *scenario) goVerdicts(t testing.TB) verdicts {
 	if v.existing != nil && (v.full == nil || v.incremental == nil || v.auto == nil) {
 		t.Fatalf("accepted what CheckConnectivity refuses (%v): full %v, incremental %v, auto %v",
 			v.existing, v.full, v.incremental, v.auto)
-	}
-	if (v.full == nil) != (v.incremental == nil) || (v.full == nil) != (v.auto == nil) {
-		t.Fatalf("verdicts differ: full %v, incremental %v, auto %v", v.full, v.incremental, v.auto)
 	}
 	return v
 }
@@ -239,20 +246,24 @@ func (m mapStore) commit(tree ID, date int, parents ...ID) ID {
 	return m.add(Commit, commitBytes(tree, date, "c", parents...))
 }
 
+func (m mapStore) tag(to ID, declared Type) ID {
+	return m.add(Tag, fmt.Appendf(nil, "object %s\ntype %s\ntag t\ntagger a <a@e> 1 +0000\n\nm\n", to, declared))
+}
+
 func missingID(n byte) ID { return ID{0xde, 0xad, n} }
 
 // adversarial returns the named pushes with whether they are connected.
 func adversarial() map[string]struct {
-	s    *scenario
-	ok   bool
-	lax  bool // CheckConnectivity accepts it although git refuses it
-	note string
+	s   *scenario
+	ok  bool
+	lax bool   // CheckConnectivity accepts it although git refuses it
+	not string // the modes, space separated, in which git says otherwise
 } {
 	type c = struct {
-		s    *scenario
-		ok   bool
-		lax  bool
-		note string
+		s   *scenario
+		ok  bool
+		lax bool
+		not string
 	}
 	out := map[string]c{}
 	// base: one ref, one commit with a/b/f.
@@ -323,7 +334,8 @@ func adversarial() map[string]struct {
 	s, head = base()
 	tree := s.store.tree(map[string]treeRef{})
 	tip(s, s.push.commit(s.push.tree(map[string]treeRef{"d": file(tree)}), 200, head))
-	out["tree where a blob is named"] = c{s: s}
+	// git's full walk does not read what a blob entry names.
+	out["tree where a blob is named"] = c{s: s, not: "full"}
 
 	s, head = base()
 	link := s.push.tree(map[string]treeRef{"sub": {"160000", missingID(7)}})
@@ -348,6 +360,131 @@ func adversarial() map[string]struct {
 		pobj{typ: int(Tree), data: nt}, pobj{typ: int(Commit), data: nc})
 	tip(s, hashObject(Commit, nc))
 	out["thin pack"] = c{s: s, ok: true}
+
+	// Tags of the store that no ref reaches, named by a tip: what follows the
+	// object line, the target (a blob the store has unless said otherwise), and
+	// whether git reads it.
+	const line = "object %s\n"
+	for name, tag := range map[string]struct {
+		body string
+		ok   bool
+	}{
+		"well formed":              {line + "type blob\ntag t\ntagger a <a@e> 1 +0000\n\nm\n", true},
+		"no tagger":                {line + "type blob\ntag t\n", true},
+		"malformed tagger":         {line + "type blob\ntag t\ntagger x\n\nm\n", true},
+		"empty name":               {line + "type blob\ntag \n\nm\n", true},
+		"empty name, 63 bytes":     {line + "type blob\ntag \n", false},
+		"type commit on a blob":    {line + "type commit\ntag t\n\nm\n", false},
+		"type tree on a blob":      {line + "type tree\ntag t\n\nm\n", false},
+		"type tag on a blob":       {line + "type tag\ntag t\n\nm\n", false},
+		"unknown type":             {line + "type banana\ntag t\n\nm\n", false},
+		"empty type":               {line + "type \ntag t\n\nm and more\n", false},
+		"no type line":             {line + "tag t\ntagger a <a@e> 1 +0000\n\nm\n", false},
+		"no tag line":              {line + "type blob\ntagger a <a@e> 1 +0000\n\nm\n", false},
+		"tag line without LF":      {line + "type blob\ntag a-long-name", false},
+		"type line without LF":     {line + "type blob and nothing else", false},
+		"NUL in a type":            {line + "type blob\x0012345678901234\ntag t\n", true},
+		"NUL in a type, 20 bytes":  {line + "type blob\x00123456789012345\ntag t\n", false},
+		"no object line":           {"tcejbo %s\ntype blob\ntag t\n\nm\n", false},
+		"object line without a LF": {"object %s type blob\ntag t\n\nm\n", false},
+	} {
+		s, _ = base()
+		id := s.store.add(Tag, fmt.Appendf(nil, tag.body, s.store.add(Blob, []byte("f"))))
+		s.tips = []Tip{{id, 0}}
+		out["dangling tag, "+name] = c{s: s, ok: tag.ok, lax: true}
+
+		// The same one behind a tag of the pack.
+		s, _ = base()
+		id = s.store.add(Tag, fmt.Appendf(nil, tag.body, s.store.add(Blob, []byte("f"))))
+		s.tips = []Tip{{s.push.tag(id, Tag), 0}}
+		out["pushed tag to a dangling tag, "+name] = c{s: s, ok: tag.ok, lax: true}
+	}
+	s, head = base()
+	s.tips = []Tip{{s.store.tag(head, Blob), 0}}
+	out["dangling tag, type blob on a commit"] = c{s: s, lax: true}
+
+	// Broken refs. What a ref names must be there and readable; what the tag it
+	// names leads to need not be, and then the ref vouches for nothing.
+	gone := missingID(8)
+	for name, r := range map[string]struct {
+		id func(m mapStore) ID
+		ok bool
+	}{
+		"nothing":                     {func(m mapStore) ID { return gone }, false},
+		"a malformed tag":             {func(m mapStore) ID { return m.add(Tag, []byte("object "+gone.String()+"\n")) }, false},
+		"a malformed commit":          {func(m mapStore) ID { return m.add(Commit, []byte("no tree line\n")) }, false},
+		"a tag to a missing commit":   {func(m mapStore) ID { return m.tag(gone, Commit) }, true},
+		"a tag to a missing blob":     {func(m mapStore) ID { return m.tag(gone, Blob) }, true},
+		"a tag to a tag to nothing":   {func(m mapStore) ID { return m.tag(m.tag(gone, Tree), Tag) }, true},
+		"a tag to a malformed tag":    {func(m mapStore) ID { return m.tag(m.add(Tag, []byte("object "+gone.String()+"\n")), Tag) }, true},
+		"a tag to a malformed commit": {func(m mapStore) ID { return m.tag(m.add(Commit, []byte("no tree line\n")), Commit) }, true},
+		"a tag of the wrong type":     {func(m mapStore) ID { return m.tag(m.add(Blob, []byte("f")), Commit) }, true},
+		"a commit without its parent": {func(m mapStore) ID { return m.commit(m.tree(nil), 90, gone) }, true},
+		"a commit, malformed parent": {func(m mapStore) ID {
+			return m.commit(m.tree(nil), 90, m.add(Commit, []byte("no tree line\n")))
+		}, true},
+		"a tag to a commit, no parent": {func(m mapStore) ID { return m.tag(m.commit(m.tree(nil), 90, gone), Commit) }, true},
+	} {
+		s, head = base()
+		s.refs["refs/tags/broken"] = r.id(s.store)
+		tip(s, s.push.commit(s.push.tree(nil), 200, head))
+		out["ref to "+name] = c{s: s, ok: r.ok, lax: true}
+	}
+
+	// The same broken tag is a tip and a ref: the ref vouches for it.
+	s, _ = base()
+	s.refs["refs/tags/broken"] = s.store.tag(gone, Commit)
+	s.tips = []Tip{{s.refs["refs/tags/broken"], 0}}
+	out["tip that is a ref to a tag to nothing"] = c{s: s, ok: true}
+
+	// Not when the ref only leads to it, nor when the tip only leads to the ref.
+	s, _ = base()
+	inner := s.store.tag(gone, Commit)
+	s.refs["refs/tags/broken"] = s.store.tag(inner, Tag)
+	s.tips = []Tip{{inner, 0}}
+	out["tip behind a ref to a tag to nothing"] = c{s: s, lax: true}
+
+	s, _ = base()
+	s.refs["refs/tags/broken"] = s.store.tag(gone, Commit)
+	s.tips = []Tip{{s.push.tag(s.refs["refs/tags/broken"], Tag), 0}}
+	out["tip to a ref to a tag to nothing"] = c{s: s, lax: true}
+
+	// A broken ref does not make its neighbour's hole invisible.
+	s, head = base()
+	holed = s.store.tree(map[string]treeRef{"gone": file(missingID(4))})
+	s.refs["refs/tags/broken"] = s.store.tag(gone, Commit)
+	tip(s, s.push.commit(s.push.tree(map[string]treeRef{"d": dir(holed)}), 200, head))
+	out["dangling incomplete tree beside a broken ref"] = c{s: s, lax: true}
+
+	// What is wrong in the trees behind the refs is passed over.
+	s, _ = base()
+	notTree := s.store.add(Blob, []byte("not a tree"))
+	head = s.store.commit(s.store.tree(map[string]treeRef{"d": dir(notTree)}), 110)
+	s.refs["refs/heads/main"] = head
+	tip(s, s.push.commit(s.push.tree(map[string]treeRef{"d": dir(s.push.tree(nil))}), 200, head))
+	out["blob where a tree is named, behind the ref"] = c{s: s, ok: true}
+
+	// The known differences with git, all on objects the repository already has:
+	// the pack's own are refused by the link check.
+	const everyMode = "full incremental auto=1"
+	// git's canon_mode takes a mode it does not know for a gitlink.
+	for _, mode := range []string{"644", "10000", "0", "170000"} {
+		s, head = base()
+		odd := s.store.tree(map[string]treeRef{"x": {mode, missingID(9)}})
+		tip(s, s.push.commit(s.push.tree(map[string]treeRef{"d": dir(odd)}), 200, head))
+		out["dangling tree, entry of mode "+mode] = c{s: s, lax: true, not: everyMode}
+	}
+	// git reads the ids of an object in either case, and writes the lower one.
+	s, _ = base()
+	upper := s.store.add(Tag, []byte("object "+strings.ToUpper(blobID([]byte("f")).String())+"\ntype blob\ntag t\n\nm\n"))
+	s.tips = []Tip{{upper, 0}}
+	out["dangling tag, upper case id"] = c{s: s, lax: true, not: everyMode}
+	// git remembers the type the first tag gave to a missing object.
+	s, head = base()
+	s.refs["refs/tags/x"] = s.store.tag(gone, Commit)
+	s.refs["refs/tags/y"] = s.store.tag(gone, Blob)
+	tip(s, s.push.commit(s.push.tree(nil), 200, head))
+	out["two refs to tags that disagree on a missing object"] = c{s: s, ok: true, not: everyMode}
 	return out
 }
 
@@ -370,17 +507,48 @@ func TestReachableAdversarialAsGit(t *testing.T) {
 	for name, c := range adversarial() {
 		t.Run(name, func(t *testing.T) {
 			err := c.s.goVerdicts(t).full
-			if name != "tree where a blob is named" {
-				c.s.sameAsGit(t, git, err)
-				return
-			}
-			// git's full walk does not read what a blob entry names, so it
-			// accepts this push; its incremental check refuses it, as this
-			// package does in every mode.
 			for _, mode := range gitModes {
 				ok, log := c.s.gitAccepts(t, git, mode)
-				if ok != (mode == "full") {
-					t.Errorf("mode %s: git accepts=%v\n%s", mode, ok, log)
+				differs := slices.Contains(strings.Fields(c.not), mode)
+				if ok != ((err == nil) != differs) {
+					t.Errorf("mode %s: git accepts=%v, Go: %v, known to differ: %v\n%s", mode, ok, err, differs, log)
+				}
+			}
+		})
+	}
+}
+
+// unreadableBase is a push that changes d, which in the commit of the ref names
+// base: the incremental check compares with it, the full one passes it over.
+func unreadableBase(base func(mapStore) ID) *scenario {
+	s := newScenario()
+	head := s.store.commit(s.store.tree(map[string]treeRef{"d": dir(base(s.store))}), 100)
+	s.refs["refs/heads/main"] = head
+	d := s.push.tree(map[string]treeRef{"f": file(s.push.add(Blob, []byte("new")))})
+	s.tips = []Tip{{s.push.commit(s.push.tree(map[string]treeRef{"d": dir(d)}), 200, head), Commit}}
+	return s
+}
+
+// TestReachableModesDiffer holds the pushes that git's own modes judge
+// differently, and the same difference here.
+func TestReachableModesDiffer(t *testing.T) {
+	for name, tc := range map[string]struct {
+		base func(mapStore) ID
+		want error // of the incremental check
+	}{
+		"missing": {func(mapStore) ID { return missingID(1) }, ErrNotConnected},
+		"a blob":  {func(m mapStore) ID { return m.add(Blob, []byte("not a tree")) }, ErrCorrupt},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := unreadableBase(tc.base)
+			v := s.modeVerdicts(t)
+			if v.full != nil || !errors.Is(v.incremental, tc.want) || !errors.Is(v.auto, tc.want) {
+				t.Fatalf("full %v, incremental %v, auto %v: want nil and twice %v", v.full, v.incremental, v.auto, tc.want)
+			}
+			git := gitOracle(t)
+			for mode, err := range map[string]error{"full": v.full, "incremental": v.incremental, "auto=1": v.auto} {
+				if ok, log := s.gitAccepts(t, git, mode); ok != (err == nil) {
+					t.Errorf("mode %s: git accepts=%v, Go: %v\n%s", mode, ok, err, log)
 				}
 			}
 		})

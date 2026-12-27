@@ -271,13 +271,21 @@ it finds. It is a port of git 2.98's `transfer.connectivityCheck`:
 `ParseReachMode` reads the value of the git setting (`full`, `incremental`,
 `auto`, `auto=<n>`). The work and the live memory of the walk are bounded
 (`MaxWorkBytes`, `MaxLiveBytes`), and a tree deeper than 2048 is refused. With
-no ref in the repository the check is full. One known difference with git: its
-full check does not read what a blob entry names, so it accepts a tree entry
-with a blob mode that points to a tree; this package refuses it in every mode,
-as git's incremental check does. The verdicts are tested against git 2.98's
-`receive-pack` in all modes (`GITPROTO_GIT298`), on adversarial and random
-pushes, and fuzzed (`FuzzReachable`). Timings are in
-[BENCHMARK.md](BENCHMARK.md).
+no ref in the repository the check is full.
+
+The known differences with git 2.98, each held by a test:
+
+- a tree entry with a blob mode that names a tree is refused in every mode;
+  git's full check does not read what a blob entry names, and accepts it;
+- a tree entry of a mode git does not know (`0`, `644`, `170000`) that names an
+  absent object is refused; git takes the entry for a gitlink;
+- a tag whose `object` line is in upper case is refused; git reads it;
+- when two refs are tags that give one absent object different types, git
+  refuses every push; here those refs vouch for nothing and the push is judged.
+
+The verdicts are tested against git 2.98's `receive-pack` in all modes
+(`GITPROTO_GIT298`), on adversarial and random pushes. `FuzzReachable` checks
+that the modes agree. Timings are in [BENCHMARK.md](BENCHMARK.md).
 
 `packfile.CheckReferenced` is the other
 direction: it refuses with `ErrUnreferenced` a pack carrying an object that no

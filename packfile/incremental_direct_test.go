@@ -201,6 +201,25 @@ func TestReachParse(t *testing.T) {
 			return err
 		})
 	}
+	// Every guard of tagTarget, on a tag that is right but for one thing.
+	good := "object " + h + "\ntype blob\ntag t\n"
+	if to, typ, ok := tagTarget([]byte(good)); !ok || typ != Blob || to != missingID(1) {
+		t.Errorf("tagTarget: %v %v %v", to, typ, ok)
+	}
+	for _, bad := range []string{
+		good[:63],
+		"tcejbo " + good[len("object "):],
+		"object x" + good[len("object x"):],
+		"object " + h + "\nepyt blob\ntag t\n",
+		"object " + h + "\ntype blob\x00123456789012345\ntag t\n",
+		"object " + h + "\ntype blog\ntag t\n",
+		"object " + h + "\ntype blob\ngat t\n",
+		"object " + h + "\ntype blob\ntag t, no LF",
+	} {
+		if _, _, ok := tagTarget([]byte(bad)); ok {
+			t.Errorf("tagTarget takes %q", bad)
+		}
+	}
 	for ident, want := range map[string]uint64{
 		"a <a@e> 123 +0000":                  123,
 		"a <a@e> 18446744073709551615 +0000": 1<<64 - 1,

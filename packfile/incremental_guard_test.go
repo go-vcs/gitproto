@@ -32,6 +32,7 @@ func faultScenario() *scenario {
 	s.refs["refs/tags/a"] = tag(m, c1, "commit")
 	s.refs["refs/tags/b"] = loneBlob
 	s.refs["refs/tags/c"] = loneTree
+	s.refs["refs/tags/d"] = tag(m, missingID(1), "commit") // vouches for nothing
 
 	p := s.push
 	nf := p.add(Blob, []byte("new"))
