@@ -73,8 +73,9 @@ reftable (`for-each-ref`, `symbolic-ref`), alternates or anything else `odb`
 refuses, a tag over 1 MiB, a corrupt object, a tag
 chain deeper than 64, and a tag git would refuse (one `cat-file` for the refs
 concerned). A SHA-256 repository is not supported, even with `git` present,
-because object ids are 40 hex digits here: `Refs` fails as soon as it has a ref,
-and `CommonCommits` finds nothing in common, without an error.
+because object ids are 40 hex digits here: from v0.16.0 `Refs`, `CommonCommits`
+and `WritePack` refuse it with `ErrConfigRefused`. Before, `CommonCommits`
+found nothing in common, without an error.
 Packs come from `pack-objects --revs --stdout`. Every command line is fixed in
 `gitrepo.go`; no wire input reaches argv (object ids are validated as 40
 lowercase hex digits and written to stdin), no shell is involved, and git runs
@@ -624,6 +625,12 @@ remote or a partial clone are therefore refused with `ErrConfigRefused`. This
 is the layer that holds on every git: before git 2.45 a config that names a
 helper through `remote.<name>.vcs` makes git start that helper as a
 sub-command, and nothing in the environment prevents it.
+
+From v0.16.0 the same check refuses an `extensions.objectFormat` whose value is
+not exactly `sha1`, because every object id here has 40 hex digits. Every such
+entry must be `sha1`, in each of the files above and whatever
+`core.repositoryFormatVersion` says. git is laxer: it keeps the last entry of
+the common `config`, and ignores the key when no version is set.
 
 The check reads the configuration before git does, so a repository changed
 between the two reads is outside the guarantee; the window is inherent to
