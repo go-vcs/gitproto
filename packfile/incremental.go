@@ -161,8 +161,9 @@ type ReachReport struct {
 //   - a tag whose object line is in upper case;
 //   - an object that what the refs name gives a type it does not have, or two
 //     different types (a ref to a tag of a commit that says "type blob"): git
-//     can refuse every push for it, here such a ref vouches for nothing and the
-//     push is judged.
+//     can refuse every push for it, here the push is judged. Such a tag vouches
+//     for nothing; a commit of a ref whose parent is of another type still
+//     vouches for itself and its tree.
 //
 // ErrNotConnected names a missing object, ErrCorrupt a type mismatch or a
 // malformed object, ErrLimit a bound (including a tree nesting deeper than
@@ -660,7 +661,8 @@ func isVerdict(err error) bool {
 // excuse returns the error of reading a ref, about the object id, unless git
 // passes it over: the object a ref names has to be readable; what the tag it
 // names leads to does not, and then the ref vouches for nothing. Such a ref is
-// put in broken.
+// put in broken. The parents of a ref's commit are not read here: one that is
+// unreadable is passed over by processParents, and the commit still vouches.
 func (r *reach) excuse(broken map[ID]bool, ref, id ID, err error) error {
 	if id == ref || !isVerdict(err) {
 		return err

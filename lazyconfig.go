@@ -64,12 +64,13 @@ var maxScanConfigBytes int64 = 16 << 20
 // that merely lists refs could start a program the repository's config names.
 //
 // It also refuses an extensions.objectFormat other than sha1. Every id this
-// package accepts has 40 hex digits (ValidOID), and git answers a 40-digit id in
-// a SHA-256 repository with "missing", not with an error: without the refusal
-// CommonCommits reports that nothing is in common. Every objectFormat entry must
-// be sha1, in any scanned file and whatever core.repositoryFormatVersion says.
-// That is stricter than git, which keeps the last entry of <common>/config and
-// ignores the key when no version is set; package repo refuses the same way.
+// package accepts has 40 hex digits (ValidOID). In a SHA-256 repository git takes
+// one for an abbreviated id, and answers "missing", not an error, when no object
+// has that prefix: without the refusal CommonCommits reports that nothing is in
+// common. Every objectFormat entry must be sha1, in any scanned file and whatever
+// core.repositoryFormatVersion says. That is stricter than git, which keeps the
+// last entry of <common>/config and ignores the key when no version is set.
+// Package repo also wants every entry to be sha1, but in <common>/config only.
 //
 // Scanned: <common>/config, <gitdir>/config.worktree and
 // <common>/config.worktree. Section and key match case-insensitively, the
