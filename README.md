@@ -72,8 +72,9 @@ pack the first call allocates about 865 632 B (the idx load), later calls about
 reftable (`for-each-ref`, `symbolic-ref`), alternates or anything else `odb`
 refuses, a tag over 1 MiB, a corrupt object, a tag
 chain deeper than 64, and a tag git would refuse (one `cat-file` for the refs
-concerned). A SHA-256 repository is not supported: `Refs` and `CommonCommits`
-fail on it even with `git` present, because object ids are 40 hex digits here.
+concerned). A SHA-256 repository is not supported, even with `git` present,
+because object ids are 40 hex digits here: `Refs` fails as soon as it has a ref,
+and `CommonCommits` finds nothing in common, without an error.
 Packs come from `pack-objects --revs --stdout`. Every command line is fixed in
 `gitrepo.go`; no wire input reaches argv (object ids are validated as 40
 lowercase hex digits and written to stdin), no shell is involved, and git runs
