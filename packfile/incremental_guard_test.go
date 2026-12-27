@@ -74,10 +74,15 @@ func TestReachableFaults(t *testing.T) {
 	s := faultScenario()
 	res := mustIndex(t, s.pack(), s.store, Limits{})
 	for _, mode := range []ReachMode{ReachFull, ReachIncremental} {
-		run := func(st Store, hooks *testHooks) error {
+		run := func(st Store, hooks *testHooks) (err error) {
 			res.ix.hooks = hooks
-			defer func() { res.ix.hooks = nil }()
-			_, err := CheckReachable(context.Background(), res, st, s.refValues(), s.tips, ReachOptions{Mode: mode})
+			defer func() {
+				res.ix.hooks = nil
+				if p := recover(); p != nil {
+					t.Errorf("%v: panic: %v", mode, p)
+				}
+			}()
+			_, err = CheckReachable(context.Background(), res, st, s.refValues(), s.tips, ReachOptions{Mode: mode})
 			return err
 		}
 		count := &faultStore{mapStore: s.store}
