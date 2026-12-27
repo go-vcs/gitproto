@@ -30,6 +30,11 @@ func (r *Result) Walk(ctx context.Context, fn func(id ID, t Type, data []byte) e
 		return err
 	}
 	defer release()
+	return r.replayLocked(ctx, fn)
+}
+
+// replayLocked is Walk on a Result already taken.
+func (r *Result) replayLocked(ctx context.Context, fn func(id ID, t Type, data []byte) error) error {
 	f, err := openPack(r.PackPath)
 	if err != nil {
 		return err
