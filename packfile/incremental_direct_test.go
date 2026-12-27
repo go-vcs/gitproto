@@ -33,7 +33,14 @@ func TestReachableDeadlineAtEveryStep(t *testing.T) {
 	for _, mode := range []ReachMode{ReachFull, ReachIncremental} {
 		o := ReachOptions{Mode: mode}
 		r := newReach(t.Context(), res, s.store)
-		if err := r.run(s.refValues(), s.tips, o, &ReachReport{}); err != nil {
+		if err := func() (err error) {
+			defer func() {
+				if p := recover(); p != nil {
+					err = fmt.Errorf("the walk panicked with %v", p)
+				}
+			}()
+			return r.run(s.refValues(), s.tips, o, &ReachReport{})
+		}(); err != nil {
 			t.Fatalf("%v: %v", mode, err)
 		}
 		steps := r.ticks
@@ -349,6 +356,9 @@ func TestReachTrees(t *testing.T) {
 	if err := r.verifyTree(absent, nil, 0); err != nil {
 		t.Errorf("a trusted tree is read: %v", err)
 	}
+	refuse(t, "a missing tree", ErrNotConnected, func() error {
+		return newReach(t.Context(), res, st).verifyTree(absent, nil, 0)
+	})
 	refuse(t, "a malformed tree", ErrCorrupt, func() error {
 		return newReach(t.Context(), res, st).verifyTree(bad, nil, 0)
 	})
