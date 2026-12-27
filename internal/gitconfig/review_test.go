@@ -215,8 +215,9 @@ func TestStrictReadersDoNotAllocate(t *testing.T) {
 	}
 }
 
-// The worst lookup a 1 MiB file allows: a subsection filling most of it, over as
-// many entries as fit, asked for by name.
+// A subsection filling most of a 1 MiB file, over as many entries as fit, asked
+// for by name. A name of that length that differs only near its end costs more:
+// see matching.
 func BenchmarkLongSubsection(b *testing.B) {
 	sub := strings.Repeat("c", 900_000)
 	cfg, err := ParseBytes([]byte("[a \""+sub+"\"]\n"+strings.Repeat("k\n", 65_000)), Limits{})
