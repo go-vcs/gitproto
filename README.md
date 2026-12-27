@@ -69,10 +69,13 @@ bibliography). When the native read answers, `Refs` (with loose tags to peel) an
 `CommonCommits` start no process (one `cat-file` each before); on a 30 000-object
 pack the first call allocates about 865 632 B (the idx load), later calls about
 4 792 B. Time against git is not measured yet (#57). `git` still answers for:
-reftable (`for-each-ref`, `symbolic-ref`), alternates, a non-SHA-1 object
-format or anything else `odb` refuses, a tag over 1 MiB, a corrupt object, a tag
+reftable (`for-each-ref`, `symbolic-ref`), alternates or anything else `odb`
+refuses, a tag over 1 MiB, a corrupt object, a tag
 chain deeper than 64, and a tag git would refuse (one `cat-file` for the refs
-concerned). Packs come from `pack-objects --revs --stdout`. Every command line is fixed in
+concerned). A SHA-256 repository is not supported, even with `git` present,
+because object ids are 40 hex digits here: `Refs` fails as soon as it has a ref,
+and `CommonCommits` finds nothing in common, without an error.
+Packs come from `pack-objects --revs --stdout`. Every command line is fixed in
 `gitrepo.go`; no wire input reaches argv (object ids are validated as 40
 lowercase hex digits and written to stdin), no shell is involved, and git runs
 with a minimal environment (`GIT_DIR`, no user or system config, no replace
@@ -284,8 +287,9 @@ The known differences with git 2.98, each held by a test:
 - a tag whose `object` line is in upper case is refused; git reads it;
 - when what the refs already name gives an object a type it does not have, or
   two different types (a ref to a tag of a commit that says `type blob`), git
-  can refuse every push; here such a ref vouches for nothing and the push is
-  judged.
+  can refuse every later push; here the push itself is still judged. A ref to
+  such a tag excludes nothing from the walk; a ref to a commit whose parent has
+  the wrong type still excludes that commit and its tree.
 
 The verdicts are tested against git 2.98's `receive-pack` in all modes
 (`GITPROTO_GIT298`), on adversarial and random pushes. `FuzzReachable` checks
@@ -463,12 +467,13 @@ returns an `*odb.Entry` (kind `Kind*`, sizes, pack name, offset, header and data
 length, the delta base offset and id, the idx CRC32 and the pack checksum), and
 `s.ObjectAt(ctx, pack, offset)` finds the object that starts there. `e.Raw()` /
 `e.RawEntry()` read the compressed data / the whole entry in place, and
-`e.VerifyCRC(ctx)` checks the entry against the idx CRC32 (`ErrNoCRC` when the
-idx carries none). An `Entry` holds its pack open: call `e.Close()`. Entry ends
+`e.VerifyCRC(ctx)` checks the entry against the idx CRC32. An `Entry` holds its pack open: call `e.Close()`. Entry ends
 come from the pack's `.rev` file when present (refused when wrong, never
 silently ignored) or from a reverse index built from the idx (one allocation,
 4 bytes per object); both count against `Limits.MaxIdxTotalBytes`. Loose
-objects are located too (`Entry.Loose`); they have no raw entry.
+objects are located too, but they have no raw entry: check `e.Loose` first, as
+`e.Raw()` is then empty (copying it writes nothing, without an error) and
+`e.VerifyCRC` answers `ErrNoCRC`.
 
 `odb.OpenRoot(root *os.Root, lim)` opens the store on a handle of the objects
 directory that the caller has already checked, so nothing is resolved by path
