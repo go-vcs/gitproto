@@ -33,6 +33,13 @@ func TestReachableDeadlineAtEveryStep(t *testing.T) {
 	for _, mode := range []ReachMode{ReachFull, ReachIncremental} {
 		o := ReachOptions{Mode: mode}
 		r := newReach(t.Context(), res, s.store)
+		// A walk that does not end is stopped here, not by the test's timeout.
+		res.ix.hooks = &testHooks{alive: func() error {
+			if r.ticks > 1000 {
+				return fmt.Errorf("still walking after %d steps", r.ticks)
+			}
+			return nil
+		}}
 		if err := func() (err error) {
 			defer func() {
 				if p := recover(); p != nil {
