@@ -40,7 +40,8 @@ type GitRepo struct {
 	// NoNativeObjects makes the peel of tags (Refs) and CommonCommits always ask
 	// git cat-file, never read the object store (peel.go). Without it they read
 	// the objects in Go and ask git only when the store cannot answer: alternates,
-	// a non-SHA-1 format, an oversized or corrupt tag.
+	// an oversized or corrupt tag. A repository whose object format is not sha1 is
+	// refused on both paths (ErrConfigRefused).
 	NoNativeObjects bool
 	// Repo is the opened repository the ref files are read through (HEAD and
 	// per-worktree refs from its GitDir, shared refs and packed-refs from its
@@ -70,9 +71,11 @@ func (g *GitRepo) Close() error { return g.nativeStore().close() }
 const DefaultGitTimeout = 30 * time.Second
 
 // ConfigBeyondReader reports whether err, from repo.Open, is the config being
-// over its bound or not one the reader parses: a repository git serves, so the
-// caller falls back to a GitRepo without an opened Repository (git, bounded by
-// GitTimeout) instead of refusing it. A FIFO, an ownership refusal or any other
+// over its bound or not one the reader parses: a repository git may serve, so
+// the caller falls back to a GitRepo without an opened Repository (git, bounded
+// by GitTimeout) instead of refusing it. That GitRepo still refuses, with
+// ErrConfigRefused, the configurations git must not be started on, an object
+// format other than sha1 among them. A FIFO, an ownership refusal or any other
 // failure is not one.
 func ConfigBeyondReader(err error) bool {
 	var e *repo.Error
@@ -89,8 +92,9 @@ func NewGitRepo(r *repo.Repository) *GitRepo {
 }
 
 // cmd builds a git command, or refuses: no git process is prepared for a
-// repository whose configuration names a promisor remote, a partial clone or a
-// remote helper (see checkConfig), whatever the git's version.
+// repository whose configuration names a promisor remote, a partial clone, a
+// remote helper or an object format other than sha1 (see checkConfig), whatever
+// the git's version.
 func (g *GitRepo) cmd(ctx context.Context, args ...string) (*exec.Cmd, error) {
 	if err := g.checkConfig(); err != nil {
 		return nil, err
