@@ -110,7 +110,9 @@ func heapLive() uint64 {
 
 // A long header name is written once and must be held once: what a Config (and
 // what Section) retain is bounded by the input plus a ceiling that does not
-// depend on it, not by condition length times entry count.
+// depend on it, not by condition length times entry count. The bound used here
+// is for these two shapes, a long header over 2000 short lines; the ceiling for
+// a file of nothing but entries is TestRetainedBytesAtMaxEntries.
 func TestRetainedBytesBound(t *testing.T) {
 	const n, big = 2000, 50000
 	long := strings.Repeat("c", big)
@@ -160,6 +162,107 @@ func TestRetainedBytesBound(t *testing.T) {
 		if live > bound {
 			t.Errorf("%s: retained %d bytes for %d bytes of input, bound %d", name, live, len(in), bound)
 		}
+	}
+}
+
+// The package documentation says a Config retains at most 11 MiB at the default
+// bounds; the entry count, not the input size, is what drives it.
+func TestRetainedBytesAtMaxEntries(t *testing.T) {
+	const limit = 11 << 20
+	for name, in := range map[string]string{
+		"entries":  strings.Repeat("a\n", DefaultMaxEntries),
+		"includes": "[include]\n" + strings.Repeat("path=x\n", DefaultMaxEntries),
+	} {
+		b := []byte(in)
+		before := heapLive()
+		cfg, err := ParseBytes(b, Limits{})
+		after := heapLive()
+		if err != nil || len(cfg.Entries) != DefaultMaxEntries {
+			t.Fatalf("%s: %v", name, err)
+		}
+		var live uint64
+		if after > before {
+			live = after - before
+		}
+		runtime.KeepAlive(cfg)
+		runtime.KeepAlive(b)
+		t.Logf("%s: %d bytes in, %d bytes retained", name, len(in), live)
+		if live > limit {
+			t.Errorf("%s: retained %d bytes, the documented ceiling is %d", name, live, limit)
+		}
+	}
+}
+
+// The strict readers visit every occurrence and must not copy them: a copy was
+// 34 MB per call on a file that repeats the name 65536 times.
+func TestStrictReadersDoNotAllocate(t *testing.T) {
+	const n = 1000
+	cfg, err := ParseBytes([]byte("[core]\n"+strings.Repeat("k = 1\n", n)), Limits{})
+	if err != nil || len(cfg.All("core.k")) != n {
+		t.Fatalf("%v, %d entries, want %d", err, len(cfg.All("core.k")), n)
+	}
+	for name, read := range map[string]func() (bool, error){
+		"String":      func() (bool, error) { v, set, err := cfg.String("core.k"); return set && v == "1", err },
+		"StrictBool":  func() (bool, error) { v, set, err := cfg.StrictBool("core.k"); return set && v, err },
+		"StrictInt32": func() (bool, error) { v, set, err := cfg.StrictInt32("core.k"); return set && v == 1, err },
+	} {
+		if ok, err := read(); !ok || err != nil {
+			t.Errorf("%s: %v, %v", name, ok, err)
+		}
+		if got := testing.AllocsPerRun(20, func() { _, _ = read() }); got != 0 {
+			t.Errorf("%s: %v allocations for %d occurrences, want 0", name, got, n)
+		}
+	}
+}
+
+// A subsection filling most of a 1 MiB file, over as many entries as fit, asked
+// for by name. A name of that length that differs only near its end costs more:
+// see matching.
+func BenchmarkLongSubsection(b *testing.B) {
+	sub := strings.Repeat("c", 900_000)
+	cfg, err := ParseBytes([]byte("[a \""+sub+"\"]\n"+strings.Repeat("k\n", 65_000)), Limits{})
+	if err != nil {
+		b.Fatal(err)
+	}
+	name := "a." + sub + ".k"
+	b.ReportAllocs()
+	for b.Loop() {
+		if v, set, err := cfg.StrictBool(name); !v || !set || err != nil {
+			b.Fatal(v, set, err)
+		}
+	}
+}
+
+// A strict reader stops at the first bad occurrence, and so must the walk under it.
+func TestMatchingStopsWhenTold(t *testing.T) {
+	cfg, err := ParseBytes([]byte("[core]\nk = 1\nk = 2\nk = 3\n"), Limits{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var seen []string
+	cfg.matching("core.k")(func(e *Entry) bool {
+		seen = append(seen, e.Value)
+		return len(seen) < 2
+	})
+	if strings.Join(seen, "") != "12" {
+		t.Errorf("visited %q, want the first two entries only", seen)
+	}
+}
+
+// Subsections are compared by content: a name repeated under several headers,
+// each with its own copy of the subsection, is found under all of them, and
+// only there.
+func TestAllAcrossHeadersOfOneSubsection(t *testing.T) {
+	cfg, err := ParseBytes([]byte("[a \"x\"]\nk=1\nk=2\n[a \"y\"]\nk=3\n[a \"X\"]\nk=4\n[a]\nk=5\n[a \"x\"]\nk=6\n"), Limits{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got strings.Builder
+	for _, e := range cfg.All("a.x.k") {
+		got.WriteString(e.Value)
+	}
+	if got.String() != "126" {
+		t.Errorf("values %q, want \"126\"", got.String())
 	}
 }
 
