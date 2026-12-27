@@ -485,6 +485,24 @@ func adversarial() map[string]struct {
 	s.refs["refs/tags/y"] = s.store.tag(gone, Blob)
 	tip(s, s.push.commit(s.push.tree(nil), 200, head))
 	out["two refs to tags that disagree on a missing object"] = c{s: s, ok: true, not: everyMode}
+	// The same with one tag, against the type the object has.
+	s, head = base()
+	s.refs["refs/tags/x"] = s.store.tag(head, Blob)
+	tip(s, s.push.commit(s.push.tree(nil), 200, head))
+	out["ref to a tag that mistypes the commit of another ref"] = c{s: s, ok: true, not: everyMode}
+	// git reads what a blob entry names only when it compares the trees of a
+	// commit with its parents'.
+	s, head = base()
+	other := s.store.commit(s.store.tree(nil), 50) // not head: git read that one as a commit
+	tip(s, s.push.commit(s.push.tree(map[string]treeRef{"d": file(other)}), 200, head))
+	out["commit where a blob is named"] = c{s: s, not: "full"}
+	s, head = base()
+	tip(s, s.push.commit(s.push.tree(map[string]treeRef{"d": file(head)}), 200, head))
+	out["commit of a ref where a blob is named"] = c{s: s}
+	s, _ = base()
+	tree = s.store.tree(map[string]treeRef{})
+	s.tips = []Tip{{s.push.tag(s.push.tree(map[string]treeRef{"d": file(tree)}), Tree), 0}}
+	out["tree where a blob is named, under a pushed tag"] = c{s: s, not: everyMode}
 	return out
 }
 

@@ -153,13 +153,16 @@ type ReachReport struct {
 // same mode. The known differences, which the tests hold, are three refusals of
 // what git accepts and one acceptance of what it refuses:
 //
-//   - a tree entry with a blob mode that names a tree, which only git's full
-//     check accepts;
-//   - a tree entry of a mode git does not know (0, 644, 170000) that names an
-//     absent object: git takes it for a gitlink;
+//   - a tree entry with a blob mode that names a tree or a commit: git's full
+//     check accepts it unless it read that object elsewhere in the walk, and so
+//     does its incremental one under a pushed tag;
+//   - a tree entry of a mode git does not know (0, 644, 10000, 170000) that
+//     names an absent object: git takes it for a gitlink;
 //   - a tag whose object line is in upper case;
-//   - two refs to tags that give one absent object different types: git refuses
-//     every push, here such refs vouch for nothing and the push is judged.
+//   - an object that what the refs name gives a type it does not have, or two
+//     different types (a ref to a tag of a commit that says "type blob"): git
+//     can refuse every push for it, here such a ref vouches for nothing and the
+//     push is judged.
 //
 // ErrNotConnected names a missing object, ErrCorrupt a type mismatch or a
 // malformed object, ErrLimit a bound (including a tree nesting deeper than

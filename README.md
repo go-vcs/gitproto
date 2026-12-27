@@ -275,13 +275,17 @@ no ref in the repository the check is full.
 
 The known differences with git 2.98, each held by a test:
 
-- a tree entry with a blob mode that names a tree is refused in every mode;
-  git's full check does not read what a blob entry names, and accepts it;
-- a tree entry of a mode git does not know (`0`, `644`, `170000`) that names an
-  absent object is refused; git takes the entry for a gitlink;
+- a tree entry with a blob mode that names a tree or a commit is refused in
+  every mode; git's full check does not read what a blob entry names, and
+  accepts it unless it read that object elsewhere in the walk, as its
+  incremental check does under a pushed tag;
+- a tree entry of a mode git does not know (`0`, `644`, `10000`, `170000`) that
+  names an absent object is refused; git takes the entry for a gitlink;
 - a tag whose `object` line is in upper case is refused; git reads it;
-- when two refs are tags that give one absent object different types, git
-  refuses every push; here those refs vouch for nothing and the push is judged.
+- when what the refs already name gives an object a type it does not have, or
+  two different types (a ref to a tag of a commit that says `type blob`), git
+  can refuse every push; here such a ref vouches for nothing and the push is
+  judged.
 
 The verdicts are tested against git 2.98's `receive-pack` in all modes
 (`GITPROTO_GIT298`), on adversarial and random pushes. `FuzzReachable` checks
