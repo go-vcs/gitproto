@@ -104,7 +104,10 @@ type Entry struct {
 	Line          int
 }
 
-// Name is the canonical dotted name, as `git config --list` prints it.
+// Name is the canonical dotted name, as `git config --list` prints it. With a
+// subsection it is a new string holding a copy of it: naming every entry of a
+// file costs the subsection's length (up to MaxBytes) times the entries, so
+// compare the fields instead, and keep Name for the one entry being reported.
 func (e Entry) Name() string {
 	if e.Section == "" && !e.HasSubsection {
 		return e.Key
@@ -125,7 +128,8 @@ type Include struct {
 }
 
 // Name is the canonical name of the variable, built on demand: storing it per
-// entry would copy the condition once per `path` line.
+// entry would copy the condition once per `path` line. Each call makes that
+// copy, so a caller naming every include pays it as many times (see Entry.Name).
 func (i Include) Name() string {
 	if i.Conditional {
 		return "includeif." + i.Condition + ".path"
