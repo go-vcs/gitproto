@@ -443,50 +443,50 @@ func commitDate(ident []byte) uint64 {
 // peel follows tags to the object they end on. With an error, the id is that of
 // the object that could not be read, or is not what the tag before it says.
 func (r *reach) peel(id ID) (ID, Type, error) {
-	t, err := r.typeOf(id)
-	for err == nil && t == Tag {
-		var data []byte
-		var done func()
-		if data, done, err = r.content(id, Tag); err != nil {
-			break
+	declared := Type(0) // by the tag before, if there is one
+	for {
+		t, err := r.typeOf(id)
+		if err == nil && declared != 0 && t != declared {
+			return id, t, corrupt("tagged object %s is a %s, not a %s", id, t, declared)
 		}
-		next, declared, ok := tagTarget(data)
+		if err != nil || t != Tag {
+			return id, t, err
+		}
+		data, done, err := r.content(id, Tag)
+		if err != nil {
+			return id, t, err
+		}
+		line, rest, ok := nextLine(data)
+		v, has := bytes.CutPrefix(line, []byte("object "))
+		next, isID := hexID(v)
+		names, typed := tagType(rest)
+		short := len(data) < minTagBytes
 		done()
-		if !ok {
+		if !ok || !has || !isID {
+			return id, t, corrupt("tag %s: no object line", id)
+		}
+		if !typed || short {
 			return id, t, corrupt("tag %s: malformed", id)
 		}
 		// Charged so that a store that answers a loop of tags ends.
-		if err = r.b.chargeWork(chScan, tagScanBytes); err != nil {
-			break
+		if err := r.b.chargeWork(chScan, int64(len(line))); err != nil {
+			return id, t, err
 		}
-		tag := id
-		id = next
-		if t, err = r.typeOf(id); err == nil && t != declared {
-			err = corrupt("tag %s: object %s is a %s, not a %s", tag, id, t, declared)
-		}
+		id, declared = next, names
 	}
-	return id, t, err
 }
 
-const tagScanBytes = 64 // the smallest tag git reads
+const minTagBytes = 64 // git reads no smaller tag
 
-// tagTarget is git's parse_tag_buffer: what a tag names, and the type it says
-// that has. It is laxer than parseTag, as git is with the tags a repository
-// already holds: the tag's name and its tagger may be anything.
-func tagTarget(data []byte) (to ID, declared Type, ok bool) {
-	if len(data) < tagScanBytes {
-		return to, 0, false
-	}
-	line, rest, _ := nextLine(data)
-	v, has := bytes.CutPrefix(line, []byte("object "))
-	to, isID := hexID(v)
-	if !has || !isID {
-		return to, 0, false
-	}
-	line, rest, _ = nextLine(rest)
-	v, has = bytes.CutPrefix(line, []byte("type "))
+// tagType reads what follows a tag's object line as git's parse_tag_buffer
+// does, for the type the tag declares. It is laxer than parseTag, as git is
+// with the tags a repository already holds: the tag's name and its tagger may
+// be anything.
+func tagType(rest []byte) (declared Type, ok bool) {
+	line, rest, _ := nextLine(rest)
+	v, has := bytes.CutPrefix(line, []byte("type "))
 	if !has || len(v) >= 20 {
-		return to, 0, false
+		return 0, false
 	}
 	name, _, _ := bytes.Cut(v, []byte{0}) // git compares C strings
 	for _, t := range []Type{Commit, Tree, Blob, Tag} {
@@ -495,7 +495,7 @@ func tagTarget(data []byte) (to ID, declared Type, ok bool) {
 		}
 	}
 	line, _, _ = nextLine(rest)
-	return to, declared, declared != 0 && bytes.HasPrefix(line, []byte("tag "))
+	return declared, declared != 0 && bytes.HasPrefix(line, []byte("tag "))
 }
 
 // commitQueue is git's prio_queue by commit date: newest first, and first in,
@@ -654,41 +654,49 @@ func isVerdict(err error) bool {
 	return errors.Is(err, ErrNotConnected) || errors.Is(err, ErrCorrupt)
 }
 
-// start resolves what a ref or a tip names: the object behind the tags and, for
-// a commit, its parsed node. With an error, at is the object it is about.
-func (r *reach) start(id ID) (at ID, t Type, c *commitNode, err error) {
-	if at, t, err = r.peel(id); err != nil || t != Commit {
-		return at, t, nil, err
+// excuse returns the error of reading a ref, about the object id, unless git
+// passes it over: the object a ref names has to be readable; what the tag it
+// names leads to does not, and then the ref vouches for nothing. Such a ref is
+// put in broken.
+func (r *reach) excuse(broken map[ID]bool, ref, id ID, err error) error {
+	if id == ref || !isVerdict(err) {
+		return err
 	}
-	if c, err = r.node(at); err == nil {
-		err = r.parse(c)
+	if err := r.b.chargeLive(seenEntryBytes); err != nil {
+		return err
 	}
-	return at, t, c, err
+	broken[ref] = true
+	return nil
 }
 
 func (r *reach) run(refs []ID, tips []Tip, o ReachOptions, rep *ReachReport) error {
 	r.report = rep
 	w := &walk{reach: r}
 	var others, known []pendingObject
-	broken := map[ID]bool{} // refs to a tag that leads to nothing readable
+	broken := map[ID]bool{}
 	// The refs first: what they name is uninteresting even when a tip names it
 	// too.
 	for _, ref := range refs {
-		id, t, c, err := r.start(ref)
+		id, t, err := r.peel(ref)
+		err = r.excuse(broken, ref, id, err)
 		if err != nil {
-			// As git: the object a ref names has to be readable; what the tag it
-			// names leads to does not, and then the ref vouches for nothing.
-			if id == ref || !isVerdict(err) {
-				return err
-			}
-			if err := r.b.chargeLive(seenEntryBytes); err != nil {
-				return err
-			}
-			broken[ref] = true
+			return err
+		}
+		if broken[ref] {
 			continue
 		}
 		if t != Commit {
 			known = append(known, pendingObject{id, t})
+			continue
+		}
+		c, err := r.node(id)
+		if err != nil {
+			return err
+		}
+		if err := r.excuse(broken, ref, id, r.parse(c)); err != nil {
+			return err
+		}
+		if broken[ref] {
 			continue
 		}
 		c.uninteresting = true
@@ -703,13 +711,20 @@ func (r *reach) run(refs []ID, tips []Tip, o ReachOptions, rep *ReachReport) err
 		if broken[tip.ID] {
 			continue // a ref already names it: nothing new
 		}
-		id, t, c, err := r.start(tip.ID)
+		id, t, err := r.peel(tip.ID)
 		if err != nil {
 			return err
 		}
 		if t != Commit {
 			others = append(others, pendingObject{id, t})
 			continue
+		}
+		c, err := r.node(id)
+		if err != nil {
+			return err
+		}
+		if err := r.parse(c); err != nil {
+			return err
 		}
 		if !c.seen {
 			w.put(c)
@@ -1132,7 +1147,10 @@ func (r *reach) markTree(id ID, depth int) error {
 		return err
 	}
 	data, done, err := r.content(id, Tree)
-	if isVerdict(err) {
+	if errors.Is(err, ErrNotConnected) {
+		return nil
+	}
+	if errors.Is(err, ErrCorrupt) {
 		return nil
 	}
 	if err != nil {

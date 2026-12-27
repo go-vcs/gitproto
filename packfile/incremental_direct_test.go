@@ -201,13 +201,19 @@ func TestReachParse(t *testing.T) {
 			return err
 		})
 	}
-	// Every guard of tagTarget, on a tag that is right but for one thing.
+	// Every guard on a tag, on one that is right but for one thing. The right
+	// one is followed to its target, which is missing.
 	good := "object " + h + "\ntype blob\ntag t\n"
-	if to, typ, ok := tagTarget([]byte(good)); !ok || typ != Blob || to != missingID(1) {
-		t.Errorf("tagTarget: %v %v %v", to, typ, ok)
+	follow := func(tag string) (ID, error) {
+		st := mapStore{}
+		id, _, err := newReach(t.Context(), res, st).peel(st.add(Tag, []byte(tag)))
+		return id, err
+	}
+	if id, err := follow(good); id != missingID(1) || !errors.Is(err, ErrNotConnected) {
+		t.Errorf("a right tag: %v %v", id, err)
 	}
 	for _, bad := range []string{
-		good[:63],
+		"object " + h + "\ntype tag\ntag t\n", // 63 bytes
 		"tcejbo " + good[len("object "):],
 		"object x" + good[len("object x"):],
 		"object " + h + "\nepyt blob\ntag t\n",
@@ -216,8 +222,8 @@ func TestReachParse(t *testing.T) {
 		"object " + h + "\ntype blob\ngat t\n",
 		"object " + h + "\ntype blob\ntag t, no LF",
 	} {
-		if _, _, ok := tagTarget([]byte(bad)); ok {
-			t.Errorf("tagTarget takes %q", bad)
+		if _, err := follow(bad); !errors.Is(err, ErrCorrupt) {
+			t.Errorf("tag %q: %v", bad, err)
 		}
 	}
 	for ident, want := range map[string]uint64{
