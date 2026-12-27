@@ -269,7 +269,10 @@ connectivity check. git's figure includes starting the process and its own check
 - Two copies of the same subject differ by up to 4 times when they sync: that is
   the disk of a shared host. The rows that sync do not rank `Index` and git.
 - The rows that do not sync repeat within 20 %. There `Index` takes 13 to 32
-  times less than git, whose figure also holds the process start and the check.
+  times less than git, but the two do not do the same work: git's figure also
+  holds the process start, the check, compressing and creating the loose files,
+  reading bases from disk (`Index` has them in memory) and the ref update.
+- The row without `Sync` also has its garbage collected before the clock.
 - `Index` keeps its syncs: both files are synced before it returns, so before a
   caller moves a ref to them.
 
