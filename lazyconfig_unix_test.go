@@ -5,8 +5,10 @@ package gitproto_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -84,6 +86,12 @@ func TestConfigNamingAHelperOrPromisorIsRefusedBeforeGitStarts(t *testing.T) {
 		{"partialclone mixed case", "[EXTENSIONS]\n\tPartialCLONE = x\n", "extensions.partialclone"},
 		{"include", "[include]\n\tpath = elsewhere\n", "include.path"},
 		{"includeIf", "[includeIf \"gitdir:/\"]\n\tpath = elsewhere\n", "includeif.gitdir:/.path"},
+		{"object format sha256", "[extensions]\n\tobjectFormat = sha256\n", "extensions.objectformat"},
+		{"object format mixed case key", "[EXTENSIONS]\n\tOBJECTformat = sha256\n", "extensions.objectformat"},
+		{"object format in capitals", "[extensions]\n\tobjectFormat = SHA1\n", "extensions.objectformat"},
+		{"object format unknown", "[extensions]\n\tobjectFormat = sha3\n", "extensions.objectformat"},
+		{"object format without a value", "[extensions]\n\tobjectFormat\n", "extensions.objectformat"},
+		{"object format sha256 then sha1", "[extensions]\n\tobjectFormat = sha256\n\tobjectFormat = sha1\n", "extensions.objectformat"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -112,6 +120,46 @@ func TestConfigNamingAHelperOrPromisorIsRefusedBeforeGitStarts(t *testing.T) {
 				t.Error("git was started by WritePack for a refused repository")
 			}
 		})
+	}
+}
+
+// A repository git itself made with SHA-256 is refused by every method, natively
+// and through git, with history and without. Without the refusal CommonCommits
+// answered an empty list and no error, which a caller reads as "nothing in
+// common", and Refs of a repository without a commit answered an unborn HEAD.
+func TestSHA256RepositoryIsRefused(t *testing.T) {
+	probe := exec.Command("git", "init", "-q", "--bare", "--object-format=sha256", filepath.Join(t.TempDir(), "probe.git"))
+	if out, err := probe.CombinedOutput(); err != nil {
+		t.Skipf("this git makes no SHA-256 repository: %v: %s", err, out)
+	}
+	for _, commit := range []bool{false, true} {
+		for _, viaGit := range []bool{false, true} {
+			t.Run(fmt.Sprintf("commit=%v,viaGit=%v", commit, viaGit), func(t *testing.T) {
+				dir := t.TempDir()
+				git(t, dir, "init", "-q", "-b", "main", "--object-format=sha256")
+				if commit {
+					git(t, dir, "commit", "-q", "--allow-empty", "-m", "one")
+					if id := git(t, dir, "rev-parse", "HEAD"); len(id) != 64 {
+						t.Fatalf("HEAD is %q, want a 64-digit id", id)
+					}
+				}
+				g := &gitproto.GitRepo{Dir: filepath.Join(dir, ".git"), NoNativeRefs: viaGit, NoNativeObjects: viaGit}
+				defer g.Close()
+				ctx := context.Background()
+				if refs, err := g.Refs(ctx); !errors.Is(err, gitproto.ErrConfigRefused) {
+					t.Errorf("Refs = %v, %v, want ErrConfigRefused", refs, err)
+				}
+				if refs, err := g.RefsUnpeeled(ctx); !errors.Is(err, gitproto.ErrConfigRefused) {
+					t.Errorf("RefsUnpeeled = %v, %v, want ErrConfigRefused", refs, err)
+				}
+				if ids, err := g.CommonCommits(ctx, []string{oneID}); !errors.Is(err, gitproto.ErrConfigRefused) {
+					t.Errorf("CommonCommits = %v, %v, want ErrConfigRefused", ids, err)
+				}
+				if err := g.WritePack(ctx, gitproto.PackRequest{}, io.Discard); !errors.Is(err, gitproto.ErrConfigRefused) {
+					t.Errorf("WritePack: %v, want ErrConfigRefused", err)
+				}
+			})
+		}
 	}
 }
 
@@ -160,7 +208,9 @@ func TestConfigRefusalCoversWorktreeAndCommonDir(t *testing.T) {
 func TestBenignConfigRunsAndUnreadableIsRefused(t *testing.T) {
 	f := newFixture(t)
 	fake, marker := sentinelGit(t)
-	appendTo(t, filepath.Join(f.Bare, "config"), "[remote \"x\"]\n\turl = /nowhere\n[extensions]\n\tobjectFormat = sha1\n")
+	appendTo(t, filepath.Join(f.Bare, "config"), "[remote \"x\"]\n\turl = /nowhere\n[extensions]\n\tobjectFormat = sha1\n"+
+		// Neither is git's extensions.objectFormat.
+		"[extensions \"\"]\n\tobjectFormat = sha256\n[core]\n\tobjectFormat = sha256\n")
 	g := &gitproto.GitRepo{Dir: f.Bare, Git: fake, NoNativeRefs: true}
 	_, _ = g.Refs(context.Background())
 	if !started(marker) {

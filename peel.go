@@ -41,9 +41,9 @@ import (
 //
 // The store is opened once and kept (nativeStore), under nativeLimits. It is
 // not opened, and git answers, when:
-// GitRepo.NoNativeObjects is set; the objects directory has alternates, a
-// non-SHA-1 format or anything else odb refuses (odb does not read
-// alternates); or a native answer would be an error (a tag over maxTagBytes, a
+// GitRepo.NoNativeObjects is set; the objects directory has alternates or
+// anything else odb refuses (odb does not read alternates; an object format
+// other than sha1 is refused before git as well, by checkConfig); or a native answer would be an error (a tag over maxTagBytes, a
 // corrupt object, a chain deeper than maxPeelDepth). Replace refs and lazy
 // fetch are never consulted, as GIT_NO_REPLACE_OBJECTS=1 and
 // GIT_NO_LAZY_FETCH=1 make git do for the process path.
