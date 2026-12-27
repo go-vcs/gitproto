@@ -490,6 +490,21 @@ func adversarial() map[string]struct {
 	s.refs["refs/tags/x"] = s.store.tag(head, Blob)
 	tip(s, s.push.commit(s.push.tree(nil), 200, head))
 	out["ref to a tag that mistypes the commit of another ref"] = c{s: s, ok: true, not: everyMode}
+	// A commit of a ref whose parent is a blob still vouches for itself and its
+	// tree, here one with a hole; only the history behind it is not read.
+	s, _ = base()
+	holed = s.store.tree(map[string]treeRef{"gone": file(missingID(4))})
+	bad = s.store.commit(s.store.tree(map[string]treeRef{"d": dir(holed)}), 110, s.store.add(Blob, []byte("no commit")))
+	s.refs["refs/heads/x"] = bad
+	tip(s, s.push.commit(s.push.tree(map[string]treeRef{"d": dir(holed), "e": dir(s.push.tree(nil))}), 200, bad))
+	out["ref to a commit with a blob for parent"] = c{s: s, ok: true}
+	// A ref to a tag that mistypes the same commit does not.
+	s, _ = base()
+	holed = s.store.tree(map[string]treeRef{"gone": file(missingID(4))})
+	bad = s.store.commit(s.store.tree(map[string]treeRef{"d": dir(holed)}), 110)
+	s.refs["refs/tags/x"] = s.store.tag(bad, Blob)
+	tip(s, s.push.commit(s.push.tree(map[string]treeRef{"d": dir(holed), "e": dir(s.push.tree(nil))}), 200, bad))
+	out["ref to a tag that mistypes a commit with a hole"] = c{s: s, lax: true}
 	// git reads what a blob entry names only when it compares the trees of a
 	// commit with its parents'.
 	s, head = base()
