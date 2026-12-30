@@ -454,7 +454,9 @@ inside the objects directory (`os.Root`).
 
 Refused or ignored, and said so: SHA-256 repositories and a non-sha1
 `extensions.objectformat` (`ErrUnsupported`), `objects/info/alternates` with
-entries (refused), idx version 1 (refused), multi-pack-index and commit-graph
+entries (refused by `Open`, and checked again before an object is declared
+absent: with an entry added since, that call fails with `ErrUnsupported`, and
+`GitRepo` asks git), idx version 1 (refused), multi-pack-index and commit-graph
 (ignored, they only speed up lookups), http-alternates (not read).
 
 Tests: git is the oracle (`cat-file --batch-all-objects --batch`) on loose, gc'd,

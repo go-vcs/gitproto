@@ -199,6 +199,9 @@ func (s *Store) locate(ctx context.Context, id packfile.ID) (*Entry, error) {
 	if err != nil || ok {
 		return e, err
 	}
+	if err := s.checkAbsent(); err != nil {
+		return nil, err
+	}
 	return nil, wrapf(packfile.ErrNotFound, "%s", id)
 }
 

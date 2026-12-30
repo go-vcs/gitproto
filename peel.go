@@ -81,8 +81,9 @@ var nativeLimits = odb.Limits{
 // objects/pack again when a lookup misses (git's reprepare_packed_git,
 // packfile.c), so a pack a push adds later is seen without reopening. Git
 // itself keeps its packed_git list for the life of a process and rescans on a
-// miss the same way. An alternates file added to a repository after the store
-// opened is not seen (odb refuses alternates when it opens).
+// miss the same way. odb does not read alternates: it refuses them when it opens,
+// and again before it calls an object absent, so an alternate added after the
+// store opened sends that call to git.
 type nativeStore struct {
 	mu      sync.Mutex
 	s       *odb.Store
