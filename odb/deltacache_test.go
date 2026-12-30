@@ -246,6 +246,60 @@ func TestDeltaCacheFollowsThePack(t *testing.T) {
 	}
 }
 
+// A store with NoDeltaCache has a nil cache, and makes every call on it.
+func TestBaseCacheNil(t *testing.T) {
+	var c *baseCache
+	p := &pack{}
+	for name, f := range map[string]func(){
+		"find": func() {
+			if e, i := c.find([]step{{p: p, off: 1}}); e != nil || i != 0 {
+				t.Errorf("found %+v at %d in a nil cache", e, i)
+			}
+		},
+		"keep":   func() { c.keep(step{p: p, off: 1}, packfile.Blob, []byte("x"), 0) },
+		"retire": func() { c.retire(p) },
+		"close":  func() { c.close() },
+	} {
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					t.Errorf("%s on a nil cache: %v", name, r)
+				}
+			}()
+			f()
+		}()
+	}
+}
+
+// Each budget refuses an entry on its own. A store cannot show it for the first
+// two: what it holds was made by a call with the same bounds, which paid for it.
+func TestBaseCharge(t *testing.T) {
+	steps := make([]step, 2)
+	steps[0].h.size, steps[1].h.size = 10, 20
+	e := &base{work: 40}
+	for _, tc := range []struct {
+		name               string
+		left, work, shared int64
+		ok                 bool
+	}{
+		{"all it needs", 30, 40, 40, true},
+		{"inflated bytes", 29, 40, 40, false},
+		{"inflated bytes of the first step", 9, 40, 40, false},
+		{"delta work", 30, 39, 40, false},
+		{"what the caller has left", 30, 40, 39, false},
+	} {
+		shared := tc.shared
+		b := &budget{left: tc.left, work: tc.work, shared: &shared}
+		err := e.charge(steps, b)
+		if tc.ok && (err != nil || b.left != 0 || b.work != 0 || shared != 0) {
+			t.Errorf("%s: %v, %d, %d and %d left", tc.name, err, b.left, b.work, shared)
+		}
+		if !tc.ok && !errors.Is(err, packfile.ErrLimit) {
+			t.Errorf("one byte short of %s: %v, want ErrLimit", tc.name, err)
+		}
+	}
+}
+
 func TestBaseCacheBounds(t *testing.T) {
 	p, q := &pack{}, &pack{}
 	at := func(p *pack, off int64) step { return step{p: p, off: off} }
