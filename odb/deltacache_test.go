@@ -42,6 +42,25 @@ func (c *baseCache) entries() (n int, held int64) {
 	return len(c.at), c.held
 }
 
+// The last object of a chain, read again from the cached base just below it, has
+// the content and the type of the chain, not those of its own delta entry.
+func TestDeltaCacheHitAboveTheBase(t *testing.T) {
+	dir := newObjects(t)
+	p, contents := chainPack(5)
+	p.install(t, dir)
+	s := mustOpen(t, dir, Limits{})
+	for round := 0; round < 2; round++ {
+		got, err := readBlob(t, s, p.ids[5], 1000)
+		if err != nil || !bytes.Equal(got, contents[5]) {
+			t.Errorf("round %d: read %q, %v, want %q", round, got, err, contents[5])
+		}
+		typ, _, err := s.Type(context.Background(), p.ids[5])
+		if err != nil || typ != packfile.Blob {
+			t.Errorf("round %d: type %v, %v, want a blob", round, typ, err)
+		}
+	}
+}
+
 // A chain read once is not inflated down to its base again: the second read
 // succeeds although nothing below the last delta can be inflated any more.
 func TestDeltaCacheSparesTheChain(t *testing.T) {
