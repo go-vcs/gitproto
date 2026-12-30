@@ -324,7 +324,8 @@ func (s *Store) readPacked(ctx context.Context, l *lease, p *pack, off int64, ma
 		if err := e.charge(b); err != nil {
 			return 0, nil, err
 		}
-		if len(c.steps) == 0 {
+		i := len(c.steps) // the place of e in the chain
+		if i == 0 {
 			cur, err = e.object(max)
 			return e.t, cur, err
 		}
