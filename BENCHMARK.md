@@ -286,21 +286,22 @@ objects itself. Not measured on that repository yet.
 
 ### Deep delta chains, and the delta base cache (2026-12-30)
 
-`go test -run '^$' -bench ReadDeepChains -benchtime 8x -count 5 ./odb/`, one
+`go test -run '^$' -bench ReadDeepChains -count 6 ./odb/`, one iteration a run, one
 core of an AMD EPYC 7702 (linux/amd64). The benchmark makes its repository: 1000
 revisions of one 64 KiB file, 3000 objects, repacked with `--window=2` and one
 pack thread so that the chains reach the stated depth. The sides take turns in
 every iteration, and each Go pass opens a new store, so its cache starts empty
-as git's does. Ranges over the five runs, in ms for one pass over all objects:
+as git's does. Ranges over the six runs, in ms for one pass over all objects:
 
 | deepest chain | odb, no cache | odb | odb, `TrustPackIndex` | git | odb / git |
 |---|---|---|---|---|---|
-| 50  | 1385-1389 | 153-154 | 101-110 | 95-97   | 1.58-1.61 |
-| 250 | 2689-2704 | 203-205 | 165-170 | 102-104 | 1.95-2.00 |
+| 50  | 1369-1386 | 125-131 | 73-78 | 89-92 | 1.40-1.43 |
+| 250 | 2646-2674 | 121-123 | 73-78 | 94-98 | 1.26-1.29 |
 
-- The cache makes the pass about 9 times faster at depth 50 and 13 times at 250.
-- odb is still slower than git, which is an open defect. About 45 to 50 ms (depth
-  50) and 35 to 40 ms (depth 250) of it is the check that each object hashes to
-  its id, which `TrustPackIndex` turns off.
-- The rest grows with the depth. A read still walks its whole chain to the first
-  entry, one small read per delta, before it looks in the cache.
+- The cache makes the pass about 11 times faster at depth 50 and 22 times at 250.
+- A read stops at the first base the cache holds, so with the cache the pass takes
+  no longer at depth 250 than at 50.
+- odb is still slower than git, which is an open defect. The check that each
+  object hashes to its id takes about 49 to 56 ms (depth 50) and 44 to 48 ms
+  (depth 250). With `TrustPackIndex`, which turns it off, odb takes less time than
+  git.
