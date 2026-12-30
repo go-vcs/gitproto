@@ -547,7 +547,14 @@ func (s *Store) scan(ctx context.Context) error {
 		// later mtime at the next scan, never as a missed one.
 		listedAt := time.Now()
 		names, err = s.listPacks(ctx, d)
-		sig = dirSig{fi: dfi, settled: listedAt.Sub(dfi.ModTime()) > settleWindow, err: err}
+		// A directory removed while it is listed reads as "not exist" on Linux
+		// and as an empty one on macOS. Neither says what a directory with this
+		// stat holds, so the signature needs a listing that ended or reached a
+		// limit, and objects/pack still being the directory that was listed.
+		now, statErr := s.root.Stat("pack")
+		if (err == nil || errors.Is(err, packfile.ErrLimit)) && statErr == nil && sameStat(dfi, now) {
+			sig = dirSig{fi: dfi, settled: listedAt.Sub(dfi.ModTime()) > settleWindow, err: err}
+		}
 	}
 	s.sig = dirSig{}
 	if errors.Is(err, packfile.ErrLimit) {
