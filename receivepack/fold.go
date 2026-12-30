@@ -133,9 +133,10 @@ func (f *folder) pipelineCGJ(s string) (string, bool) {
 	s = strings.Map(unicode.ToUpper, s)
 	s = f.fold.String(s)
 	// The closing NFD of D145. Checked over every code point with a mark of
-	// every kind before or after it (Unicode 17, x/text v0.44.0), it never
-	// changes anything here: folding maps a code point already in NFD to
-	// code points in NFD. It stays because the standard states it and a later
+	// every kind before or after it (Unicode 17, x/text v0.44.0, whose
+	// cases and norm packages are unchanged in v0.45.0), it never changes
+	// anything here: folding maps a code point already in NFD to code points
+	// in NFD. It stays because the standard states it and a later
 	// Unicode may need it; no input can tell it from its absence today.
 	s = norm.NFD.String(s)
 	return s, cg || strings.Contains(s, cgj)
