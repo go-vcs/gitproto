@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 
 	"github.com/go-vcs/gitproto/internal/nonblock"
@@ -93,7 +92,7 @@ func TestReadSmallChecksAgainAfterASwap(t *testing.T) {
 		msg    string
 	}{
 		{"fifo", func(t *testing.T, p string) {
-			if err := syscall.Mkfifo(p, 0o600); err != nil {
+			if err := mkfifo(p); err != nil {
 				t.Skip(err)
 			}
 		}, ErrNotRepository, "not a regular file"},

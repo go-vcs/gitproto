@@ -7,12 +7,12 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"syscall"
 	"testing"
 	"time"
 
 	"github.com/go-vcs/gitproto/internal/nonblock"
 	"github.com/go-vcs/gitproto/packfile"
+	"golang.org/x/sys/unix"
 )
 
 // A file or a directory replaced between the look and the open is opened again,
@@ -94,7 +94,7 @@ func TestOpenRegularChecksAgainAfterASwap(t *testing.T) {
 		is     error
 		msg    string
 	}{
-		{"fifo", func(p string) error { return syscall.Mkfifo(p, 0o600) }, packfile.ErrCorrupt, "not a regular file"},
+		{"fifo", func(p string) error { return unix.Mkfifo(p, 0o600) }, packfile.ErrCorrupt, "not a regular file"},
 		{"symlink", func(p string) error { return os.Symlink("other", p) }, packfile.ErrCorrupt, "not a regular file"},
 		{"directory", func(p string) error { return os.Mkdir(p, 0o755) }, packfile.ErrCorrupt, "not a regular file"},
 		{"absent", func(string) error { return nil }, fs.ErrNotExist, ""},
