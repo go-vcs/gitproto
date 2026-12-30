@@ -527,6 +527,9 @@ carries `GitDir`, `CommonDir`, `WorkTree`, `ObjectsDir`, `Bare`, `Linked` and
 the format; `Path` is `git rev-parse --git-path`, and `ReadFile`, `ReadDir` and
 `Lstat` read through the validated handles (open, fstat the handle, bounded
 read), so a FIFO swapped in for a file is refused at once, never waited on.
+A file replaced by another regular file between the check and the open, as git
+does for every ref update, is read again from the start, at most three more
+times, each with every check; the object store opens its files the same way.
 That holds wherever the open can pass `O_NONBLOCK` (every unix). On wasip1 Go's
 open cannot ask for a non-blocking open, so the file reads of `Open` (the
 config, `HEAD`, a gitfile, the alternates file) and of `ReadFile` stat the path
