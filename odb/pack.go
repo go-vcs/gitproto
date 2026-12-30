@@ -259,9 +259,6 @@ func (s *Store) walk(ctx context.Context, l *lease, p *pack, off int64, bases *b
 			return c, err
 		}
 		c.steps = append(c.steps, step{p, off, h})
-		if h.kind != kindOfsDelta && h.kind != kindRefDelta { // the base ends the chain
-			return c, nil
-		}
 		switch h.kind {
 		case kindOfsDelta:
 			if h.rel == 0 || h.rel > uint64(off-packHeader) {
@@ -278,6 +275,8 @@ func (s *Store) walk(ctx context.Context, l *lease, p *pack, off int64, bases *b
 				bases = nil
 			}
 			p, off = bp, bo
+		default:
+			return c, nil
 		}
 	}
 }
