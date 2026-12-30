@@ -566,7 +566,7 @@ func TestContextCancelled(t *testing.T) {
 	}
 	pk := (*s.packs.Load())[0]
 	i, _ := pk.idx.lookup(p.ids[5])
-	if _, err := s.walk(ctx, &lease{}, pk, pk.idx.offset(i)); !errors.Is(err, context.Canceled) {
+	if _, err := s.walk(ctx, &lease{}, pk, pk.idx.offset(i), nil); !errors.Is(err, context.Canceled) {
 		t.Errorf("walk: %v", err)
 	}
 	if _, _, err := s.readPacked(ctx, &lease{}, pk, pk.idx.offset(i), 1000, &budget{left: 1 << 20, work: 1 << 20}); !errors.Is(err, context.Canceled) {

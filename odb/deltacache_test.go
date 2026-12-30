@@ -74,6 +74,99 @@ func TestDeltaCacheSparesTheChain(t *testing.T) {
 	}
 }
 
+// Nor is it walked down to its base again: the second read, and the type,
+// succeed although no header below the last delta can be read any more.
+func TestDeltaCacheStopsTheWalk(t *testing.T) {
+	ctx := context.Background()
+	for _, off := range []bool{false, true} {
+		dir := newObjects(t)
+		p, contents := chainPack(5)
+		p.install(t, dir)
+		s := mustOpen(t, dir, Limits{NoDeltaCache: off})
+		if _, err := readBlob(t, s, p.ids[5], 1000); err != nil {
+			t.Fatal(err)
+		}
+		f, err := os.OpenFile(lastPack+".pack", os.O_WRONLY, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < 5; i++ {
+			if _, err := f.WriteAt([]byte{0}, p.offs[i]); err != nil { // kind 0 is no kind
+				t.Fatal(err)
+			}
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+		for i := 5; i >= 0; i-- {
+			got, err := readBlob(t, s, p.ids[i], 1000)
+			typ, _, terr := s.Type(ctx, p.ids[i])
+			if off {
+				if err == nil || terr == nil {
+					t.Errorf("object %d without a cache, below a spoiled header: read %v, type %v", i, err, terr)
+				}
+				continue
+			}
+			if err != nil || !bytes.Equal(got, contents[i]) {
+				t.Errorf("object %d: %v", i, err)
+			}
+			if terr != nil || typ != packfile.Blob {
+				t.Errorf("type of object %d: %v, %v", i, typ, terr)
+			}
+		}
+	}
+}
+
+// MaxDeltaDepth counts the entries below a cached base: it refuses the same
+// objects, whatever was read before.
+func TestDeltaCacheHitCountsForTheDepth(t *testing.T) {
+	ctx := context.Background()
+	const k = 20
+	dir := newObjects(t)
+	p, _ := chainPack(k)
+	p.install(t, dir)
+	for _, depth := range []int{k - 2, k - 1, k} {
+		s := mustOpen(t, dir, Limits{MaxDeltaDepth: depth})
+		for round := 0; round < 2; round++ {
+			for i, id := range p.ids { // upwards: each finds the bases below it
+				_, err := readBlob(t, s, id, 1000)
+				_, _, terr := s.Type(ctx, id)
+				if i <= depth && (err != nil || terr != nil) {
+					t.Errorf("depth %d, round %d, object %d: read %v, type %v", depth, round, i, err, terr)
+				}
+				if i > depth && (!errors.Is(err, packfile.ErrLimit) || !errors.Is(terr, packfile.ErrLimit)) {
+					t.Errorf("depth %d, round %d, object %d: read %v, type %v, want ErrLimit", depth, round, i, err, terr)
+				}
+			}
+		}
+	}
+}
+
+// A chain that goes on in another pack does not use what is cached from there:
+// its own entries would then be kept, and outlive that pack.
+func TestDeltaCacheStaysInThePack(t *testing.T) {
+	dir := newObjects(t)
+	other, contents := chainPack(3)
+	other.install(t, dir)
+	x, y := bytes.Repeat([]byte("x"), 50), bytes.Repeat([]byte("y"), 50)
+	p := newPB()
+	p.ofs(packfile.Blob, p.ref(packfile.Blob, other.ids[1], len(contents[1]), x), len(x), y)
+	p.install(t, dir)
+	s := mustOpen(t, dir, Limits{})
+	if _, err := readBlob(t, s, other.ids[3], 1000); err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := s.bases.entries(); n != 3 {
+		t.Fatalf("%d bases kept from the other pack, want 3", n)
+	}
+	if got, err := readBlob(t, s, oid(packfile.Blob, y), 1000); err != nil || !bytes.Equal(got, y) {
+		t.Fatal(err)
+	}
+	if n, _ := s.bases.entries(); n != 3 {
+		t.Errorf("%d bases once a chain went through both packs, want 3", n)
+	}
+}
+
 // A hit is refused by the bounds that refuse a miss, to the byte.
 func TestDeltaCacheHitIsCharged(t *testing.T) {
 	const k = 5
@@ -256,7 +349,7 @@ func TestBaseCacheNil(t *testing.T) {
 				t.Errorf("found %+v at %d in a nil cache", e, i)
 			}
 		},
-		"keep":   func() { c.keep(step{p: p, off: 1}, packfile.Blob, []byte("x"), 0) },
+		"keep":   func() { c.keep(step{p: p, off: 1}, packfile.Blob, []byte("x"), made{}) },
 		"retire": func() { c.retire(p) },
 		"close":  func() { c.close() },
 	} {
@@ -274,9 +367,7 @@ func TestBaseCacheNil(t *testing.T) {
 // Each budget refuses an entry on its own. A store cannot show it for the first
 // two: what it holds was made by a call with the same bounds, which paid for it.
 func TestBaseCharge(t *testing.T) {
-	steps := make([]step, 2)
-	steps[0].h.size, steps[1].h.size = 10, 20
-	e := &base{work: 40}
+	e := &base{made: made{depth: 2, stored: 30, work: 40}}
 	for _, tc := range []struct {
 		name               string
 		left, work, shared int64
@@ -284,13 +375,12 @@ func TestBaseCharge(t *testing.T) {
 	}{
 		{"all it needs", 30, 40, 40, true},
 		{"inflated bytes", 29, 40, 40, false},
-		{"inflated bytes of the first step", 9, 40, 40, false},
 		{"delta work", 30, 39, 40, false},
 		{"what the caller has left", 30, 40, 39, false},
 	} {
 		shared := tc.shared
 		b := &budget{left: tc.left, work: tc.work, shared: &shared}
-		err := e.charge(steps, b)
+		err := e.charge(b)
 		if tc.ok && (err != nil || b.left != 0 || b.work != 0 || shared != 0) {
 			t.Errorf("%s: %v, %d, %d and %d left", tc.name, err, b.left, b.work, shared)
 		}
@@ -307,8 +397,8 @@ func TestBaseCacheBounds(t *testing.T) {
 	data := func(n int) []byte { return make([]byte, n) }
 
 	c := newBaseCache(2 * (100 + baseOverhead))
-	c.keep(at(p, 1), packfile.Blob, data(100), 0)
-	c.keep(at(p, 2), packfile.Blob, data(100), 0)
+	c.keep(at(p, 1), packfile.Blob, data(100), made{})
+	c.keep(at(p, 2), packfile.Blob, data(100), made{})
 	if n, held := c.entries(); n != 2 || held != c.max {
 		t.Fatalf("%d entries of %d bytes, want the bound filled by 2", n, held)
 	}
@@ -316,42 +406,42 @@ func TestBaseCacheBounds(t *testing.T) {
 	if !has(c, at(p, 1)) {
 		t.Fatal("entry 1 is missing")
 	}
-	c.keep(at(p, 3), packfile.Blob, data(100), 0)
+	c.keep(at(p, 3), packfile.Blob, data(100), made{})
 	if !has(c, at(p, 1)) || has(c, at(p, 2)) || !has(c, at(p, 3)) {
 		t.Error("the entry dropped is not the one used longest ago")
 	}
 	// what is larger than the whole cache drops nothing
-	c.keep(at(p, 4), packfile.Blob, data(int(c.max)-baseOverhead+1), 0)
+	c.keep(at(p, 4), packfile.Blob, data(int(c.max)-baseOverhead+1), made{})
 	if n, _ := c.entries(); n != 2 || has(c, at(p, 4)) {
 		t.Error("an entry above the bound was kept, or made room for")
 	}
-	c.keep(at(p, 5), packfile.Blob, data(int(c.max)-baseOverhead), 0)
+	c.keep(at(p, 5), packfile.Blob, data(int(c.max)-baseOverhead), made{})
 	if n, held := c.entries(); n != 1 || held != c.max {
 		t.Errorf("%d entries of %d bytes, want the one that fills the bound", n, held)
 	}
 	// an entry kept twice counts once
-	c.keep(at(p, 5), packfile.Blob, data(int(c.max)-baseOverhead), 0)
+	c.keep(at(p, 5), packfile.Blob, data(int(c.max)-baseOverhead), made{})
 	if n, held := c.entries(); n != 1 || held != c.max {
 		t.Errorf("%d entries of %d bytes after a second keep", n, held)
 	}
 
 	// the nearest entry, and its place
 	c = newBaseCache(1 << 20)
-	c.keep(at(p, 1), packfile.Blob, data(1), 0)
-	c.keep(at(p, 3), packfile.Blob, data(3), 0)
+	c.keep(at(p, 1), packfile.Blob, data(1), made{})
+	c.keep(at(p, 3), packfile.Blob, data(3), made{})
 	if e, i := c.find([]step{at(p, 5), at(p, 4), at(p, 3), at(p, 2), at(p, 1)}); e == nil || i != 2 || len(e.data) != 3 {
 		t.Errorf("found %+v at %d", e, i)
 	}
 
 	// a pack let go of, then a call that was still reading it
-	c.keep(at(q, 1), packfile.Blob, data(1), 0)
+	c.keep(at(q, 1), packfile.Blob, data(1), made{})
 	c.retire(p)
-	c.keep(at(p, 1), packfile.Blob, data(1), 0)
+	c.keep(at(p, 1), packfile.Blob, data(1), made{})
 	if n, held := c.entries(); n != 1 || held != 1+baseOverhead || !has(c, at(q, 1)) {
 		t.Errorf("%d entries of %d bytes after one of two packs is gone", n, held)
 	}
 	c.close()
-	c.keep(at(q, 1), packfile.Blob, data(1), 0)
+	c.keep(at(q, 1), packfile.Blob, data(1), made{})
 	if n, held := c.entries(); n != 0 || held != 0 {
 		t.Errorf("%d entries of %d bytes after close", n, held)
 	}

@@ -162,7 +162,7 @@ func chainStats(t testing.TB, s *Store) (depth, refs, ofs int) {
 	t.Helper()
 	for _, p := range *s.packs.Load() {
 		for i := 0; i < p.idx.n; i++ {
-			c, err := s.walk(context.Background(), &lease{}, p, p.idx.offset(i))
+			c, err := s.walk(context.Background(), &lease{}, p, p.idx.offset(i), nil)
 			must(t, err)
 			if d := len(c.steps) - 1; d > depth {
 				depth = d

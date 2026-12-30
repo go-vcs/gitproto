@@ -19,10 +19,16 @@ type base struct {
 	key  visitKey
 	t    packfile.Type
 	data []byte
-	// work is the size of every delta result made to get data, its own
-	// included: what a call that finds it here is charged, as if it had made
-	// them.
-	work int64
+	made
+}
+
+// made is what an object cost to make from the base of its chain, its own entry
+// included: what a call that finds it in the cache is charged, as if it had made
+// it.
+type made struct {
+	depth  int    // the entries on the chain, 1 for one stored whole
+	stored uint64 // the size they declare
+	work   int64  // the size of the delta results
 }
 
 func (e *base) cost() int64 { return int64(cap(e.data)) + baseOverhead }
@@ -65,11 +71,11 @@ func (c *baseCache) find(steps []step) (*base, int) {
 // nothing for a pack the store let go of, or once the store is closed: a call
 // that still reads such a pack would otherwise hold its index in memory for
 // good.
-func (c *baseCache) keep(st step, t packfile.Type, data []byte, work int64) {
+func (c *baseCache) keep(st step, t packfile.Type, data []byte, m made) {
 	if c == nil {
 		return
 	}
-	e := &base{visitKey{st.p, st.off}, t, data, work}
+	e := &base{visitKey{st.p, st.off}, t, data, m}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed || e.key.p.retired || e.cost() > c.max {
@@ -134,15 +140,12 @@ func (c chain) onePack() bool {
 	return true
 }
 
-// charge charges b what making e from steps, its entry down to the base of its
-// chain, costs a call that does not find it. The caller has charged the chain
-// (takeChain) already. So a hit saves time, and passes no bound a miss is
-// refused by.
-func (e *base) charge(steps []step, b *budget) error {
-	for _, st := range steps {
-		if err := b.take(st.h.size); err != nil {
-			return err
-		}
+// charge charges b what making e costs a call that does not find it. The caller
+// has charged the chain (takeChain) already. So a hit saves time, and passes no
+// bound a miss is refused by.
+func (e *base) charge(b *budget) error {
+	if err := b.take(e.stored); err != nil {
+		return err
 	}
 	if err := b.takeWork(uint64(e.work)); err != nil {
 		return err

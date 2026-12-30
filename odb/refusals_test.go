@@ -456,7 +456,7 @@ func TestPackInternals(t *testing.T) {
 	if _, err := pk.readHeader(packHeader); err != nil {
 		t.Fatal(err)
 	}
-	_, err = s.walk(context.Background(), &lease{}, pk, pk.end())
+	_, err = s.walk(context.Background(), &lease{}, pk, pk.end(), nil)
 	wantMsg(t, "walk from the end", err, packfile.ErrCorrupt)
 
 	// short reads
@@ -493,7 +493,7 @@ func TestPackInternals(t *testing.T) {
 	if !ok {
 		t.Fatal("A not found")
 	}
-	c, err := cs.walk(context.Background(), cl, cp, off)
+	c, err := cs.walk(context.Background(), cl, cp, off, nil)
 	wantMsg(t, "cycle", err, packfile.ErrCorrupt, "loops back")
 	if len(c.steps) != 2 {
 		t.Errorf("cycle seen after %d steps, want 2", len(c.steps))
