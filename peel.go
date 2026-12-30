@@ -245,14 +245,17 @@ func (h *storeHolder) get(ctx context.Context) *odb.Store {
 			h.s, err = openStore(octx, dir, nativeLimits)
 		}
 	}
+	if err != nil && ctx.Err() == nil && octx.Err() != nil {
+		// GitTimeout stopped the open, not the caller: the store is slow, which is
+		// no refusal. git answers, and the open is not tried again for a while.
+		h.s = nil
+		n.slowUntil = now().Add(slowOpenTTL)
+		return nil
+	}
 	if err != nil {
 		h.s = nil // not one the native reader vouches for: git decides
-		// What is remembered depends on what stopped the open: nothing when the
-		// caller gave up, which says nothing about the store; that it is slow when
-		// GitTimeout did; a refusal otherwise.
-		if ctx.Err() == nil && octx.Err() != nil {
-			n.slowUntil = now().Add(slowOpenTTL)
-		} else if perr == nil && ctx.Err() == nil {
+		// A refusal is remembered; an open that ctx stopped is no refusal.
+		if perr == nil && ctx.Err() == nil {
 			n.refused = &refusal{pack: pi, at: seen}
 		}
 		return nil
@@ -267,13 +270,13 @@ func (h *storeHolder) get(ctx context.Context) *odb.Store {
 // the deadline of the native read, in which case git is not asked either.
 func (g *GitRepo) nativeRun(ctx context.Context, h *storeHolder, f func(context.Context, objectStore) bool) (done bool, err error) {
 	s := h.get(ctx)
-	if s == nil {
-		return false, ctx.Err()
-	}
 	// The read starts its own GitTimeout: the open (get) had one, and what it
 	// used is not taken from the read.
 	nctx, cancel := g.bound(ctx)
 	defer cancel()
+	if s == nil {
+		return false, nctx.Err()
+	}
 	if f(nctx, s) {
 		return true, nil
 	}

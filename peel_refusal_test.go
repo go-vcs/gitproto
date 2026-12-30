@@ -124,6 +124,7 @@ func TestGitTimeoutBoundsTheOpenOfTheStore(t *testing.T) {
 	defer func() { openStore = old }()
 	openStore = func(ctx context.Context, _ string, _ odb.Limits) (*odb.Store, error) {
 		<-ctx.Done()
+		g.GitTimeout = DefaultGitTimeout // only the open is too slow
 		return nil, ctx.Err()
 	}
 	called := false

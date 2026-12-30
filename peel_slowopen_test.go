@@ -62,10 +62,15 @@ func TestOpenSlowerThanGitTimeoutIsAnsweredByGit(t *testing.T) {
 // lateContext is slow to tell its deadline, which it does not have. WithTimeout
 // asks for it after it has read the clock, so a shorter timeout on a lateContext
 // is over before the call it bounds starts, whatever the machine's timers do.
-type lateContext struct{ context.Context }
+// asked runs each time, so that a test can give the calls after it more time.
+type lateContext struct {
+	context.Context
+	asked func()
+}
 
-func (lateContext) Deadline() (time.Time, bool) {
+func (c lateContext) Deadline() (time.Time, bool) {
 	time.Sleep(time.Millisecond)
+	c.asked()
 	return time.Time{}, false
 }
 
@@ -76,7 +81,8 @@ func TestSlowOpenThroughARepositoryIsAnsweredByGit(t *testing.T) {
 	g := NewGitRepo(openRepo(t, filepath.Join(dir, ".git")))
 	defer g.Close()
 	g.GitTimeout = time.Nanosecond
-	ctx := lateContext{context.Background()}
+	// Only the open is too slow: what follows it is not what this test times.
+	ctx := lateContext{context.Background(), func() { g.GitTimeout = DefaultGitTimeout }}
 	done, err := g.nativeRun(ctx, &storeHolder{g: g, r: g.Repo}, func(context.Context, objectStore) bool {
 		t.Error("the read ran after an open that was too slow")
 		return true
@@ -87,7 +93,6 @@ func TestSlowOpenThroughARepositoryIsAnsweredByGit(t *testing.T) {
 	if n := g.nativeStore(); n.slowUntil.IsZero() || n.refused != nil {
 		t.Errorf("slowUntil=%v refused=%v, want a slow open and no refusal", n.slowUntil, n.refused)
 	}
-	g.GitTimeout = DefaultGitTimeout
 	if got, err := g.CommonCommits(context.Background(), []string{commit}); err != nil || len(got) != 1 || got[0] != commit {
 		t.Errorf("the next call: %v %v, want git's answer", got, err)
 	}
