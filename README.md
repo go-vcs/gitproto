@@ -65,7 +65,9 @@ calls and goroutines (the pack indexes are read once, and rescanned when a
 lookup misses, as git's `reprepare_packed_git` does, so a pack a push adds is
 seen); call `GitRepo.Close` to release it. `GitRepo.GitTimeout` bounds these
 native reads as it bounds the git processes (see the
-bibliography). When the native read answers, `Refs` (with loose tags to peel) and
+bibliography). The open of the store has the same bound, counted apart: when it
+takes longer, `git` answers that call and those of the next ten minutes, then
+the open is tried again. When the native read answers, `Refs` (with loose tags to peel) and
 `CommonCommits` start no process (one `cat-file` each before); on a 30 000-object
 pack the first call allocates about 865 632 B (the idx load), later calls about
 4 792 B. Time against git is not measured yet (#57). `git` still answers for:
