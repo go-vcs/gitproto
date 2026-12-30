@@ -293,8 +293,9 @@ func (h *storeHolder) get(ctx context.Context) *odb.Store {
 
 // nativeRun runs f on the shared object store under GitTimeout. done is false
 // when the store cannot answer (f returned false, or there is no store, or its
-// open, by this call or another, outlived GitTimeout) and git must; err is the caller's cancellation or
-// the deadline of the native read, in which case git is not asked either.
+// open, by this call or another, outlived GitTimeout) and git must; err is the
+// caller's cancellation or the deadline of the native read, in which case git is
+// not asked either.
 func (g *GitRepo) nativeRun(ctx context.Context, h *storeHolder, f func(context.Context, objectStore) bool) (done bool, err error) {
 	s := h.get(ctx)
 	// The read starts its own GitTimeout: the open (get) had one, and what it
