@@ -281,9 +281,26 @@ connectivity check. git's figure includes starting the process and its own check
 Harness: `GITPROTO_BENCH_REPO=<clone of go-fleettools/fleettools> go test -run
 '^$' -bench ReadAll -benchtime 20x -count 3 ./odb/` (`odb/bench_test.go`), one
 core, every object of the 8.4 MB-pack reference repository read once per
-iteration; the git side is one `cat-file --batch` process fed the same ids.
+iteration; the git side is one `cat-file --batch` process that lists the same
+objects itself. Not measured on that repository yet.
 
-2026-12-03: not measured. The 1-min load of the host was 34 to 43 when the
-harness was written (limit 8), so the run is deferred, not skipped silently;
-the numbers go here when it is run. If odb is slower than git, that is an open
-defect.
+### Deep delta chains, and the delta base cache (2026-12-30)
+
+`go test -run '^$' -bench ReadDeepChains -benchtime 8x -count 5 ./odb/`, one
+core of an AMD EPYC 7702 (linux/amd64). The benchmark makes its repository: 1000
+revisions of one 64 KiB file, 3000 objects, repacked with `--window=2` and one
+pack thread so that the chains reach the stated depth. The sides take turns in
+every iteration, and each Go pass opens a new store, so its cache starts empty
+as git's does. Ranges over the five runs, in ms for one pass over all objects:
+
+| deepest chain | odb, no cache | odb | odb, `TrustPackIndex` | git | odb / git |
+|---|---|---|---|---|---|
+| 50  | 1385-1389 | 153-154 | 101-110 | 95-97   | 1.58-1.61 |
+| 250 | 2689-2704 | 203-205 | 165-170 | 102-104 | 1.95-2.00 |
+
+- The cache makes the pass about 9 times faster at depth 50 and 13 times at 250.
+- odb is still slower than git, which is an open defect. About 45 to 50 ms (depth
+  50) and 35 to 40 ms (depth 250) of it is the check that each object hashes to
+  its id, which `TrustPackIndex` turns off.
+- The rest grows with the depth. A read still walks its whole chain to the first
+  entry, one small read per delta, before it looks in the cache.

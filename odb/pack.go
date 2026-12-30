@@ -27,6 +27,8 @@ type pack struct {
 	// last one lets go, so a pack that gc deleted is closed as soon as no call
 	// reads it, and never under a reader.
 	refs atomic.Int64
+
+	retired bool // under baseCache.mu: the store let go of the pack
 }
 
 // acquire takes a reference unless the pack has already been closed.
@@ -277,7 +279,8 @@ func (s *Store) inflateAt(ctx context.Context, st step, bound uint64, b *budget)
 	return readExact(ctx, in.zr, nil, st.h.size)
 }
 
-// readPacked reconstructs the object at (p, off).
+// readPacked reconstructs the object at (p, off), from the nearest base on its
+// chain that the cache holds, and leaves the bases it makes there.
 func (s *Store) readPacked(ctx context.Context, l *lease, p *pack, off int64, max int, b *budget) (packfile.Type, []byte, error) {
 	c, err := s.walk(ctx, l, p, off)
 	if err != nil {
@@ -286,7 +289,26 @@ func (s *Store) readPacked(ctx context.Context, l *lease, p *pack, off int64, ma
 	deltas := c.steps
 	var t packfile.Type
 	var cur []byte
-	if c.baseLoose {
+	var work int64 // the size of the delta results behind cur
+	var bases *baseCache
+	if c.onePack() {
+		bases = s.bases
+	}
+	if e, i := bases.find(c.steps); e != nil {
+		if len(c.steps) > 1 {
+			if err := b.takeChain(c); err != nil {
+				return 0, nil, err
+			}
+		}
+		if err := e.charge(c.steps[i:], b); err != nil {
+			return 0, nil, err
+		}
+		if i == 0 {
+			cur, err = e.object(max)
+			return e.t, cur, err
+		}
+		deltas, t, cur, work = c.steps[:i], e.t, e.data, e.work
+	} else if c.baseLoose {
 		// Charged once the base is there: without it, read starts again.
 		t, cur, err = s.readLooseBase(ctx, c.baseID, b)
 		if err != nil {
@@ -315,6 +337,9 @@ func (s *Store) readPacked(ctx context.Context, l *lease, p *pack, off int64, ma
 		if err != nil {
 			return 0, nil, err
 		}
+		if len(deltas) > 0 {
+			bases.keep(base, t, cur, 0)
+		}
 	}
 	deltaBound := uint64(s.lim.MaxObjectBytes) + uint64(s.lim.MaxObjectBytes)/64 + 32
 	for i := len(deltas) - 1; i >= 0; i-- {
@@ -338,6 +363,10 @@ func (s *Store) readPacked(ctx context.Context, l *lease, p *pack, off int64, ma
 		}
 		if err := b.takeShared(uint64(len(cur))); err != nil {
 			return 0, nil, err
+		}
+		work += int64(len(cur))
+		if i > 0 { // the object itself is the caller's to write to
+			bases.keep(deltas[i], t, cur, work)
 		}
 	}
 	return t, cur, nil
