@@ -388,6 +388,62 @@ func TestListedPackAwayAtItsLstatKeepsNoSignature(t *testing.T) {
 	}
 }
 
+// A listed pack is away when the scan looks at it, and back before the scan looks
+// at its idx, the directory showing the stat the scan began with. It is no lone
+// idx: the scan must not remember the directory as holding no such pack.
+func TestListedPackBackBeforeItsIdxIsLookedAtKeepsNoSignature(t *testing.T) {
+	dir := newObjects(t)
+	s := mustOpen(t, dir, Limits{})
+	ids := map[string]packfile.ID{}
+	var bases []string
+	for i := 0; i < 2; i++ {
+		p, id := blobPack("pack " + itoa(i))
+		p.install(t, dir)
+		ids[lastPack] = id
+		bases = append(bases, lastPack)
+	}
+	sort.Strings(bases) // the order the scan takes them in
+	setTime := fixedTime(t, dir)
+	setTime()
+	pack, aside := bases[1]+".pack", filepath.Join(t.TempDir(), "p.pack")
+	// The open of the first pack takes the second away.
+	var steps []string
+	prev := sys.open
+	swapOpen(t, func(root *os.Root, name string) (*os.File, error) {
+		if len(steps) == 0 && filepath.Base(name) == filepath.Base(bases[0])+".pack" {
+			steps = append(steps, "away")
+			if err := os.Rename(pack, aside); err != nil {
+				t.Error(err)
+			}
+			setTime()
+		}
+		return prev(root, name)
+	})
+	t.Cleanup(func() { afterNoPack = func() {} })
+	afterNoPack = func() {
+		if len(steps) != 1 {
+			return
+		}
+		steps = append(steps, "back")
+		if err := os.Rename(aside, pack); err != nil {
+			t.Error(err)
+		}
+		setTime()
+	}
+	if _, _, err := s.Read(context.Background(), packfile.ID{0xe7}, 10); !errors.Is(err, packfile.ErrNotFound) {
+		t.Errorf("a miss while the pack was away: %v, want ErrNotFound", err)
+	}
+	if len(steps) != 2 {
+		t.Fatalf("steps %v, want away and back within one scan", steps)
+	}
+	if got := len(*s.packs.Load()); got != 1 {
+		t.Fatalf("the scan loaded %d packs, want 1: it did not skip the one that was away", got)
+	}
+	if _, err := readBlob(t, s, ids[bases[1]], 1<<10); err != nil {
+		t.Errorf("after the pack came back: %v", err)
+	}
+}
+
 // An idx without its pack is what an install in progress or a crash leaves. It
 // must not bring the listing back at every miss.
 func TestLoneIdxLetsTheDirectorySettle(t *testing.T) {
