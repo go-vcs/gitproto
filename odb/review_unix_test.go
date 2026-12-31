@@ -85,6 +85,47 @@ func TestFifoAsPackDirectoryAfterOpenNeverBlocks(t *testing.T) {
 	})
 }
 
+// objects/pack removed between its open and its listing is not an empty
+// directory: nothing was listed, so no signature may be kept. One would answer
+// "absent" for every pack, for as long as the directory shows that stat again.
+func TestDirectoryRemovedWhileListedKeepsNoSignature(t *testing.T) {
+	dir := newObjects(t)
+	p, id := blobPack("restored")
+	p.install(t, dir)
+	s := mustOpen(t, dir, Limits{})
+	settle(t, dir)
+	pd := filepath.Join(dir, "pack")
+	prev := listed
+	t.Cleanup(func() { listed = prev })
+	removed := false
+	listed = func() {
+		if !removed {
+			removed = true
+			if err := os.RemoveAll(pd); err != nil {
+				t.Error(err)
+			}
+		}
+	}
+	if _, _, err := s.Read(context.Background(), packfile.ID{0xe1}, 10); !errors.Is(err, packfile.ErrNotFound) {
+		t.Errorf("a miss while objects/pack was removed: %v, want ErrNotFound", err)
+	}
+	if !removed {
+		t.Fatal("the miss did not list objects/pack")
+	}
+	if s.sig.fi != nil {
+		t.Errorf("a listing that failed left a signature: %+v", s.sig)
+	}
+	// The directory comes back with its packs and its old time.
+	if err := os.Mkdir(pd, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	p.install(t, dir)
+	settle(t, dir)
+	if d, err := readBlob(t, s, id, 1<<10); err != nil || string(d) != "restored" {
+		t.Errorf("after objects/pack was restored: %q %v", d, err)
+	}
+}
+
 func TestUnreadableDirectories(t *testing.T) {
 	notRoot(t)
 	// An objects directory that cannot be opened.

@@ -215,11 +215,13 @@ type badPack struct {
 	err       error
 }
 
-// dirSig is what a clean scan saw of objects/pack.
+// dirSig is what a scan saw of objects/pack, kept when its answer holds for as
+// long as the directory does not change.
 type dirSig struct {
 	fi      fs.FileInfo
 	settled bool
-	err     error // the remembered bad pack's error, when that is all the scan found
+	err     error // a remembered bad pack's error or a limit's, when that is all the scan found
+	held    int64 // idxTotal when a pack was last refused for MaxIdxTotalBytes, else 0
 }
 
 var _ packfile.Store = (*Store)(nil)
@@ -475,7 +477,9 @@ const forceScan = ^uint64(0)
 // never answers "absent" because it skipped a pack it could not read. The
 // failure is remembered with the stat of the two files, so an unchanged bad
 // pack is not read again by every miss, and an unchanged settled directory is
-// not listed again (settleWindow).
+// not listed again (settleWindow). A limit fails the scan in the same way: the
+// limits do not change after Open, so its error stands until the directory
+// changes or the room held under MaxIdxTotalBytes shrinks.
 //
 // ctx bounds the scan: a scan that ctx stops returns ctx's error and is not
 // shared with the callers that arrive after it (they scan for themselves).
@@ -542,11 +546,23 @@ func (s *Store) scan(ctx context.Context) error {
 		// dfi was read before the listing: a change in between shows as a
 		// later mtime at the next scan, never as a missed one.
 		listedAt := time.Now()
-		if names, err = s.listPacks(ctx, d); err == nil {
-			sig = dirSig{fi: dfi, settled: listedAt.Sub(dfi.ModTime()) > settleWindow}
+		names, err = s.listPacks(ctx, d)
+		// A directory removed while it is listed reads as "not exist" on Linux
+		// and as an empty one on macOS. Neither says what a directory with this
+		// stat holds, so the signature needs a listing that ended or reached a
+		// limit, and objects/pack still being the directory that was listed.
+		now, statErr := s.root.Stat("pack")
+		if (err == nil || errors.Is(err, packfile.ErrLimit)) && statErr == nil && sameStat(dfi, now) {
+			sig = dirSig{fi: dfi, settled: listedAt.Sub(dfi.ModTime()) > settleWindow, err: err}
 		}
 	}
 	s.sig = dirSig{}
+	if errors.Is(err, packfile.ErrLimit) {
+		// The listing was not read to its end, so nothing is known of the bad
+		// packs: forget them, or one that is gone would unsettle the directory.
+		clear(s.bad)
+		s.sig = sig
+	}
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
@@ -574,12 +590,14 @@ func (s *Store) scan(ctx context.Context) error {
 	}
 	sort.Strings(names)
 	var first, stopped error
-	onlyBad := true // every error so far is a remembered bad pack, unchanged
+	onlyBad := true // every error so far is a remembered bad pack, unchanged, or a limit
 	note := func(err error) {
 		if first == nil {
 			first = err
 		}
-		onlyBad = false
+		if !errors.Is(err, packfile.ErrLimit) {
+			onlyBad = false
+		}
 	}
 	for _, name := range names {
 		if stopped = ctx.Err(); stopped != nil {
@@ -614,6 +632,7 @@ func (s *Store) scan(ctx context.Context) error {
 		}
 		if ii.Mode().IsRegular() && ii.Size() <= s.lim.MaxIdxBytes && ii.Size() > s.lim.MaxIdxTotalBytes-s.idxTotal {
 			note(limitf("pack indexes would hold more than %d bytes in memory", s.lim.MaxIdxTotalBytes))
+			sig.held = s.idxTotal // only grows during a scan, so the last refusal covers the earlier ones
 			continue
 		}
 		p, err := s.openPack(name)
@@ -649,8 +668,9 @@ func (s *Store) scan(ctx context.Context) error {
 	if stopped != nil {
 		return stopped
 	}
-	// A remembered bad pack does not keep the directory from settling: the
-	// signature is kept with its error, and badUnchanged re-stats those packs.
+	// A remembered bad pack or a limit does not keep the directory from
+	// settling: the signature is kept with the error, and badUnchanged re-stats
+	// those packs and looks at the room.
 	if first == nil || onlyBad {
 		sig.err = first
 		s.sig = sig
@@ -660,8 +680,13 @@ func (s *Store) scan(ctx context.Context) error {
 
 // badUnchanged reports whether every remembered bad pack still has the stat it
 // was remembered with, two Lstat calls per bad pack, so that a settled
-// directory is not listed again for the sake of one corrupt pair.
+// directory is not listed again for the sake of one corrupt pair. It is false
+// too when a pack was refused for MaxIdxTotalBytes and room has been given back
+// since: endRevTurn does that while the directory stands still.
 func (s *Store) badUnchanged() bool {
+	if s.idxTotal < s.sig.held {
+		return false
+	}
 	for name, b := range s.bad {
 		pi, err := s.root.Lstat("pack/" + name + ".pack")
 		if err != nil || !sameStat(b.pack, pi) {

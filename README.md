@@ -436,7 +436,8 @@ indexed itself. A pack that appears after `Open` (a `git gc`, a push) is found
 by a rescan on a miss, and a pack that was deleted is dropped (its descriptor
 closes once no call reads it); a malformed pack is an error, never "absent",
 and an unchanged malformed pack is not read again by every miss. An unchanged
-`objects/pack` directory that is older than two seconds is not listed again
+`objects/pack` directory that is older than two seconds is not listed again,
+also when a bound below refused some of its packs or its listing
 (a file system whose clock disagrees with the host, NFS, can defeat that:
 `Close` and `Open` again). `Close` makes every later call fail with `ErrClosed`.
 
