@@ -198,7 +198,7 @@ empty.
 
 Every resource has a bound, defaults in `DefaultLimits`, each refused with an
 error wrapping `ErrLimit` and proved by a test that runs in a child process
-under `GOMEMLIMIT` and, on Linux, `RLIMIT_AS`: object count (a header
+under `GOMEMLIMIT` and, on Linux without `-race`, `RLIMIT_AS`: object count (a header
 announcing 2^32-1), one object's size (declared 1 GiB, 5 bytes shipped), total
 inflated bytes, delta result size, delta chain depth, a fan-out of deltas on one
 base, live memory while resolving, tree/commit links, the pack stream length
@@ -225,7 +225,7 @@ count recomputed so the inflate and delta code is reached),
 bytes are a program that builds entries with the real zlib writer: types,
 delta bases and announced sizes are steered, so refusals deep in the reader
 are reached), all with committed corpora. Bomb tests (`TestBomb*`) run in a
-child process under `GOMEMLIMIT` and, on Linux, `ulimit -v`; the
+child process under `GOMEMLIMIT` and, on Linux without `-race`, `RLIMIT_AS`; the
 `TestBombDefault*` ones use `DefaultLimits` for the object count and size, the
 numbers an unconfigured server runs with; the delta-depth and delta-fan-out
 ones run the same code at scaled values (depth 256 instead of 4095, a total of
