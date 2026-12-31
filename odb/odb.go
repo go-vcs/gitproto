@@ -668,6 +668,13 @@ func (s *Store) scan(ctx context.Context) error {
 	if stopped != nil {
 		return stopped
 	}
+	// A directory removed while its packs were opened made each of them look not
+	// there yet, and they were skipped without an error: that says nothing of a
+	// directory that shows this stat again. A failed Stat gives no FileInfo, which
+	// is no match either.
+	if now, _ := s.root.Stat("pack"); !sameStat(dfi, now) {
+		sig = dirSig{}
+	}
 	// A remembered bad pack or a limit does not keep the directory from
 	// settling: the signature is kept with the error, and badUnchanged re-stats
 	// those packs and looks at the room.

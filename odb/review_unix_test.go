@@ -126,6 +126,56 @@ func TestDirectoryRemovedWhileListedKeepsNoSignature(t *testing.T) {
 	}
 }
 
+// objects/pack removed after its listing, while the packs it named are opened:
+// every one of them is then "not there yet" and skipped without an error. The
+// scan must not remember the directory as holding none of them.
+func TestDirectoryRemovedWhilePacksOpenKeepsNoSignature(t *testing.T) {
+	dir := newObjects(t)
+	s := mustOpen(t, dir, Limits{})
+	p, id := blobPack("restored")
+	p.install(t, dir)
+	pd := filepath.Join(dir, "pack")
+	// One fixed time for both settings: on Linux the restored directory can then
+	// show the very stat the scan saw.
+	old := time.Now().Add(-time.Hour)
+	setTime := func() {
+		t.Helper()
+		if err := os.Chtimes(pd, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setTime()
+	prev := sys.open
+	t.Cleanup(func() { sys.open = prev })
+	removed := false
+	sys.open = func(root *os.Root, name string) (*os.File, error) {
+		if !removed && filepath.Ext(name) == ".pack" {
+			removed = true
+			if err := os.RemoveAll(pd); err != nil {
+				t.Error(err)
+			}
+		}
+		return prev(root, name)
+	}
+	if _, _, err := s.Read(context.Background(), packfile.ID{0xe2}, 10); !errors.Is(err, packfile.ErrNotFound) {
+		t.Errorf("a miss while objects/pack was removed: %v, want ErrNotFound", err)
+	}
+	if !removed {
+		t.Fatal("the miss did not open the pack")
+	}
+	if s.sig.fi != nil {
+		t.Errorf("a directory removed while its packs were opened left a signature: %+v", s.sig)
+	}
+	if err := os.Mkdir(pd, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	p.install(t, dir)
+	setTime()
+	if d, err := readBlob(t, s, id, 1<<10); err != nil || string(d) != "restored" {
+		t.Errorf("after objects/pack was restored: %q %v", d, err)
+	}
+}
+
 func TestUnreadableDirectories(t *testing.T) {
 	notRoot(t)
 	// An objects directory that cannot be opened.
