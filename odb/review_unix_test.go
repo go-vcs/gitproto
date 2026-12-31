@@ -409,6 +409,29 @@ func TestLoneIdxLetsTheDirectorySettle(t *testing.T) {
 	}
 }
 
+// A pack that is listed but cannot be examined is an error, not an absence.
+func TestListedPackWithoutSearchPermissionIsAnError(t *testing.T) {
+	notRoot(t)
+	dir := newObjects(t)
+	s := mustOpen(t, dir, Limits{})
+	p, id := blobPack("listed, not searchable")
+	p.install(t, dir)
+	pd := filepath.Join(dir, "pack")
+	if err := os.Chmod(pd, 0o444); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(pd, 0o755) })
+	if _, _, err := s.Read(context.Background(), id, 1<<10); !errors.Is(err, fs.ErrPermission) {
+		t.Errorf("a pack whose Lstat is denied: %v, want the permission error", err)
+	}
+	if err := os.Chmod(pd, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readBlob(t, s, id, 1<<10); err != nil {
+		t.Errorf("once the directory is searchable again: %v", err)
+	}
+}
+
 func TestUnreadableDirectories(t *testing.T) {
 	notRoot(t)
 	// An objects directory that cannot be opened.
