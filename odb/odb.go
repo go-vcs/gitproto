@@ -201,6 +201,7 @@ type Store struct {
 	closed  atomic.Bool
 	started atomic.Uint64 // scans begun, counted under mu
 	packs   atomic.Pointer[[]*pack]
+	stale   atomic.Bool // a lookup found its object in a pack whose file is gone or replaced
 
 	mu       sync.Mutex // serializes scans and guards what follows
 	known    map[string]*pack
@@ -223,6 +224,7 @@ type dirSig struct {
 	fi      fs.FileInfo
 	settled bool
 	err     error // a remembered bad pack's error or a limit's, when that is all the scan found
+	cut     bool  // the listing stopped at a limit, so the known packs were not checked
 	held    int64 // idxTotal when a pack was last refused for MaxIdxTotalBytes, else 0
 }
 
@@ -545,6 +547,9 @@ func (s *Store) scan(ctx context.Context) error {
 		if sameStat(s.sig.fi, dfi) && s.sig.settled && s.badUnchanged() {
 			return s.sig.err
 		}
+		// Cleared before the known packs are checked below: a lookup that marks
+		// the store from here on costs at most one more listing.
+		s.stale.Store(false)
 		// dfi was read before the listing: a change in between shows as a
 		// later mtime at the next scan, never as a missed one.
 		listedAt := time.Now()
@@ -555,7 +560,7 @@ func (s *Store) scan(ctx context.Context) error {
 		// limit, and objects/pack still being the directory that was listed.
 		now, statErr := s.root.Stat("pack")
 		if (err == nil || errors.Is(err, packfile.ErrLimit)) && statErr == nil && sameStat(dfi, now) {
-			sig = dirSig{fi: dfi, settled: listedAt.Sub(dfi.ModTime()) > settleWindow, err: err}
+			sig = dirSig{fi: dfi, settled: listedAt.Sub(dfi.ModTime()) > settleWindow, err: err, cut: err != nil}
 		}
 	}
 	s.sig = dirSig{}
@@ -613,6 +618,13 @@ func (s *Store) scan(ctx context.Context) error {
 			if !errors.Is(err, fs.ErrNotExist) { // git installs the pack before its idx; a lone idx is not a pack yet
 				note(err)
 			}
+			// The listing held the idx. If it is gone too, this is no lone idx but
+			// files that moved, perhaps the whole directory, and they can come back
+			// with the directory's stat as it was. A return between the two Lstat
+			// calls still reads as a lone idx.
+			if _, err := s.root.Lstat("pack/" + name + ".idx"); err != nil {
+				sig = dirSig{}
+			}
 			continue
 		}
 		ii, err := s.root.Lstat("pack/" + name + ".idx")
@@ -620,6 +632,7 @@ func (s *Store) scan(ctx context.Context) error {
 			if !errors.Is(err, fs.ErrNotExist) {
 				note(err)
 			}
+			sig = dirSig{} // listed a moment ago and gone: something moved, as above
 			continue
 		}
 		if b, ok := s.bad[name]; ok && sameStat(b.pack, pi) && sameStat(b.idx, ii) {
@@ -640,6 +653,10 @@ func (s *Store) scan(ctx context.Context) error {
 		p, err := s.openPack(name)
 		if err != nil {
 			if errors.Is(err, fs.ErrNotExist) {
+				// Lstat has just seen both files, so something moved. A
+				// directory renamed away and back shows the same stat again:
+				// only this says that the pack was skipped unread.
+				sig = dirSig{}
 				continue
 			}
 			if errors.Is(err, packfile.ErrCorrupt) || errors.Is(err, packfile.ErrLimit) || errors.Is(err, ErrUnsupported) {
@@ -692,7 +709,15 @@ func (s *Store) scan(ctx context.Context) error {
 // directory is not listed again for the sake of one corrupt pair. It is false
 // too when a pack was refused for MaxIdxTotalBytes and room has been given back
 // since: endRevTurn does that while the directory stands still.
+//
+// It is false as well when a lookup found its object in a pack that is no longer
+// the file on disk: a pack replaced under its own name, with the directory's time
+// put back, leaves the directory's stat as it was. A listing that stopped at a
+// limit cannot drop that pack, so listing again would not help.
 func (s *Store) badUnchanged() bool {
+	if s.stale.Load() && !s.sig.cut {
+		return false
+	}
 	if s.idxTotal < s.sig.held {
 		return false
 	}
@@ -785,10 +810,17 @@ func (s *Store) packCurrent(p *pack) bool {
 // loaded!". Its is_pack_valid takes an already open pack as valid (pack_fd !=
 // -1), which suits a process that lives for one request; this store lives as
 // long as the repository, so it stats on every hit (one lstat).
+//
+// Such a pack also marks the store stale, so that the rescan lists a directory
+// that looks unchanged. Only the ids the old idx lists can do that: a pack of the
+// same name with other objects goes unseen until the directory's stat changes. git
+// names a pack after its content, so it does not write one.
 func (s *Store) findPacked(l *lease, id packfile.ID) (*pack, int64, bool) {
 	for _, p := range *s.packs.Load() {
 		if i, ok := p.idx.lookup(id); ok && s.packCurrent(p) && l.take(p) {
 			return p, p.idx.offset(i), true
+		} else if ok {
+			s.stale.Store(true) // or a scan has just dropped p: then one listing too many
 		}
 	}
 	return nil, 0, false
