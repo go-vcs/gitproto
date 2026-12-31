@@ -619,8 +619,11 @@ func (s *Store) scan(ctx context.Context) error {
 	if len(gone) > 0 { // most scans drop no pack, and need not go over the cache
 		s.bases.retire(gone)
 	}
-	for name := range s.bad {
-		if !live[name] {
+	// A bad pair that changed is forgotten here, not where the loop below comes to
+	// it: a scan that stops at MaxPacks may never do so, and a changed pair still
+	// remembered brings the listing back at every miss.
+	for name, b := range s.bad {
+		if !live[name] || !s.badCurrent(name, b) {
 			delete(s.bad, name)
 		}
 	}
@@ -647,8 +650,9 @@ func (s *Store) scan(ctx context.Context) error {
 			if !errors.Is(err, fs.ErrNotExist) { // git installs the pack before its idx; a lone idx is not a pack yet
 				note(err)
 			}
-			// The pack a bad pair was remembered with is not there. Remembered
-			// still, a deleted one would bring the listing back at every miss.
+			// The pack a bad pair was remembered with is not there, or cannot be
+			// examined. Remembered still, it would bring the listing back at every
+			// miss.
 			delete(s.bad, name)
 			afterNoPack()
 			// The listing held the idx. If it is gone too, this is no lone idx but
@@ -759,16 +763,22 @@ func (s *Store) badUnchanged() bool {
 		return false
 	}
 	for name, b := range s.bad {
-		pi, err := s.root.Lstat("pack/" + name + ".pack")
-		if err != nil || !sameStat(b.pack, pi) {
-			return false
-		}
-		ii, err := s.root.Lstat("pack/" + name + ".idx")
-		if err != nil || !sameStat(b.idx, ii) {
+		if !s.badCurrent(name, b) {
 			return false
 		}
 	}
 	return true
+}
+
+// badCurrent reports whether both files of a remembered bad pack still have the
+// stat they were remembered with.
+func (s *Store) badCurrent(name string, b badPack) bool {
+	pi, err := s.root.Lstat("pack/" + name + ".pack")
+	if err != nil || !sameStat(b.pack, pi) {
+		return false
+	}
+	ii, err := s.root.Lstat("pack/" + name + ".idx")
+	return err == nil && sameStat(b.idx, ii)
 }
 
 func (s *Store) openPack(name string) (*pack, error) {
