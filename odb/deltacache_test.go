@@ -42,6 +42,39 @@ func (c *baseCache) entries() (n int, held int64) {
 	return len(c.at), c.held
 }
 
+// A walk returns every entry from the object asked for down to the one that is
+// not a delta, that one included; for an object stored whole it is the only one.
+// It comes before the tests that read objects: they index the chain a walk
+// returns, and would panic on a wrong one before this test could name the fault.
+func TestWalkEndsAtTheBase(t *testing.T) {
+	dir := newObjects(t)
+	p, _ := chainPack(3)
+	p.install(t, dir)
+	s := mustOpen(t, dir, Limits{})
+	pk := (*s.packs.Load())[0]
+	for from := 0; from <= 3; from++ {
+		c, err := s.walk(context.Background(), &lease{}, pk, p.offs[from], nil)
+		if err != nil {
+			t.Fatalf("from object %d: %v", from, err)
+		}
+		if len(c.steps) != from+1 {
+			t.Fatalf("from object %d: %d entries, want %d", from, len(c.steps), from+1)
+		}
+		for i, st := range c.steps {
+			if st.p != pk || st.off != p.offs[from-i] {
+				t.Errorf("from object %d: entry %d is at %d, want %d", from, i, st.off, p.offs[from-i])
+			}
+			delta := st.h.kind == kindOfsDelta || st.h.kind == kindRefDelta
+			if last := i == from; delta == last {
+				t.Errorf("from object %d: entry %d has kind %d", from, i, st.h.kind)
+			}
+		}
+		if c.baseLoose || c.hit != nil {
+			t.Errorf("from object %d: loose base %v, cached base %v", from, c.baseLoose, c.hit != nil)
+		}
+	}
+}
+
 // The last object of a chain, read again from the cached base just below it, has
 // the content and the type of the chain, not those of its own delta entry.
 func TestDeltaCacheHitAboveTheBase(t *testing.T) {
