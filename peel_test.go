@@ -140,6 +140,45 @@ func TestObjectOnlyInAnAlternateIsAnsweredByGit(t *testing.T) {
 	}
 }
 
+// The same, for an alternate added once the GitRepo has opened its object store:
+// the next call sees the objects, as git does (go-vcs/gitproto#56).
+func TestAlternateAddedAfterTheFirstCallIsAnsweredByGit(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	other := filepath.Join(t.TempDir(), "other.git")
+	git(t, filepath.Dir(other), "init", "-q", "--bare", other)
+	ids := []string{f.Main, f.Tag}
+	g, native := &gitproto.GitRepo{Dir: other}, nativeOnly(t, other)
+	defer g.Close()
+	defer native.Close()
+	for name, r := range map[string]*gitproto.GitRepo{"with git": g, "native only": native} {
+		if got, err := r.CommonCommits(ctx, ids); err != nil || len(got) != 0 {
+			t.Fatalf("%s, before the alternate: %v, %v; want none", name, got, err)
+		}
+	}
+
+	write(t, filepath.Join(other, "objects", "info", "alternates"), filepath.Join(f.Bare, "objects")+"\n")
+	want, err := viaGit(other).CommonCommits(ctx, ids)
+	if err != nil || len(want) != 1 {
+		t.Fatalf("git: %v, %v; want one commit", want, err)
+	}
+	if got, err := g.CommonCommits(ctx, ids); err != nil || !reflect.DeepEqual(got, want) {
+		t.Errorf("CommonCommits: got %v (%v), git %v", got, err, want)
+	}
+	if got, err := native.CommonCommits(ctx, ids); err == nil {
+		t.Errorf("answered natively without git, ignoring the alternate: %v", got)
+	}
+
+	git(t, other, "update-ref", "refs/tags/borrowed", f.Tag)
+	wantRefs, err := viaGit(other).Refs(ctx)
+	if err != nil || len(wantRefs) == 0 {
+		t.Fatalf("git Refs: %+v, %v", wantRefs, err)
+	}
+	if got, err := g.Refs(ctx); err != nil || !reflect.DeepEqual(got, wantRefs) {
+		t.Errorf("Refs: got %+v (%v)\ngit %+v", got, err, wantRefs)
+	}
+}
+
 // git reads blanks before a "#" in objects/info/alternates as a path (only a "#"
 // in column 0 is a comment). A commit that exists only in such an alternate is
 // answered as git answers it, never as absent.
