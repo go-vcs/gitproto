@@ -176,6 +176,146 @@ func TestDirectoryRemovedWhilePacksOpenKeepsNoSignature(t *testing.T) {
 	}
 }
 
+// fixedTime returns a function that gives dir's pack directory one old time, the
+// same at every call, so that a change inside it can leave its stat as it was.
+func fixedTime(t *testing.T, dir string) func() {
+	old := time.Now().Add(-time.Hour)
+	return func() {
+		t.Helper()
+		if err := os.Chtimes(filepath.Join(dir, "pack"), old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// replacePack puts a copy of the one .pack file of dir in its place: the same
+// name and bytes, another file.
+func replacePack(t *testing.T, dir string) {
+	t.Helper()
+	m, err := filepath.Glob(filepath.Join(dir, "pack", "*.pack"))
+	if err != nil || len(m) != 1 {
+		t.Fatalf("packs: %v %v", m, err)
+	}
+	data, err := os.ReadFile(m[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(m[0]+".new", data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(m[0]+".new", m[0]); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A pack replaced by its own copy, the directory's time put back, leaves a
+// settled directory with the same stat. Its objects are still there.
+func TestPackReplacedInSettledDirectoryIsFound(t *testing.T) {
+	dir := newObjects(t)
+	p, id := blobPack("replaced")
+	p.install(t, dir)
+	setTime := fixedTime(t, dir)
+	setTime()
+	s := mustOpen(t, dir, Limits{})
+	miss := func(b byte) {
+		t.Helper()
+		if _, _, err := s.Read(context.Background(), packfile.ID{0xe3, b}, 10); !errors.Is(err, packfile.ErrNotFound) {
+			t.Fatalf("a miss: %v, want ErrNotFound", err)
+		}
+	}
+	miss(0)
+	lists := countListings(t)
+	miss(1)
+	if *lists != 0 {
+		t.Fatalf("the directory did not settle: listed %d times", *lists)
+	}
+	replacePack(t, dir)
+	setTime()
+	if d, err := readBlob(t, s, id, 1<<10); err != nil || string(d) != "replaced" {
+		t.Errorf("after the pack was replaced: %q %v", d, err)
+	}
+	for i := byte(2); i < 7; i++ {
+		miss(i)
+	}
+	if *lists != 1 {
+		t.Errorf("listed %d times after the pack was replaced, want 1", *lists)
+	}
+}
+
+// A listing that stops at its bound drops no known pack: a replaced one must not
+// bring the listing back at every lookup.
+func TestReplacedPackKeepsListingBoundSkip(t *testing.T) {
+	dir := newObjects(t)
+	p, id := blobPack("replaced")
+	p.install(t, dir)
+	s := mustOpen(t, dir, Limits{})
+	old := maxPackDirEntries
+	maxPackDirEntries = 3
+	t.Cleanup(func() { maxPackDirEntries = old })
+	junk := func(i int) string { return filepath.Join(dir, "pack", "junk"+itoa(i)) }
+	for i := 0; i < 4; i++ {
+		if err := os.WriteFile(junk(i), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	replacePack(t, dir)
+	settle(t, dir)
+	lists := countListings(t)
+	for i := 0; i < 5; i++ {
+		_, err := readBlob(t, s, id, 1<<10)
+		wantMsg(t, "a replaced pack among too many entries", err, packfile.ErrLimit, "more than 3 entries")
+	}
+	if *lists != 1 {
+		t.Errorf("listed %d times while nothing changed, want 1", *lists)
+	}
+	for i := 0; i < 4; i++ {
+		if err := os.Remove(junk(i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if d, err := readBlob(t, s, id, 1<<10); err != nil || string(d) != "replaced" {
+		t.Errorf("after the entries were removed: %q %v", d, err)
+	}
+}
+
+// objects/pack renamed away while a pack is opened, then back: the pack was
+// skipped as "not there yet", and the directory shows the stat the scan began
+// with. The scan must not remember it as holding no such pack.
+func TestDirectoryRenamedAwayAndBackKeepsNoSignature(t *testing.T) {
+	dir := newObjects(t)
+	s := mustOpen(t, dir, Limits{})
+	p, id := blobPack("back again")
+	p.install(t, dir)
+	fixedTime(t, dir)()
+	pd := filepath.Join(dir, "pack")
+	prev := sys.open
+	t.Cleanup(func() { sys.open = prev })
+	moved := false
+	sys.open = func(root *os.Root, name string) (*os.File, error) {
+		if moved || filepath.Ext(name) != ".pack" {
+			return prev(root, name)
+		}
+		moved = true
+		if err := os.Rename(pd, pd+".away"); err != nil {
+			t.Error(err)
+		}
+		f, err := prev(root, name)
+		if err := os.Rename(pd+".away", pd); err != nil {
+			t.Error(err)
+		}
+		return f, err
+	}
+	if _, _, err := s.Read(context.Background(), packfile.ID{0xe4}, 10); !errors.Is(err, packfile.ErrNotFound) {
+		t.Errorf("a miss while objects/pack was away: %v, want ErrNotFound", err)
+	}
+	if !moved {
+		t.Fatal("the miss did not open the pack")
+	}
+	if d, err := readBlob(t, s, id, 1<<10); err != nil || string(d) != "back again" {
+		t.Errorf("after objects/pack came back: %q %v", d, err)
+	}
+}
+
 func TestUnreadableDirectories(t *testing.T) {
 	notRoot(t)
 	// An objects directory that cannot be opened.
