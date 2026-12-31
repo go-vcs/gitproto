@@ -778,7 +778,10 @@ func (s *Store) badCurrent(name string, b badPack) bool {
 		return false
 	}
 	ii, err := s.root.Lstat("pack/" + name + ".idx")
-	return err == nil && sameStat(b.idx, ii)
+	if err != nil || !sameStat(b.idx, ii) {
+		return false
+	}
+	return true
 }
 
 func (s *Store) openPack(name string) (*pack, error) {
