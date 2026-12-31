@@ -812,7 +812,12 @@ func (s *Store) missRescan(ctx context.Context) error {
 // declared absent. An alternate added since Open may hold it, so the store
 // refuses to answer, as Open refuses such a repository. It comes after the
 // lookup, not before: an object moved to an alternate meanwhile is not called
-// absent either. It costs one failed open per absent object.
+// absent either. Without an alternates file it costs one Lstat per absent
+// object; with one, the file is read each time.
+//
+// packfile.Index asks the store for a delta base before it knows whether the
+// pack itself will produce it, so once an alternate exists it can refuse a pack
+// that needs nothing from the alternate.
 func (s *Store) checkAbsent() error { return checkAlternates(s.root, s.dir) }
 
 // retry reports whether a first lookup, ending in err, is worth a rescan and a
@@ -871,7 +876,8 @@ func (s *Store) lookupType(ctx context.Context, l *lease, id packfile.ID) (packf
 // Read implements packfile.Store. max is clamped to Limits.MaxObjectBytes. A
 // missing object wraps packfile.ErrNotFound. A miss always rescans
 // objects/pack before it answers, so packs installed after Open (by a gc, a
-// push) are found.
+// push) are found. If the repository gained an alternate since Open, a miss is
+// ErrUnsupported instead: the alternate may hold the object.
 func (s *Store) Read(ctx context.Context, id packfile.ID, max int) (packfile.Type, []byte, error) {
 	return s.ReadWithin(ctx, id, max, nil)
 }
