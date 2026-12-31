@@ -5,6 +5,7 @@ package odb
 import (
 	"context"
 	"errors"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -414,20 +415,41 @@ func TestListedPackWithoutSearchPermissionIsAnError(t *testing.T) {
 	notRoot(t)
 	dir := newObjects(t)
 	s := mustOpen(t, dir, Limits{})
-	p, id := blobPack("listed, not searchable")
-	p.install(t, dir)
-	pd := filepath.Join(dir, "pack")
-	if err := os.Chmod(pd, 0o444); err != nil {
-		t.Fatal(err)
+	ids := map[string]packfile.ID{}
+	var bases []string
+	for i := 0; i < 2; i++ {
+		p, id := blobPack("listed, not searchable " + itoa(i))
+		p.install(t, dir)
+		ids[lastPack] = id
+		bases = append(bases, lastPack)
 	}
+	sort.Strings(bases) // the order the scan takes them in
+	pd := filepath.Join(dir, "pack")
 	t.Cleanup(func() { os.Chmod(pd, 0o755) })
-	if _, _, err := s.Read(context.Background(), id, 1<<10); !errors.Is(err, fs.ErrPermission) {
-		t.Errorf("a pack whose Lstat is denied: %v, want the permission error", err)
+	// The search permission goes once the first pack has been read: earlier, the
+	// listing itself can fail and the scan never examines a pack.
+	prev, reads := sys.readAll, 0
+	swapReadAll(t, func(r io.Reader, size int64) ([]byte, error) {
+		b, err := prev(r, size)
+		if reads++; reads == 1 {
+			if err := os.Chmod(pd, 0o444); err != nil {
+				t.Error(err)
+			}
+		}
+		return b, err
+	})
+	// One scan, not a Read: a Read scans again, and that listing can fail too.
+	err := s.scan(context.Background())
+	if reads != 1 || len(*s.packs.Load()) != 1 {
+		t.Fatalf("%d indexes read, %d packs loaded, want the first pack alone", reads, len(*s.packs.Load()))
+	}
+	if !errors.Is(err, fs.ErrPermission) {
+		t.Errorf("a listed pack whose Lstat is denied: %v, want the permission error", err)
 	}
 	if err := os.Chmod(pd, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := readBlob(t, s, id, 1<<10); err != nil {
+	if _, err := readBlob(t, s, ids[bases[1]], 1<<10); err != nil {
 		t.Errorf("once the directory is searchable again: %v", err)
 	}
 }
