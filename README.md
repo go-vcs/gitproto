@@ -67,7 +67,10 @@ seen); call `GitRepo.Close` to release it. `GitRepo.GitTimeout` bounds these
 native reads as it bounds the git processes (see the
 bibliography). The open of the store has the same bound, counted apart: when it
 takes longer, `git` answers that call and those of the next ten minutes, then
-the open is tried again. When the native read answers, `Refs` (with loose tags to peel) and
+the open is tried again. A call that finds another one opening the store waits
+at most that long too, then asks `git`; every wait also ends with the caller's
+context. A caller whose own deadline is shorter than the open gets that deadline
+as its error, and the next call opens the store again. When the native read answers, `Refs` (with loose tags to peel) and
 `CommonCommits` start no process (one `cat-file` each before); on a 30 000-object
 pack the first call allocates about 865 632 B (the idx load), later calls about
 4 792 B. Time against git is not measured yet (#57). `git` still answers for:
@@ -198,7 +201,7 @@ empty.
 
 Every resource has a bound, defaults in `DefaultLimits`, each refused with an
 error wrapping `ErrLimit` and proved by a test that runs in a child process
-under `GOMEMLIMIT` and, on Linux, `RLIMIT_AS`: object count (a header
+under `GOMEMLIMIT` and, on Linux without `-race`, `RLIMIT_AS`: object count (a header
 announcing 2^32-1), one object's size (declared 1 GiB, 5 bytes shipped), total
 inflated bytes, delta result size, delta chain depth, a fan-out of deltas on one
 base, live memory while resolving, tree/commit links, the pack stream length
@@ -225,7 +228,7 @@ count recomputed so the inflate and delta code is reached),
 bytes are a program that builds entries with the real zlib writer: types,
 delta bases and announced sizes are steered, so refusals deep in the reader
 are reached), all with committed corpora. Bomb tests (`TestBomb*`) run in a
-child process under `GOMEMLIMIT` and, on Linux, `ulimit -v`; the
+child process under `GOMEMLIMIT` and, on Linux without `-race`, `RLIMIT_AS`; the
 `TestBombDefault*` ones use `DefaultLimits` for the object count and size, the
 numbers an unconfigured server runs with; the delta-depth and delta-fan-out
 ones run the same code at scaled values (depth 256 instead of 4095, a total of

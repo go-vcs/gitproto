@@ -44,7 +44,8 @@ import (
 // GitRepo.NoNativeObjects is set; the objects directory has alternates or
 // anything else odb refuses (odb does not read alternates; an object format
 // other than sha1 is refused before git as well, by checkConfig); the open took
-// longer than GitTimeout (then for slowOpenTTL); or a native answer would be an
+// longer than GitTimeout (then for slowOpenTTL), or another call was still in
+// it after that long; or a native answer would be an
 // error (a tag over maxTagBytes, a corrupt object, a chain deeper than
 // maxPeelDepth). Replace refs and lazy
 // fetch are never consulted, as GIT_NO_REPLACE_OBJECTS=1 and
@@ -86,7 +87,9 @@ var nativeLimits = odb.Limits{
 // miss the same way. An alternates file added to a repository after the store
 // opened is not seen (odb refuses alternates when it opens).
 type nativeStore struct {
-	mu      sync.Mutex
+	// held guards the fields below. It is a mutex a caller can stop waiting for:
+	// a channel of capacity 1, full while a call has it (lock, unlock).
+	held    chan struct{}
 	s       *odb.Store
 	closed  bool
 	refused *refusal // why not s: the open was refused, and objects/pack has not changed since
@@ -105,8 +108,8 @@ const (
 	// every call goes straight to git.
 	refusalTTL = time.Minute
 	// slowOpenTTL is how long git answers after an open that GitTimeout stopped.
-	// Trying again costs one call that whole timeout, and holds the store mutex
-	// for it, so it is rarer than the retry of a refusal; and it does not depend
+	// Trying again costs one call that whole timeout, and the calls that wait for
+	// it up to as much, so it is rarer than the retry of a refusal; and it does not depend
 	// on objects/pack, which a push changes without making the open any faster.
 	slowOpenTTL = 10 * time.Minute
 )
@@ -117,7 +120,7 @@ var now = time.Now
 // refusal is a refused open of the native store, remembered so that the next
 // calls do not load every pack index again only to be refused again (the open
 // reads and validates every idx, up to nativeLimits' 512 MiB, before it can
-// refuse): the cost fell on every call, under the store mutex, for any client
+// refuse): the cost fell on every call, with the store held, for any client
 // that can send a request. git, which answers instead, never reads an idx it
 // is not asked about.
 type refusal struct {
@@ -150,14 +153,35 @@ func (g *GitRepo) nativeStore() *nativeStore {
 	nativeInit.Lock()
 	defer nativeInit.Unlock()
 	if g.native == nil {
-		g.native = &nativeStore{}
+		g.native = &nativeStore{held: make(chan struct{}, 1)}
 	}
 	return g.native
 }
 
+// lock takes the store for one call. A store nobody has is taken whatever ctx
+// says; otherwise the wait, which can be as long as the open another call is
+// in, ends with ctx or after GitTimeout, and lock is then false.
+func (n *nativeStore) lock(ctx context.Context, g *GitRepo) bool {
+	select {
+	case n.held <- struct{}{}:
+		return true
+	default:
+	}
+	wctx, cancel := g.bound(ctx)
+	defer cancel()
+	select {
+	case n.held <- struct{}{}:
+		return true
+	case <-wctx.Done():
+		return false
+	}
+}
+
+func (n *nativeStore) unlock() { <-n.held }
+
 func (n *nativeStore) close() error {
-	n.mu.Lock()
-	defer n.mu.Unlock()
+	n.held <- struct{}{}
+	defer n.unlock()
 	n.closed = true
 	if n.s == nil {
 		return nil
@@ -195,7 +219,8 @@ func (h *storeHolder) packInfo() (fs.FileInfo, error) {
 // get returns the shared store, opening it on first use under ctx and
 // GitTimeout; nil when the native read cannot answer (git then does), an open
 // that GitTimeout stopped among them, or when ctx ended first (the caller reads
-// ctx.Err).
+// ctx.Err). A wait for the open of another call is under ctx and a GitTimeout
+// of its own, so get takes at most two.
 func (h *storeHolder) get(ctx context.Context) *odb.Store {
 	if h.tried {
 		return h.s
@@ -211,8 +236,10 @@ func (h *storeHolder) get(ctx context.Context) *odb.Store {
 		return nil
 	}
 	n := h.g.nativeStore()
-	n.mu.Lock()
-	defer n.mu.Unlock()
+	if !n.lock(ctx, h.g) {
+		return nil // another call has it, in an open: git decides, if ctx has not ended
+	}
+	defer n.unlock()
 	if n.closed {
 		return nil
 	}
@@ -266,8 +293,9 @@ func (h *storeHolder) get(ctx context.Context) *odb.Store {
 
 // nativeRun runs f on the shared object store under GitTimeout. done is false
 // when the store cannot answer (f returned false, or there is no store, or its
-// open outlived GitTimeout) and git must; err is the caller's cancellation or
-// the deadline of the native read, in which case git is not asked either.
+// open, by this call or another, outlived GitTimeout) and git must; err is the
+// caller's cancellation or the deadline of the native read, in which case git is
+// not asked either.
 func (g *GitRepo) nativeRun(ctx context.Context, h *storeHolder, f func(context.Context, objectStore) bool) (done bool, err error) {
 	s := h.get(ctx)
 	// The read starts its own GitTimeout: the open (get) had one, and what it
