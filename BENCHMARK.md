@@ -302,8 +302,9 @@ as git's does. Ranges over the six runs, in ms for one pass over all objects:
   at 250.
 - The spread between sessions is wider than these ranges. Another session that day,
   on an earlier commit of the same change, gave 132-159 ms (1.28 to 1.55 times git)
-  at depth 50 and 146-149 ms (1.31 to 1.39 times git) at depth 250. The cause is
-  not known.
+  at depth 50 and 146-149 ms (1.31 to 1.39 times git) at depth 250. A third, run
+  with `-count 2` by the reviewer of the change, gave 1.53 to 1.68 times git at
+  depth 50 and 1.12 to 1.16 at depth 250. The cause is not known.
 - A read stops at the first base the cache holds, so with the cache the pass takes
   no longer at depth 250 than at 50.
 - odb is still slower than git, which is an open defect. The check that each
@@ -312,4 +313,9 @@ as git's does. Ranges over the six runs, in ms for one pass over all objects:
   git.
 - When packs are deleted, one pass over the cache drops all their bases. With
   100000 cached bases that takes 1 to 4 ms, whether 1, 100 or 1000 packs go
-  (`BenchmarkBaseCacheRetire`).
+  (`BenchmarkBaseCacheRetire`). The time grows with the number of bases the
+  deleted packs own.
+- The reviewer of the change timed a synthetic worst case once, on another machine
+  (a Mac, load not recorded): 370000 tiny bases, all owned by one of 1000 deleted
+  packs. The whole lookup miss that followed took 58 ms. Do not compare it with the
+  1 to 4 ms above, which time only the pass over the cache, on the EPYC.

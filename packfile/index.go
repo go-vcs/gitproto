@@ -221,9 +221,10 @@ func indexWith(ctx context.Context, src io.Reader, dir string, st Store, lim Lim
 	if err := ix.compareWithStore(); err != nil {
 		return nil, err
 	}
-	// A deadline that passed while the last object was being read or checked
-	// is an error as well: the checks between objects never see it, and a
-	// pack that overran its Timeout must not be accepted.
+	// The checks between objects do not see a deadline that passed while the
+	// last object was being read or checked: this one reports it. It asks the
+	// context, whose timer can fire a little after the deadline, so a pack that
+	// is done in that gap still goes on to finish.
 	if err := ix.aliveCheck(); err != nil {
 		return nil, err
 	}
@@ -232,8 +233,8 @@ func indexWith(ctx context.Context, src io.Reader, dir string, st Store, lim Lim
 		return nil, err
 	}
 	// The deadline may have passed inside finish (a sync, a rename, the idx
-	// write): the files are in place by now, so a late answer is refused and
-	// they are taken out again, as on every other error.
+	// write): the files are in place by now, so once the context reports it they
+	// are taken out again, as on every other error. The gap above is here too.
 	if err := ix.aliveCheck(); err != nil {
 		os.Remove(res.PackPath)
 		os.Remove(res.IdxPath)

@@ -63,6 +63,55 @@ func TestMaxPacksKeepsSettledDirectorySkip(t *testing.T) {
 	}
 }
 
+// A scan that stops at MaxPacks does not reach the bad pairs that sort after the
+// packs it holds. One that changed since it was remembered must be forgotten all
+// the same, or it brings the listing back at every miss.
+func TestMaxPacksForgetsAChangedBadPack(t *testing.T) {
+	grow := func(t *testing.T, name string) {
+		t.Helper()
+		f, err := os.OpenFile(name, os.O_APPEND|os.O_WRONLY, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		if _, err := f.Write([]byte{1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	remove := func(t *testing.T, name string) {
+		t.Helper()
+		if err := os.Remove(name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, c := range []struct {
+		name string
+		do   func(t *testing.T, bad string)
+	}{
+		{"pack removed", func(t *testing.T, bad string) { remove(t, bad+".pack") }},
+		{"idx removed", func(t *testing.T, bad string) { remove(t, bad+".idx") }},
+		{"pack grows", func(t *testing.T, bad string) { grow(t, bad+".pack") }},
+		{"idx grows", func(t *testing.T, bad string) { grow(t, bad+".idx") }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s, bad, lists := settledWithBadPack(t)
+			s.lim.MaxPacks = 1
+			dir := filepath.Dir(filepath.Dir(bad))
+			for _, body := range []string{"first", "second"} { // both sort before the bad pair
+				p, _ := blobPack(body)
+				p.install(t, dir)
+			}
+			c.do(t, bad)
+			settle(t, dir)
+			before := *lists
+			missLimited(t, s, "a changed bad pack past MaxPacks", "more than 1 packs")
+			if got := *lists - before; got != 1 {
+				t.Errorf("listed %d times, want 1", got)
+			}
+		})
+	}
+}
+
 func TestMaxIdxTotalKeepsSettledDirectorySkip(t *testing.T) {
 	a, _ := blobPack("first")
 	one := idxBytesOf(t, a)
