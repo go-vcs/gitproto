@@ -426,6 +426,37 @@ func TestBadPackFilesAreEachWatched(t *testing.T) {
 	}
 }
 
+// A bad pack whose pack file is deleted leaves a lone idx. The store forgets the
+// pair: remembered, it would bring the listing back at every miss.
+func TestBadPackDeletedLetsTheDirectorySettle(t *testing.T) {
+	s, bad, lists := settledWithBadPack(t)
+	dir := filepath.Dir(filepath.Dir(bad))
+	pack, err := os.ReadFile(bad + ".pack")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(bad + ".pack"); err != nil {
+		t.Fatal(err)
+	}
+	settle(t, dir)
+	before := *lists
+	for i := byte(0); i < 5; i++ {
+		if _, _, err := s.Read(context.Background(), packfile.ID{0xc3, i}, 10); !errors.Is(err, packfile.ErrNotFound) {
+			t.Fatalf("a miss once the bad pack is deleted: %v, want ErrNotFound", err)
+		}
+	}
+	if got := *lists - before; got != 1 {
+		t.Errorf("listed %d times after the bad pack was deleted, want 1", got)
+	}
+	// Forgotten is not trusted: the same bytes put back are refused again.
+	if err := os.WriteFile(bad+".pack", pack, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.Read(context.Background(), packfile.ID{0xc4}, 10); !errors.Is(err, packfile.ErrCorrupt) {
+		t.Errorf("a miss once the bad pack is back: %v, want ErrCorrupt", err)
+	}
+}
+
 // listPacks must return a read error, not an empty list that reads as absence.
 func TestListPacksReadError(t *testing.T) {
 	dir := newObjects(t)

@@ -618,11 +618,19 @@ func (s *Store) scan(ctx context.Context) error {
 			if !errors.Is(err, fs.ErrNotExist) { // git installs the pack before its idx; a lone idx is not a pack yet
 				note(err)
 			}
+			// The pack a bad pair was remembered with is not there. Remembered
+			// still, a deleted one would bring the listing back at every miss.
+			delete(s.bad, name)
+			afterNoPack()
 			// The listing held the idx. If it is gone too, this is no lone idx but
 			// files that moved, perhaps the whole directory, and they can come back
-			// with the directory's stat as it was. A return between the two Lstat
-			// calls still reads as a lone idx.
+			// with the directory's stat as it was.
 			if _, err := s.root.Lstat("pack/" + name + ".idx"); err != nil {
+				sig = dirSig{}
+			}
+			// They can be back already, between the two calls above: the idx is
+			// there, and so is the pack. Only a pack still absent makes a lone idx.
+			if _, err := s.root.Lstat("pack/" + name + ".pack"); !errors.Is(err, fs.ErrNotExist) {
 				sig = dirSig{}
 			}
 			continue
@@ -828,6 +836,10 @@ func (s *Store) findPacked(l *lease, id packfile.ID) (*pack, int64, bool) {
 
 // afterMiss is a test seam, called between a lookup that missed and the scan.
 var afterMiss = func() {}
+
+// afterNoPack is a test seam, called when a scan found no pack file for a listed
+// idx, before it looks at that idx.
+var afterNoPack = func() {}
 
 // missRescan rescans after a lookup missed (or found a REF_DELTA base in
 // neither a pack nor a loose file): a pack installed since the last scan, by a
