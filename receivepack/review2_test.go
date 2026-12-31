@@ -150,18 +150,35 @@ func TestParseChargesBytesBeforeAllocating(t *testing.T) {
 
 func TestParseTimeIsThatOfASort(t *testing.T) {
 	// Names with a 700-byte common prefix: a comparison costs the prefix.
-	var refs []string
-	prefix := "refs/heads/" + strings.Repeat("a", 700)
-	for i := 0; i < 9000; i++ {
-		refs = append(refs, fmt.Sprintf("%s/%06d/x", prefix, (i*7919)%9000))
+	request := func(n int) []byte {
+		var refs []string
+		prefix := "refs/heads/" + strings.Repeat("a", 700)
+		for i := 0; i < n; i++ {
+			refs = append(refs, fmt.Sprintf("%s/%06d/x", prefix, (i*7919)%n))
+		}
+		return pktCommands(refs)
 	}
-	in := pktCommands(refs)
-	start := time.Now()
-	if _, err := Parse(pktline.NewReader(bytes.NewReader(in)), Limits{MaxRefNameBytes: 1024, MaxRequestBytes: int64(len(in)) + 1}); err != nil {
-		t.Fatal(err)
+	parse := func(in []byte) time.Duration {
+		start := time.Now()
+		if _, err := Parse(pktline.NewReader(bytes.NewReader(in)), Limits{MaxRefNameBytes: 1024, MaxRequestBytes: int64(len(in)) + 1}); err != nil {
+			t.Fatal(err)
+		}
+		return time.Since(start)
 	}
-	if el := time.Since(start); el > 3*time.Second {
-		t.Fatalf("%v for %d refs", el, len(refs))
+	// The growth, not the time: a fixed number of seconds measures the machine
+	// (the race detector on a CI runner took 3.06 s). Four times the refs cost
+	// Parse 4.0 to 4.3 times the time, with and without the race detector, and
+	// 16.9 times with an insertion sort in place of the sort. The least of
+	// several interleaved rounds drops what other processes add.
+	const few, many, bound = 2250, 4 * 2250, 10
+	inFew, inMany := request(few), request(many)
+	tFew, tMany := parse(inFew), parse(inMany)
+	for range 2 {
+		tFew, tMany = min(tFew, parse(inFew)), min(tMany, parse(inMany))
+	}
+	t.Logf("%d refs: %v, %d refs: %v, ratio %.1f", few, tFew, many, tMany, float64(tMany)/float64(tFew))
+	if tMany > bound*tFew {
+		t.Fatalf("%v for %d refs, %v for %d: more than %d times", tMany, many, tFew, few, bound)
 	}
 }
 
