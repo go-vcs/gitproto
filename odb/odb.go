@@ -113,8 +113,11 @@ type Limits struct {
 	MaxPacks int
 	// DeltaCacheBytes bounds the bases of delta chains the store keeps in
 	// memory between calls, the least recently used dropped first (default 96
-	// MiB, git's core.deltaBaseCacheLimit). A call that finds a base there is
-	// charged, and refused, as if it had read it from the pack.
+	// MiB, git's core.deltaBaseCacheLimit). It counts their bytes and a fixed
+	// overhead for each, not what the allocator rounds up: the memory in use can
+	// be about a quarter more. A call that finds a base there is charged for the
+	// whole chain, so every limit refuses it as if it had read the pack. It does
+	// not read the pack below that base, so damage done there since goes unseen.
 	DeltaCacheBytes int64
 	// NoDeltaCache turns the delta base cache off: every call reads its chain
 	// down to the base.
@@ -603,14 +606,18 @@ func (s *Store) scan(ctx context.Context) error {
 	// let it go, its descriptor and idx with it, once no call reads it. So is
 	// one whose file is gone or is another file now: its idx may still be
 	// listed, and a repack can install a new pack under the same name.
+	var gone []*pack
 	for name, p := range s.known {
 		if !live[name] || !s.packCurrent(p) {
 			delete(s.known, name)
 			s.idxTotal -= p.idxBytes
-			s.bases.retire(p)
+			gone = append(gone, p)
 			p.unref()
 			changed = true
 		}
+	}
+	if len(gone) > 0 { // most scans drop no pack, and need not go over the cache
+		s.bases.retire(gone)
 	}
 	for name := range s.bad {
 		if !live[name] {

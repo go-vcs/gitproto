@@ -449,8 +449,11 @@ of one chain does not start from its base each time. `Limits.DeltaCacheBytes`
 bounds them in bytes (96 MiB by default, as git's `core.deltaBaseCacheLimit`),
 the least recently used goes first, and `Limits.NoDeltaCache` turns the cache
 off. A base goes away with its pack. A read that finds one is charged for the
-whole chain and hashed all the same, so it is refused whenever a read from the
-pack would be.
+whole chain, so it meets the same limits as a read from the pack, and what it
+returns is hashed all the same. It does not read the pack below that base:
+damage done there since then goes unseen until the base leaves the cache. The
+bound counts the bytes of the bases and a fixed overhead for each; with what the
+allocator rounds up, the memory in use can be about a quarter more.
 
 Bounds, each refused with `packfile.ErrLimit` and tested: one object
 (`MaxObjectBytes`, 64 MiB), the bytes inflated by one call (`MaxInflateBytes`),

@@ -98,16 +98,20 @@ func (c *baseCache) remove(el *list.Element) {
 	c.held -= e.cost()
 }
 
-// retire drops what came from p, and keeps nothing from it later.
-func (c *baseCache) retire(p *pack) {
+// retire drops what came from the packs gone, and keeps nothing from them later.
+// It goes over the cache once, however many they are: a repack can delete them by
+// the hundred, and every read waits for the scan that calls this.
+func (c *baseCache) retire(gone []*pack) {
 	if c == nil {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	p.retired = true
+	for _, p := range gone {
+		p.retired = true
+	}
 	for k, el := range c.at {
-		if k.p == p {
+		if k.p.retired {
 			c.remove(el)
 		}
 	}

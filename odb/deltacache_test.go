@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"sync"
 	"testing"
@@ -402,7 +403,7 @@ func TestBaseCacheNil(t *testing.T) {
 			}
 		},
 		"keep":   func() { c.keep(step{p: p, off: 1}, packfile.Blob, []byte("x"), made{}) },
-		"retire": func() { c.retire(p) },
+		"retire": func() { c.retire([]*pack{p}) },
 		"close":  func() { c.close() },
 	} {
 		func() {
@@ -485,17 +486,44 @@ func TestBaseCacheBounds(t *testing.T) {
 		t.Errorf("found %+v at %d", e, i)
 	}
 
-	// a pack let go of, then a call that was still reading it
+	// two packs let go of at once, then calls that were still reading them
+	r := &pack{}
 	c.keep(at(q, 1), packfile.Blob, data(1), made{})
-	c.retire(p)
+	c.keep(at(r, 1), packfile.Blob, data(1), made{})
+	c.retire([]*pack{p, r})
 	c.keep(at(p, 1), packfile.Blob, data(1), made{})
+	c.keep(at(r, 2), packfile.Blob, data(1), made{})
 	if n, held := c.entries(); n != 1 || held != 1+baseOverhead || !has(c, at(q, 1)) {
-		t.Errorf("%d entries of %d bytes after one of two packs is gone", n, held)
+		t.Errorf("%d entries of %d bytes after two of three packs are gone", n, held)
 	}
 	c.close()
 	c.keep(at(q, 1), packfile.Blob, data(1), made{})
 	if n, held := c.entries(); n != 0 || held != 0 {
 		t.Errorf("%d entries of %d bytes after close", n, held)
+	}
+}
+
+// Dropping many packs goes over the cache once: the time must not grow with
+// packs times entries.
+func BenchmarkBaseCacheRetire(b *testing.B) {
+	const entries = 100_000
+	for _, packs := range []int{1, 100, 1000} {
+		b.Run(fmt.Sprintf("packs=%d", packs), func(b *testing.B) {
+			for b.Loop() {
+				b.StopTimer()
+				kept, gone := &pack{}, make([]*pack, packs)
+				c := newBaseCache(1 << 30)
+				for i := range int64(entries) {
+					c.keep(step{p: kept, off: i}, packfile.Blob, nil, made{})
+				}
+				for i := range gone {
+					gone[i] = &pack{}
+					c.keep(step{p: gone[i], off: 1}, packfile.Blob, nil, made{})
+				}
+				b.StartTimer()
+				c.retire(gone)
+			}
+		})
 	}
 }
 
