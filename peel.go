@@ -43,8 +43,10 @@ import (
 // not opened, and git answers, when:
 // GitRepo.NoNativeObjects is set; the objects directory has alternates or
 // anything else odb refuses (odb does not read alternates; an object format
-// other than sha1 is refused before git as well, by checkConfig); or a native answer would be an error (a tag over maxTagBytes, a
-// corrupt object, a chain deeper than maxPeelDepth). Replace refs and lazy
+// other than sha1 is refused before git as well, by checkConfig); the open took
+// longer than GitTimeout (then for slowOpenTTL); or a native answer would be an
+// error (a tag over maxTagBytes, a corrupt object, a chain deeper than
+// maxPeelDepth). Replace refs and lazy
 // fetch are never consulted, as GIT_NO_REPLACE_OBJECTS=1 and
 // GIT_NO_LAZY_FETCH=1 make git do for the process path.
 const (
@@ -88,6 +90,9 @@ type nativeStore struct {
 	s       *odb.Store
 	closed  bool
 	refused *refusal // why not s: the open was refused, and objects/pack has not changed since
+	// slowUntil is when an open may be tried again after GitTimeout stopped one;
+	// git answers until then. The zero time is no slow open.
+	slowUntil time.Time
 }
 
 const (
@@ -99,6 +104,11 @@ const (
 	// retried now and then whatever the directory says; between two retries
 	// every call goes straight to git.
 	refusalTTL = time.Minute
+	// slowOpenTTL is how long git answers after an open that GitTimeout stopped.
+	// Trying again costs one call that whole timeout, and holds the store mutex
+	// for it, so it is rarer than the retry of a refusal; and it does not depend
+	// on objects/pack, which a push changes without making the open any faster.
+	slowOpenTTL = 10 * time.Minute
 )
 
 // now is the clock of the refusal cache; a variable so that a test can move it.
@@ -182,9 +192,10 @@ func (h *storeHolder) packInfo() (fs.FileInfo, error) {
 	return os.Stat(filepath.Join(dir, "pack"))
 }
 
-// get returns the shared store, opening it under ctx on first use; nil when the
-// native read cannot answer (git then does), or when ctx ended first (the
-// caller reads ctx.Err).
+// get returns the shared store, opening it on first use under ctx and
+// GitTimeout; nil when the native read cannot answer (git then does), an open
+// that GitTimeout stopped among them, or when ctx ended first (the caller reads
+// ctx.Err).
 func (h *storeHolder) get(ctx context.Context) *odb.Store {
 	if h.tried {
 		return h.s
@@ -209,6 +220,9 @@ func (h *storeHolder) get(ctx context.Context) *odb.Store {
 		h.s = n.s
 		return h.s
 	}
+	if now().Before(n.slowUntil) {
+		return nil // the last open outlived GitTimeout: git decides, no idx is read
+	}
 	// objects/pack is read before the open: a pack installed in between shows as
 	// a later mtime at the next call, never as a missed one.
 	pi, perr := h.packInfo()
@@ -217,15 +231,26 @@ func (h *storeHolder) get(ctx context.Context) *odb.Store {
 	}
 	n.refused = nil
 	seen := now()
+	// The open has a bound of its own: it loads every pack index, which can take
+	// as long as a read of a large repository.
+	octx, cancel := h.g.bound(ctx)
+	defer cancel()
 	var err error
 	switch {
 	case h.r != nil:
-		h.s, err = h.r.ObjectsContext(ctx, nativeLimits)
+		h.s, err = h.r.ObjectsContext(octx, nativeLimits)
 	default:
 		var dir string
 		if dir, err = h.g.objectsDir(); err == nil {
-			h.s, err = openStore(ctx, dir, nativeLimits)
+			h.s, err = openStore(octx, dir, nativeLimits)
 		}
+	}
+	if err != nil && ctx.Err() == nil && octx.Err() != nil {
+		// GitTimeout stopped the open, not the caller: the store is slow, which is
+		// no refusal. git answers, and the open is not tried again for a while.
+		h.s = nil
+		n.slowUntil = now().Add(slowOpenTTL)
+		return nil
 	}
 	if err != nil {
 		h.s = nil // not one the native reader vouches for: git decides
@@ -240,15 +265,15 @@ func (h *storeHolder) get(ctx context.Context) *odb.Store {
 }
 
 // nativeRun runs f on the shared object store under GitTimeout. done is false
-// when the store cannot answer (f returned false, or there is no store) and git
-// must; err is the caller's cancellation or the deadline of the native read, in
-// which case git is not asked either.
+// when the store cannot answer (f returned false, or there is no store, or its
+// open outlived GitTimeout) and git must; err is the caller's cancellation or
+// the deadline of the native read, in which case git is not asked either.
 func (g *GitRepo) nativeRun(ctx context.Context, h *storeHolder, f func(context.Context, objectStore) bool) (done bool, err error) {
-	// The open of the store is under the same bound as the read: it loads every
-	// pack index, which can take as long as a read of a large repository.
+	s := h.get(ctx)
+	// The read starts its own GitTimeout: the open (get) had one, and what it
+	// used is not taken from the read.
 	nctx, cancel := g.bound(ctx)
 	defer cancel()
-	s := h.get(nctx)
 	if s == nil {
 		return false, nctx.Err()
 	}

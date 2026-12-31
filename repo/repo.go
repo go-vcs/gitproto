@@ -19,6 +19,7 @@ import (
 	"strings"
 
 	"github.com/go-vcs/gitproto/internal/gitconfig"
+	"github.com/go-vcs/gitproto/internal/nonblock"
 	"github.com/go-vcs/gitproto/odb"
 )
 
@@ -129,7 +130,7 @@ func openWith(gitDir string, o Options, plat platform, defWT string) (r *Reposit
 		// Ownership is judged on the file that is read, once it is open.
 		b, _, err2 := readSmallOwn(parent, name, self, c.lim.MaxSmallFile, func(f *os.File, fi fs.FileInfo) error {
 			return ownershipCheck(c.plat, c.o, self, f, fi, c.o.WorkTree)
-		})
+		}, nonblock.SwapRetries)
 		if err2 != nil {
 			return nil, err2
 		}

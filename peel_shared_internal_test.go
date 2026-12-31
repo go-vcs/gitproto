@@ -173,6 +173,17 @@ func TestCloseReleasesTheStoreAndGitAnswers(t *testing.T) {
 	}
 }
 
+// openThenBound opens the shared store without a bound, then sets GitTimeout to
+// d, so that what d stops is the read and never the open.
+func openThenBound(t *testing.T, g *GitRepo, d time.Duration) {
+	t.Helper()
+	g.GitTimeout = -1
+	if (&storeHolder{g: g}).get(context.Background()) == nil {
+		t.Fatal("the store did not open")
+	}
+	g.GitTimeout = d
+}
+
 // GitTimeout bounds the native read too: a native read still running when the
 // deadline passes ends with the deadline as the error of the call, not a silent
 // fallback to a git process. The read blocks on its context, so the test does
@@ -181,8 +192,9 @@ func TestCloseReleasesTheStoreAndGitAnswers(t *testing.T) {
 // expired by then).
 func TestGitTimeoutBoundsTheNativeRead(t *testing.T) {
 	dir, commit, _ := realRepo(t)
-	g := &GitRepo{Dir: filepath.Join(dir, ".git"), Git: filepath.Join(t.TempDir(), "no-such-git"), GitTimeout: time.Millisecond}
+	g := &GitRepo{Dir: filepath.Join(dir, ".git"), Git: filepath.Join(t.TempDir(), "no-such-git")}
 	defer g.Close()
+	openThenBound(t, g, time.Millisecond)
 	done, err := g.nativeRun(context.Background(), &storeHolder{g: g}, func(c context.Context, _ objectStore) bool {
 		<-c.Done()
 		return false
@@ -200,8 +212,9 @@ func TestGitTimeoutBoundsTheNativeRead(t *testing.T) {
 // store is a seam that blocks on its context, so no clock resolution is needed.
 func TestGitTimeoutBoundsTheNativePeel(t *testing.T) {
 	dir, commit, _ := realRepo(t)
-	g := &GitRepo{Dir: filepath.Join(dir, ".git"), Git: filepath.Join(t.TempDir(), "no-such-git"), GitTimeout: time.Millisecond}
+	g := &GitRepo{Dir: filepath.Join(dir, ".git"), Git: filepath.Join(t.TempDir(), "no-such-git")}
 	defer g.Close()
+	openThenBound(t, g, time.Millisecond)
 	prev := peelStore
 	peelStore = func(c context.Context, _ objectStore, _ []string) ([]string, error) {
 		<-c.Done()
