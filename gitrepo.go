@@ -54,7 +54,11 @@ type GitRepo struct {
 	// cat-file): such a process can wait forever on a FIFO swapped in for HEAD
 	// or planted at objects/info/alternates. On the deadline the whole process
 	// group is killed (unix). It bounds the native object reads (peel.go) of one
-	// call the same way, so one setting bounds both paths. Zero means
+	// call the same way, so one setting bounds both paths; and, separately, the
+	// open of the object store, which the first call does. A read stopped by it
+	// is the error of the call; an open stopped by it is not: git answers that
+	// call, under a GitTimeout of its own, and the calls of the next ten
+	// minutes, after which the open is tried again. Zero means
 	// DefaultGitTimeout. A NEGATIVE value means NO bound, by design: only an
 	// operator's own setting reaches it. pack-objects is not bounded by it.
 	GitTimeout time.Duration
