@@ -10,8 +10,10 @@
 //
 //   - alternates (objects/info/alternates with an entry): Open refuses, because
 //     ignoring them would report present objects as absent. http-alternates are
-//     ignored (they are for the HTTP fetcher). Alternates and the object format
-//     are checked at Open only;
+//     ignored (they are for the HTTP fetcher). objects/info/alternates is
+//     checked again before an object is declared absent: with an entry added
+//     since Open, that call fails with ErrUnsupported, while the objects the
+//     store holds are still read. The object format is checked at Open only;
 //   - idx version 1: refused (ErrUnsupported);
 //   - SHA-256 repositories (extensions.objectFormat other than sha1 in the
 //     repository config): Open refuses;
@@ -806,6 +808,18 @@ func (s *Store) missRescan(ctx context.Context) error {
 	return s.rescan(ctx, s.started.Load())
 }
 
+// checkAbsent is asked once the last lookup has missed, before the object is
+// declared absent. An alternate added since Open may hold it, so the store
+// refuses to answer, as Open refuses such a repository. It comes after the
+// lookup, not before: an object moved to an alternate meanwhile is not called
+// absent either. Without an alternates file it costs one Lstat per absent
+// object; with one, the file is read each time.
+//
+// packfile.Index asks the store for a delta base before it knows whether the
+// pack itself will produce it, so once an alternate exists it can refuse a pack
+// that needs nothing from the alternate.
+func (s *Store) checkAbsent() error { return checkAlternates(s.root, s.dir) }
+
 // retry reports whether a first lookup, ending in err, is worth a rescan and a
 // second lookup.
 func retry(err error) bool {
@@ -840,7 +854,11 @@ func (s *Store) typeOf(ctx context.Context, id packfile.ID) (packfile.Type, bool
 	if err := s.missRescan(ctx); err != nil {
 		return 0, false, err
 	}
-	return s.lookupType(ctx, l, id)
+	t, ok, err = s.lookupType(ctx, l, id)
+	if err != nil || ok {
+		return t, ok, err
+	}
+	return 0, false, s.checkAbsent()
 }
 
 func (s *Store) lookupType(ctx context.Context, l *lease, id packfile.ID) (packfile.Type, bool, error) {
@@ -858,7 +876,8 @@ func (s *Store) lookupType(ctx context.Context, l *lease, id packfile.ID) (packf
 // Read implements packfile.Store. max is clamped to Limits.MaxObjectBytes. A
 // missing object wraps packfile.ErrNotFound. A miss always rescans
 // objects/pack before it answers, so packs installed after Open (by a gc, a
-// push) are found.
+// push) are found. If the repository gained an alternate since Open, a miss is
+// ErrUnsupported instead: the alternate may hold the object.
 func (s *Store) Read(ctx context.Context, id packfile.ID, max int) (packfile.Type, []byte, error) {
 	return s.ReadWithin(ctx, id, max, nil)
 }
@@ -900,6 +919,9 @@ func (s *Store) read(ctx context.Context, id packfile.ID, max int, work *int64) 
 	t, d, ok, err = s.lookupRead(ctx, l, id, max, work)
 	if err != nil || ok {
 		return t, d, err
+	}
+	if err := s.checkAbsent(); err != nil {
+		return 0, nil, err
 	}
 	return 0, nil, wrapf(packfile.ErrNotFound, "%s", id)
 }

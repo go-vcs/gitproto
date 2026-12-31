@@ -178,7 +178,8 @@ func (x *idx) crc(i int) uint32 {
 }
 
 // Locate says how id is stored. A missing object wraps packfile.ErrNotFound; a
-// miss rescans objects/pack first, as Read does. The caller closes the Entry.
+// miss rescans objects/pack first, and is ErrUnsupported once the repository has
+// an alternate, as for Read. The caller closes the Entry.
 func (s *Store) Locate(ctx context.Context, id packfile.ID) (*Entry, error) {
 	e, err := s.locate(ctx, id)
 	return e, s.mapClosed(err)
@@ -198,6 +199,9 @@ func (s *Store) locate(ctx context.Context, id packfile.ID) (*Entry, error) {
 	e, ok, err = s.lookupLocate(ctx, id)
 	if err != nil || ok {
 		return e, err
+	}
+	if err := s.checkAbsent(); err != nil {
+		return nil, err
 	}
 	return nil, wrapf(packfile.ErrNotFound, "%s", id)
 }
