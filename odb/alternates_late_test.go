@@ -1,6 +1,7 @@
 package odb
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"os"
@@ -80,6 +81,30 @@ func TestAlternateAddedAfterOpenIsNotAnAbsence(t *testing.T) {
 				t.Fatalf("an object of the repository: found %v, %v", ok, err)
 			}
 		})
+	}
+}
+
+// A pushed pack whose delta base is only in the late alternate is refused as
+// unsupported, not as a pack with a missing base.
+func TestIndexOverALateAlternate(t *testing.T) {
+	dir, other := newObjects(t), newObjects(t)
+	base := []byte("the base is only in the alternate")
+	baseID := oid(packfile.Blob, base)
+	writeLoose(t, other, baseID, looseRaw("blob", base))
+	p := newPB()
+	p.ref(packfile.Blob, baseID, len(base), []byte("the delta result, over a base in the alternate"))
+	s := mustOpen(t, dir, Limits{})
+	index := func() error {
+		_, err := packfile.Index(context.Background(), bytes.NewReader(p.bytes()), t.TempDir(), s, packfile.Limits{})
+		return err
+	}
+
+	if err := index(); !errors.Is(err, packfile.ErrMissingBase) || errors.Is(err, ErrUnsupported) {
+		t.Fatalf("no alternate: %v; want ErrMissingBase", err)
+	}
+	writeAlternates(t, dir, other+"\n")
+	if err := index(); !errors.Is(err, ErrUnsupported) || errors.Is(err, packfile.ErrMissingBase) {
+		t.Fatalf("alternate added after Open: %v; want ErrUnsupported", err)
 	}
 }
 

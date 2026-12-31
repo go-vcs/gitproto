@@ -447,9 +447,10 @@ func foldShapes() map[string][]string {
 // U+1D160 29.09.
 //
 // The non-ASCII ratios measure the copies golang.org/x/text makes (cases, norm),
-// measured against x/text v0.44.0 (xtextMeasured below): a new x/text may move
-// them with no change here, and TestFoldBoundsAreMeasuredAgainstThisXText then
-// fails and says to re-measure. The ASCII bounds do not depend on x/text.
+// measured against x/text v0.44.0 and again, on 2026-12-30, against v0.45.0
+// (xtextMeasured below), with the same ratios: a new x/text may move them with
+// no change here, and TestFoldBoundsAreMeasuredAgainstThisXText then fails and
+// says to re-measure. The ASCII bounds do not depend on x/text.
 var foldAllocBounds = map[string]float64{
 	"slash /x":       1.06,
 	"ascii upper":    1.06,
@@ -461,7 +462,7 @@ var foldAllocBounds = map[string]float64{
 
 // xtextMeasured is the golang.org/x/text version foldAllocBounds and
 // foldTotalBounds were measured against.
-const xtextMeasured = "v0.44.0"
+const xtextMeasured = "v0.45.0"
 
 // TestFoldBoundsAreMeasuredAgainstThisXText fails when the x/text this build
 // links (go.mod's requirement, or its replacement) is not the one the
@@ -523,7 +524,9 @@ func TestFoldBoundsAreMeasuredAgainstThisXText(t *testing.T) {
 // uncharged allocation of 8 bytes or more per ref, anywhere in the call, goes
 // red on every shape it touches (one in the non-ASCII pipeline only on the
 // non-ASCII shapes). Under 4 bytes per ref, or an allocation per ref that Go's
-// size classes round to 0, is not caught.
+// size classes round to 0, is not caught. Measured again on 2026-12-30 (x/text
+// v0.45.0, go1.27.5, arm64): each total within 112 bytes of the one below, so
+// the totals are kept.
 const foldSlackPerRef = 4
 
 var foldTotalBounds = []struct {
