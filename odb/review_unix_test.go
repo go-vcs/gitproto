@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"sort"
 	"testing"
 	"time"
 
@@ -313,6 +314,98 @@ func TestDirectoryRenamedAwayAndBackKeepsNoSignature(t *testing.T) {
 	}
 	if d, err := readBlob(t, s, id, 1<<10); err != nil || string(d) != "back again" {
 		t.Errorf("after objects/pack came back: %q %v", d, err)
+	}
+}
+
+// Files of a listed pack are away when the scan looks at them, and back before
+// it ends, the directory showing the stat the scan began with. The pack was
+// skipped at its Lstat, before any open: the scan must not remember the
+// directory as holding no such pack.
+func TestListedPackAwayAtItsLstatKeepsNoSignature(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		exts []string
+	}{
+		{"both files", []string{".pack", ".idx"}},
+		{"the idx alone", []string{".idx"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			dir := newObjects(t)
+			s := mustOpen(t, dir, Limits{})
+			ids := map[string]packfile.ID{}
+			var bases []string
+			for i := 0; i < 3; i++ {
+				p, id := blobPack("pack " + itoa(i))
+				p.install(t, dir)
+				ids[lastPack] = id
+				bases = append(bases, lastPack)
+			}
+			sort.Strings(bases) // the order the scan takes them in
+			setTime := fixedTime(t, dir)
+			setTime()
+			aside := t.TempDir()
+			move := func(back bool) {
+				for _, e := range c.exts {
+					from, to := bases[1]+e, filepath.Join(aside, "p"+e)
+					if back {
+						from, to = to, from
+					}
+					if err := os.Rename(from, to); err != nil {
+						t.Error(err)
+					}
+				}
+				setTime()
+			}
+			// The open of the first pack takes the second away, and the open of
+			// the third brings it back.
+			var steps []string
+			prev := sys.open
+			swapOpen(t, func(root *os.Root, name string) (*os.File, error) {
+				switch b := filepath.Base(name); {
+				case len(steps) == 0 && b == filepath.Base(bases[0])+".pack":
+					steps = append(steps, "away")
+					move(false)
+				case len(steps) == 1 && b == filepath.Base(bases[2])+".pack":
+					steps = append(steps, "back")
+					move(true)
+				}
+				return prev(root, name)
+			})
+			if _, _, err := s.Read(context.Background(), packfile.ID{0xe5}, 10); !errors.Is(err, packfile.ErrNotFound) {
+				t.Errorf("a miss while the pack was away: %v, want ErrNotFound", err)
+			}
+			if len(steps) != 2 {
+				t.Fatalf("steps %v, want away and back within one scan", steps)
+			}
+			if got := len(*s.packs.Load()); got != 2 {
+				t.Fatalf("the scan loaded %d packs, want 2: it did not skip the one that was away", got)
+			}
+			if _, err := readBlob(t, s, ids[bases[1]], 1<<10); err != nil {
+				t.Errorf("after the pack came back: %v", err)
+			}
+		})
+	}
+}
+
+// An idx without its pack is what an install in progress or a crash leaves. It
+// must not bring the listing back at every miss.
+func TestLoneIdxLetsTheDirectorySettle(t *testing.T) {
+	dir := newObjects(t)
+	p, _ := blobPack("no pack")
+	p.install(t, dir)
+	if err := os.Remove(lastPack + ".pack"); err != nil {
+		t.Fatal(err)
+	}
+	settle(t, dir)
+	s := mustOpen(t, dir, Limits{})
+	lists := countListings(t)
+	for i := byte(0); i < 5; i++ {
+		if _, _, err := s.Read(context.Background(), packfile.ID{0xe6, i}, 10); !errors.Is(err, packfile.ErrNotFound) {
+			t.Fatalf("a miss: %v, want ErrNotFound", err)
+		}
+	}
+	if *lists > 1 {
+		t.Errorf("listed %d times over a lone idx, want at most 1", *lists)
 	}
 }
 

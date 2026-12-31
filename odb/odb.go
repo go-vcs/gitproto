@@ -616,6 +616,13 @@ func (s *Store) scan(ctx context.Context) error {
 			if !errors.Is(err, fs.ErrNotExist) { // git installs the pack before its idx; a lone idx is not a pack yet
 				note(err)
 			}
+			// The listing held the idx. If it is gone too, this is no lone idx but
+			// files that moved, perhaps the whole directory, and they can come back
+			// with the directory's stat as it was. A return between the two Lstat
+			// calls still reads as a lone idx.
+			if _, err := s.root.Lstat("pack/" + name + ".idx"); err != nil {
+				sig = dirSig{}
+			}
 			continue
 		}
 		ii, err := s.root.Lstat("pack/" + name + ".idx")
@@ -623,6 +630,7 @@ func (s *Store) scan(ctx context.Context) error {
 			if !errors.Is(err, fs.ErrNotExist) {
 				note(err)
 			}
+			sig = dirSig{} // listed a moment ago and gone: something moved, as above
 			continue
 		}
 		if b, ok := s.bad[name]; ok && sameStat(b.pack, pi) && sameStat(b.idx, ii) {
