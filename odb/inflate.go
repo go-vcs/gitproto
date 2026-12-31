@@ -47,8 +47,14 @@ func (b *budget) takeShared(n uint64) error {
 }
 
 // takeChain charges the stored side of a chain, known from its headers: the
-// size of every entry, and LinkWork for each delta.
+// size of every entry, and LinkWork for each delta. The entries below a cached
+// base are charged too, although the call did not read them.
 func (b *budget) takeChain(c chain) error {
+	if c.hit != nil {
+		if err := b.takeShared(c.hit.stored + LinkWork*uint64(c.hit.depth-1)); err != nil {
+			return err
+		}
+	}
 	for _, st := range c.steps {
 		if err := b.takeShared(st.h.size); err != nil {
 			return err

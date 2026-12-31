@@ -70,8 +70,10 @@ type objectStore interface {
 // indexes are held in memory (the sum of their sizes is what stays resident), so
 // a repository whose indexes exceed this is refused natively and git answers, as
 // it did before the native reads. The odb defaults (2 GiB) are meant for a
-// short-lived store, not one a server keeps.
+// short-lived store, not one a server keeps. So is its delta base cache (96
+// MiB): what is read here is tags, which are small.
 var nativeLimits = odb.Limits{
+	DeltaCacheBytes:  16 << 20,
 	MaxIdxBytes:      256 << 20,
 	MaxIdxTotalBytes: 512 << 20,
 	MaxObjectBytes:   16 << 20,

@@ -196,6 +196,7 @@ func TestReadWithin(t *testing.T) {
 	p.ofs(packfile.Blob, six, len(v(6)), v(7))
 	p.install(t, dir)
 	s := mustOpen(t, dir, Limits{})
+	cold := mustOpen(t, dir, Limits{NoDeltaCache: true})
 	for _, tc := range []struct {
 		name string
 		obj  int
@@ -216,11 +217,17 @@ func TestReadWithin(t *testing.T) {
 		if _, got, err := s.ReadWithin(ctx, id(tc.obj), 1000, nil); err != nil || !bytes.Equal(got, v(tc.obj)) {
 			t.Errorf("%s, no bound: %v", tc.name, err)
 		}
-		// every step of the count refuses
-		for less := int64(0); less < tc.work; less++ {
-			work := less
-			if _, got, err := s.ReadWithin(ctx, id(tc.obj), 1000, &work); !errors.Is(err, packfile.ErrLimit) || got != nil || work < 0 {
-				t.Fatalf("%s, within %d of %d: %v, %d left", tc.name, less, tc.work, err, work)
+		// Every step of the count refuses: from the bases the reads above left
+		// in the cache, and from the pack, which charges in another place.
+		for _, from := range []struct {
+			name string
+			s    *Store
+		}{{"cached", s}, {"no cache", cold}} {
+			for less := int64(0); less < tc.work; less++ {
+				work := less
+				if _, got, err := from.s.ReadWithin(ctx, id(tc.obj), 1000, &work); !errors.Is(err, packfile.ErrLimit) || got != nil || work < 0 {
+					t.Fatalf("%s, %s, within %d of %d: %v, %d left", tc.name, from.name, less, tc.work, err, work)
+				}
 			}
 		}
 	}
@@ -566,7 +573,7 @@ func TestContextCancelled(t *testing.T) {
 	}
 	pk := (*s.packs.Load())[0]
 	i, _ := pk.idx.lookup(p.ids[5])
-	if _, err := s.walk(ctx, &lease{}, pk, pk.idx.offset(i)); !errors.Is(err, context.Canceled) {
+	if _, err := s.walk(ctx, &lease{}, pk, pk.idx.offset(i), nil); !errors.Is(err, context.Canceled) {
 		t.Errorf("walk: %v", err)
 	}
 	if _, _, err := s.readPacked(ctx, &lease{}, pk, pk.idx.offset(i), 1000, &budget{left: 1 << 20, work: 1 << 20}); !errors.Is(err, context.Canceled) {

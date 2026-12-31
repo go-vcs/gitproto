@@ -43,8 +43,10 @@
 // # Memory
 //
 // Every live pack's idx is held in memory (Limits.MaxIdxBytes each,
-// Limits.MaxIdxTotalBytes together). One call peaks at about three
-// MaxObjectBytes (a base, a delta and a result), per concurrent call.
+// Limits.MaxIdxTotalBytes together), and so are the bases of the delta chains
+// read last (Limits.DeltaCacheBytes, off with Limits.NoDeltaCache). One call
+// peaks at about three MaxObjectBytes (a base, a delta and a result), per
+// concurrent call.
 package odb
 
 import (
@@ -109,6 +111,17 @@ type Limits struct {
 	// that are on disk count: one that gc or repack deleted is dropped at the
 	// next scan.
 	MaxPacks int
+	// DeltaCacheBytes bounds the bases of delta chains the store keeps in
+	// memory between calls, the least recently used dropped first (default 96
+	// MiB, git's core.deltaBaseCacheLimit). It counts their bytes and a fixed
+	// overhead for each, not what the allocator rounds up: the memory in use can
+	// be about a quarter more. A call that finds a base there is charged for the
+	// whole chain, so every limit refuses it as if it had read the pack. It does
+	// not read the pack below that base, so damage done there since goes unseen.
+	DeltaCacheBytes int64
+	// NoDeltaCache turns the delta base cache off: every call reads its chain
+	// down to the base.
+	NoDeltaCache bool
 	// TrustPackIndex turns off the check that a packed object hashes to the id
 	// the idx gave it. By default every packed object Read returns is hashed
 	// (SHA-1DC, as git does) and a mismatch is refused, because an idx written
@@ -134,6 +147,12 @@ func (l Limits) withDefaults() (Limits, error) {
 	if l.MaxObjectBytes < 0 || l.MaxInflateBytes < 0 || l.MaxDeltaWork < 0 || l.MaxDeltaDepth < 0 ||
 		l.MaxIdxBytes < 0 || l.MaxIdxTotalBytes < 0 || l.MaxPacks < 0 {
 		return l, errors.New("odb: negative limit")
+	}
+	if l.DeltaCacheBytes < 0 {
+		return l, errors.New("odb: negative DeltaCacheBytes")
+	}
+	if l.DeltaCacheBytes == 0 {
+		l.DeltaCacheBytes = 96 << 20
 	}
 	if l.MaxObjectBytes == 0 {
 		l.MaxObjectBytes = 64 << 20
@@ -202,6 +221,7 @@ type Store struct {
 	started atomic.Uint64 // scans begun, counted under mu
 	packs   atomic.Pointer[[]*pack]
 	stale   atomic.Bool // a lookup found its object in a pack whose file is gone or replaced
+	bases   *baseCache  // nil with NoDeltaCache; its lock is taken after mu, never before
 
 	mu       sync.Mutex // serializes scans and guards what follows
 	known    map[string]*pack
@@ -311,6 +331,9 @@ func openRoot(ctx context.Context, held *os.Root, name string, lim Limits, extra
 		}
 	}
 	s := &Store{dir: name, root: root, lim: lim, known: map[string]*pack{}, bad: map[string]badPack{}}
+	if !lim.NoDeltaCache {
+		s.bases = newBaseCache(lim.DeltaCacheBytes)
+	}
 	empty := []*pack{}
 	s.packs.Store(&empty)
 	if err := s.rescan(ctx, forceScan); err != nil {
@@ -328,6 +351,7 @@ func (s *Store) Close() error {
 	if s.closed.Swap(true) {
 		return nil
 	}
+	s.bases.close()
 	var first error
 	for _, p := range s.known {
 		if err := p.unref(); err != nil && first == nil {
@@ -582,13 +606,18 @@ func (s *Store) scan(ctx context.Context) error {
 	// let it go, its descriptor and idx with it, once no call reads it. So is
 	// one whose file is gone or is another file now: its idx may still be
 	// listed, and a repack can install a new pack under the same name.
+	var gone []*pack
 	for name, p := range s.known {
 		if !live[name] || !s.packCurrent(p) {
 			delete(s.known, name)
 			s.idxTotal -= p.idxBytes
+			gone = append(gone, p)
 			p.unref()
 			changed = true
 		}
+	}
+	if len(gone) > 0 { // most scans drop no pack, and need not go over the cache
+		s.bases.retire(gone)
 	}
 	for name := range s.bad {
 		if !live[name] {
@@ -931,7 +960,8 @@ func (s *Store) Read(ctx context.Context, id packfile.ID, max int) (packfile.Typ
 // charged, along its chain, the size of every delta, of every result and of the
 // object the chain ends at, and LinkWork for each delta; any other is free. A
 // call that needs more than is left fails with packfile.ErrLimit, and a call that
-// fails, for that or any other reason, keeps what it had charged. The charge is
+// fails, for that or any other reason, keeps what it had charged, which depends
+// on what the delta base cache held; what a call needs does not. The charge is
 // for the chain this call goes through, which a pack installed since the object
 // was located can change. A nil work is no bound but the store's own limits,
 // which apply to each call in every case. Calls must not share work at the same

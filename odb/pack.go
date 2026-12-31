@@ -27,6 +27,8 @@ type pack struct {
 	// last one lets go, so a pack that gc deleted is closed as soon as no call
 	// reads it, and never under a reader.
 	refs atomic.Int64
+
+	retired bool // under baseCache.mu: the store let go of the pack
 }
 
 // acquire takes a reference unless the pack has already been closed.
@@ -194,18 +196,30 @@ type visitKey struct {
 
 // chain is the entries from an object down to its base. The last step is
 // packed base when baseLoose is false; otherwise the base is the loose object
-// baseID (a REF_DELTA whose base lives outside every pack).
+// baseID (a REF_DELTA whose base lives outside every pack). When hit is not nil
+// the steps, none if hit is the object itself, stop above it.
 type chain struct {
 	steps     []step
 	baseLoose bool
 	baseID    packfile.ID
+	hit       *base
 }
 
-// walk follows OFS_DELTA and REF_DELTA entries from (p, off) to the base,
-// reading headers only. It refuses a chain deeper than MaxDeltaDepth, and a
-// base that was already visited (a cycle: possible through REF_DELTA, since an
-// OFS_DELTA base is always strictly earlier in the file).
-func (s *Store) walk(ctx context.Context, l *lease, p *pack, off int64) (chain, error) {
+// depth is how many entries the chain has, those below hit included.
+func (c chain) depth() int {
+	if c.hit != nil {
+		return len(c.steps) + c.hit.depth
+	}
+	return len(c.steps)
+}
+
+// walk follows OFS_DELTA and REF_DELTA entries from (p, off) to the base, or to
+// the first entry bases holds, reading headers only. It refuses a chain deeper
+// than MaxDeltaDepth, and a base that was already visited (a cycle: possible
+// through REF_DELTA, since an OFS_DELTA base is always strictly earlier in the
+// file). What bases holds was reached by a walk that ended, so no cycle goes
+// through it.
+func (s *Store) walk(ctx context.Context, l *lease, p *pack, off int64, bases *baseCache) (chain, error) {
 	var c chain
 	var seen map[visitKey]struct{}
 	for {
@@ -214,6 +228,12 @@ func (s *Store) walk(ctx context.Context, l *lease, p *pack, off int64) (chain, 
 		}
 		if len(c.steps) > s.lim.MaxDeltaDepth {
 			return c, limitf("delta chain deeper than %d", s.lim.MaxDeltaDepth)
+		}
+		if c.hit, _ = bases.find([]step{{p: p, off: off}}); c.hit != nil {
+			if c.depth() > s.lim.MaxDeltaDepth+1 {
+				return c, limitf("delta chain deeper than %d", s.lim.MaxDeltaDepth)
+			}
+			return c, nil
 		}
 		k := visitKey{p, off}
 		if len(c.steps) >= 16 && seen == nil {
@@ -251,6 +271,9 @@ func (s *Store) walk(ctx context.Context, l *lease, p *pack, off int64) (chain, 
 				c.baseLoose, c.baseID = true, h.base
 				return c, nil
 			}
+			if bp != p { // only a chain in one pack is cached
+				bases = nil
+			}
 			p, off = bp, bo
 		default:
 			return c, nil
@@ -277,16 +300,37 @@ func (s *Store) inflateAt(ctx context.Context, st step, bound uint64, b *budget)
 	return readExact(ctx, in.zr, nil, st.h.size)
 }
 
-// readPacked reconstructs the object at (p, off).
+// readPacked reconstructs the object at (p, off), from the nearest base on its
+// chain that the cache holds, and leaves the bases it makes there.
 func (s *Store) readPacked(ctx context.Context, l *lease, p *pack, off int64, max int, b *budget) (packfile.Type, []byte, error) {
-	c, err := s.walk(ctx, l, p, off)
+	c, err := s.walk(ctx, l, p, off, s.bases)
 	if err != nil {
 		return 0, nil, err
 	}
 	deltas := c.steps
 	var t packfile.Type
 	var cur []byte
-	if c.baseLoose {
+	var m made // what cur cost
+	var bases *baseCache
+	if c.onePack() {
+		bases = s.bases
+	}
+	if e := c.hit; e != nil {
+		if c.depth() > 1 {
+			if err := b.takeChain(c); err != nil {
+				return 0, nil, err
+			}
+		}
+		if err := e.charge(b); err != nil {
+			return 0, nil, err
+		}
+		i := len(c.steps) // the place of e in the chain
+		if i == 0 {
+			cur, err = e.object(max)
+			return e.t, cur, err
+		}
+		t, cur, m = e.t, e.data, e.made
+	} else if c.baseLoose {
 		// Charged once the base is there: without it, read starts again.
 		t, cur, err = s.readLooseBase(ctx, c.baseID, b)
 		if err != nil {
@@ -315,6 +359,10 @@ func (s *Store) readPacked(ctx context.Context, l *lease, p *pack, off int64, ma
 		if err != nil {
 			return 0, nil, err
 		}
+		m = made{depth: 1, stored: base.h.size}
+		if len(deltas) > 0 {
+			bases.keep(base, t, cur, m)
+		}
 	}
 	deltaBound := uint64(s.lim.MaxObjectBytes) + uint64(s.lim.MaxObjectBytes)/64 + 32
 	for i := len(deltas) - 1; i >= 0; i-- {
@@ -339,16 +387,23 @@ func (s *Store) readPacked(ctx context.Context, l *lease, p *pack, off int64, ma
 		if err := b.takeShared(uint64(len(cur))); err != nil {
 			return 0, nil, err
 		}
+		m = made{m.depth + 1, m.stored + deltas[i].h.size, m.work + int64(len(cur))}
+		if i > 0 { // the object itself is the caller's to write to
+			bases.keep(deltas[i], t, cur, m)
+		}
 	}
 	return t, cur, nil
 }
 
 // typeOfPacked is the type of the object at (p, off): the type of the base of
-// its chain, found from headers alone.
+// its chain, found from headers alone, or that of a cached base on the way.
 func (s *Store) typeOfPacked(ctx context.Context, l *lease, p *pack, off int64) (packfile.Type, error) {
-	c, err := s.walk(ctx, l, p, off)
+	c, err := s.walk(ctx, l, p, off, s.bases)
 	if err != nil {
 		return 0, err
+	}
+	if c.hit != nil {
+		return c.hit.t, nil
 	}
 	if c.baseLoose {
 		t, _, ok, err := s.readLoose(ctx, c.baseID, 0, nil, true)
