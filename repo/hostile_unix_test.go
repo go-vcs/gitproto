@@ -4,8 +4,10 @@ package repo
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -257,22 +259,69 @@ func TestIsEscapePinned(t *testing.T) {
 	}
 }
 
-func TestSwapBetweenStatAndOpen(t *testing.T) {
-	d := minimal(t)
-	write(t, filepath.Join(d, "config"), "[core]\n")
-	other := filepath.Join(filepath.Dir(d), "other")
-	write(t, other, "[core]\n")
+// swapConfig makes each of the next opens of config find another file than the
+// one just stat'ed, once per content. The replacements all exist beforehand, so
+// that none can be given the inode of the file it replaces.
+func swapConfig(t *testing.T, d string, contents ...string) (opens *int) {
+	t.Helper()
+	next := func(i int) string { return filepath.Join(filepath.Dir(d), fmt.Sprintf("other%d", i)) }
+	for i, c := range contents {
+		write(t, next(i), c)
+	}
 	old := sys.open
-	defer func() { sys.open = old }()
+	t.Cleanup(func() { sys.open = old })
+	opens = new(int)
 	sys.open = func(root *os.Root, name string) (*os.File, error) {
 		if name == "config" {
-			os.Remove(filepath.Join(d, "config"))
-			os.Rename(other, filepath.Join(d, "config"))
+			if *opens < len(contents) {
+				if err := os.Rename(next(*opens), filepath.Join(d, "config")); err != nil {
+					t.Error(err)
+				}
+			}
+			*opens++
 		}
 		return old(root, name)
 	}
-	if err := openIn(t, d, Options{}); !errors.Is(err, ErrNotRepository) {
+	return opens
+}
+
+// A config that is another file at every open is refused.
+func TestSwapBetweenStatAndOpen(t *testing.T) {
+	d := minimal(t)
+	write(t, filepath.Join(d, "config"), "[core]\n")
+	contents := make([]string, swapRetries+1)
+	for i := range contents {
+		contents[i] = "[core]\n"
+	}
+	opens := swapConfig(t, d, contents...)
+	if err := openIn(t, d, Options{}); !errors.Is(err, ErrNotRepository) || !strings.Contains(err.Error(), "changed while it was opened") {
 		t.Fatalf("got %v", err)
+	}
+	if *opens != swapRetries+1 {
+		t.Fatalf("%d opens, want %d", *opens, swapRetries+1)
+	}
+}
+
+// A config replaced once is read again, and it is the new file that is judged.
+func TestSwapOnceBetweenStatAndOpen(t *testing.T) {
+	for _, c := range []struct {
+		name, content string
+		want          error
+	}{
+		{"valid", "[core]\n\tbare = true\n", nil},
+		{"unsupported", "[core]\n\trepositoryformatversion = 99\n", ErrUnsupported},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			d := minimal(t)
+			write(t, filepath.Join(d, "config"), "[core]\n")
+			opens := swapConfig(t, d, c.content)
+			if err := openIn(t, d, Options{}); !errors.Is(err, c.want) {
+				t.Fatalf("got %v, want %v", err, c.want)
+			}
+			if *opens != 2 {
+				t.Fatalf("%d opens, want 2", *opens)
+			}
+		})
 	}
 }
 
