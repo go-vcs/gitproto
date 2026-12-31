@@ -284,10 +284,10 @@ core, every object of the 8.4 MB-pack reference repository read once per
 iteration; the git side is one `cat-file --batch` process that lists the same
 objects itself. Not measured on that repository yet.
 
-### Deep delta chains, and the delta base cache (2026-12-30)
+### Deep delta chains, and the delta base cache (2026-12-31)
 
-`go test -run '^$' -bench ReadDeepChains -count 6 ./odb/`, one iteration a run, one
-core of an AMD EPYC 7702 (linux/amd64). The benchmark makes its repository: 1000
+`go test -run '^$' -bench 'ReadDeepChains|BaseCacheRetire' -benchtime 4x -count 6
+./odb/`, one core of an AMD EPYC 7702 (linux/amd64). The benchmark makes its repository: 1000
 revisions of one 64 KiB file, 3000 objects, repacked with `--window=2` and one
 pack thread so that the chains reach the stated depth. The sides take turns in
 every iteration, and each Go pass opens a new store, so its cache starts empty
@@ -295,13 +295,21 @@ as git's does. Ranges over the six runs, in ms for one pass over all objects:
 
 | deepest chain | odb, no cache | odb | odb, `TrustPackIndex` | git | odb / git |
 |---|---|---|---|---|---|
-| 50  | 1369-1386 | 125-131 | 73-78 | 89-92 | 1.40-1.43 |
-| 250 | 2646-2674 | 121-123 | 73-78 | 94-98 | 1.26-1.29 |
+| 50  | 1380-1393 | 124-127 | 72-83 | 89-90 | 1.38-1.41 |
+| 250 | 2698-2717 | 118-121 | 77-82 | 97-99 | 1.20-1.24 |
 
-- The cache makes the pass about 11 times faster at depth 50 and 22 times at 250.
+- The cache makes the pass about 11 times faster at depth 50 and 22 to 23 times
+  at 250.
+- The spread between sessions is wider than these ranges. Another session that day,
+  on an earlier commit of the same change, gave 132-159 ms (1.28 to 1.55 times git)
+  at depth 50 and 146-149 ms (1.31 to 1.39 times git) at depth 250. The cause is
+  not known.
 - A read stops at the first base the cache holds, so with the cache the pass takes
   no longer at depth 250 than at 50.
 - odb is still slower than git, which is an open defect. The check that each
-  object hashes to its id takes about 49 to 56 ms (depth 50) and 44 to 48 ms
+  object hashes to its id takes about 41 to 51 ms (depth 50) and 37 to 42 ms
   (depth 250). With `TrustPackIndex`, which turns it off, odb takes less time than
   git.
+- When packs are deleted, one pass over the cache drops all their bases. With
+  100000 cached bases that takes 1 to 4 ms, whether 1, 100 or 1000 packs go
+  (`BenchmarkBaseCacheRetire`).
