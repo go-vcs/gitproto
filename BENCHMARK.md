@@ -314,5 +314,8 @@ as git's does. Ranges over the six runs, in ms for one pass over all objects:
 - When packs are deleted, one pass over the cache drops all their bases. With
   100000 cached bases that takes 1 to 4 ms, whether 1, 100 or 1000 packs go
   (`BenchmarkBaseCacheRetire`). The time grows with the number of bases the
-  deleted packs own: 370000 of them, all in one deleted pack, took 58 ms in a
-  single pass.
+  deleted packs own.
+- The reviewer of the change timed a synthetic worst case once, on another machine
+  (a Mac, load not recorded): 370000 tiny bases, all owned by one of 1000 deleted
+  packs. The whole lookup miss that followed took 58 ms. Do not compare it with the
+  1 to 4 ms above, which time only the pass over the cache, on the EPYC.
