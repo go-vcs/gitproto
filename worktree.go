@@ -304,6 +304,10 @@ func checkWorktree(ctx context.Context, r *repo.Repository, opt WorktreeOptions,
 	if err := chargeIdx(); err != nil {
 		return nil, err
 	}
+	// The store is not read again. It is closed here and not on return because
+	// compare checks the submodules, each with a store of its own: the pack
+	// indexes and delta bases of every level would be held at once.
+	store.Close()
 	have, err := readIndex(ctx, r, opt)
 	if err != nil {
 		return nil, err
