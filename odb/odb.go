@@ -210,6 +210,9 @@ var maxPackDirEntries = 1 << 16
 // listed is a test seam, called at each listing of objects/pack.
 var listed = func() {}
 
+// openProbe is a test seam: a test makes the probe fail to open.
+var openProbe = newDirProbe
+
 // Store is an object store over one objects directory. It is safe for
 // concurrent use.
 type Store struct {
@@ -331,7 +334,7 @@ func openRoot(ctx context.Context, held *os.Root, name string, lim Limits, extra
 			return nil, err
 		}
 	}
-	probe, err := newDirProbe(root)
+	probe, err := openProbe(root)
 	if err != nil {
 		root.Close()
 		return nil, err
