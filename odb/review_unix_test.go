@@ -372,13 +372,20 @@ func TestListedPackAwayAtItsLstatKeepsNoSignature(t *testing.T) {
 				}
 				return prev(root, name)
 			})
+			// A scan that skipped a pack is followed by another: look at the first.
+			scans, got, during := 0, 0, 0
+			hook(t, &afterRescan, func() {
+				if scans++; scans == 1 {
+					got, during = len(s.packs.Load().list), len(steps)
+				}
+			})
 			if _, _, err := s.Read(context.Background(), packfile.ID{0xe5}, 10); !errors.Is(err, packfile.ErrNotFound) {
 				t.Errorf("a miss while the pack was away: %v, want ErrNotFound", err)
 			}
-			if len(steps) != 2 {
-				t.Fatalf("steps %v, want away and back within one scan", steps)
+			if during != 2 {
+				t.Fatalf("steps %v, %d of them in the first scan, want away and back within it", steps, during)
 			}
-			if got := len(*s.packs.Load()); got != 2 {
+			if got != 2 {
 				t.Fatalf("the scan loaded %d packs, want 2: it did not skip the one that was away", got)
 			}
 			if _, err := readBlob(t, s, ids[bases[1]], 1<<10); err != nil {
@@ -430,13 +437,20 @@ func TestListedPackBackBeforeItsIdxIsLookedAtKeepsNoSignature(t *testing.T) {
 		}
 		setTime()
 	}
+	// A scan that skipped a pack is followed by another: look at the first.
+	scans, got, during := 0, 0, 0
+	hook(t, &afterRescan, func() {
+		if scans++; scans == 1 {
+			got, during = len(s.packs.Load().list), len(steps)
+		}
+	})
 	if _, _, err := s.Read(context.Background(), packfile.ID{0xe7}, 10); !errors.Is(err, packfile.ErrNotFound) {
 		t.Errorf("a miss while the pack was away: %v, want ErrNotFound", err)
 	}
-	if len(steps) != 2 {
-		t.Fatalf("steps %v, want away and back within one scan", steps)
+	if during != 2 {
+		t.Fatalf("steps %v, %d of them in the first scan, want away and back within it", steps, during)
 	}
-	if got := len(*s.packs.Load()); got != 1 {
+	if got != 1 {
 		t.Fatalf("the scan loaded %d packs, want 1: it did not skip the one that was away", got)
 	}
 	if _, err := readBlob(t, s, ids[bases[1]], 1<<10); err != nil {
@@ -496,8 +510,8 @@ func TestListedPackWithoutSearchPermissionIsAnError(t *testing.T) {
 	})
 	// One scan, not a Read: a Read scans again, and that listing can fail too.
 	err := s.scan(context.Background())
-	if reads != 1 || len(*s.packs.Load()) != 1 {
-		t.Fatalf("%d indexes read, %d packs loaded, want the first pack alone", reads, len(*s.packs.Load()))
+	if reads != 1 || len(s.packs.Load().list) != 1 {
+		t.Fatalf("%d indexes read, %d packs loaded, want the first pack alone", reads, len(s.packs.Load().list))
 	}
 	if !errors.Is(err, fs.ErrPermission) {
 		t.Errorf("a listed pack whose Lstat is denied: %v, want the permission error", err)

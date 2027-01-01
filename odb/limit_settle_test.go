@@ -146,7 +146,7 @@ func TestRoomGivenBackBringsTheListingBack(t *testing.T) {
 	dir := newObjects(t)
 	a.install(t, dir)
 	s := mustOpen(t, dir, Limits{MaxIdxTotalBytes: 2 * one})
-	p := (*s.packs.Load())[0]
+	p := s.packs.Load().list[0]
 	turn, err := s.takeRevTurn(p)
 	if err != nil || turn.charged == 0 {
 		t.Fatalf("turn: %+v %v", turn, err)

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/bits"
 	"net"
 	"runtime"
 	"strings"
@@ -158,27 +159,28 @@ func TestParseTimeIsThatOfASort(t *testing.T) {
 		}
 		return pktCommands(refs)
 	}
-	parse := func(in []byte) time.Duration {
-		start := time.Now()
+	// The comparisons, not the time: on a loaded CI runner four times the refs
+	// took 17.5 times the time with this sort, and an insertion sort takes 16.9
+	// times on a quiet machine, so no bound on the time tells them apart.
+	var compared int
+	old := sortIndex
+	t.Cleanup(func() { sortIndex = old })
+	sortIndex = func(idx []int32, order func(a, b int32) int) {
+		old(idx, func(a, b int32) int { compared++; return order(a, b) })
+	}
+	for _, n := range []int{2250, 9000} {
+		in := request(n)
+		compared = 0
 		if _, err := Parse(pktline.NewReader(bytes.NewReader(in)), Limits{MaxRefNameBytes: 1024, MaxRequestBytes: int64(len(in)) + 1}); err != nil {
 			t.Fatal(err)
 		}
-		return time.Since(start)
-	}
-	// The growth, not the time: a fixed number of seconds measures the machine
-	// (the race detector on a CI runner took 3.06 s). Four times the refs cost
-	// Parse 4.0 to 4.3 times the time, with and without the race detector, and
-	// 16.9 times with an insertion sort in place of the sort. The least of
-	// several interleaved rounds drops what other processes add.
-	const few, many, bound = 2250, 4 * 2250, 10
-	inFew, inMany := request(few), request(many)
-	tFew, tMany := parse(inFew), parse(inMany)
-	for range 2 {
-		tFew, tMany = min(tFew, parse(inFew)), min(tMany, parse(inMany))
-	}
-	t.Logf("%d refs: %v, %d refs: %v, ratio %.1f", few, tFew, many, tMany, float64(tMany)/float64(tFew))
-	if tMany > bound*tFew {
-		t.Fatalf("%v for %d refs, %v for %d: more than %d times", tMany, many, tFew, few, bound)
+		// Twice n*log2(n); an insertion sort needs about n*n/4. Under n-1 the
+		// names were not sorted through sortIndex, and nothing was measured.
+		bound := 2 * n * bits.Len(uint(n))
+		t.Logf("%d refs: %d comparisons (bound %d)", n, compared, bound)
+		if compared < n-1 || compared > bound {
+			t.Errorf("%d comparisons for %d refs, want %d to %d", compared, n, n-1, bound)
+		}
 	}
 }
 

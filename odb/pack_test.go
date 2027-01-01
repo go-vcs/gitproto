@@ -571,7 +571,7 @@ func TestContextCancelled(t *testing.T) {
 			t.Errorf("Type: %v", err)
 		}
 	}
-	pk := (*s.packs.Load())[0]
+	pk := s.packs.Load().list[0]
 	i, _ := pk.idx.lookup(p.ids[5])
 	if _, err := s.walk(ctx, &lease{}, pk, pk.idx.offset(i), nil); !errors.Is(err, context.Canceled) {
 		t.Errorf("walk: %v", err)
