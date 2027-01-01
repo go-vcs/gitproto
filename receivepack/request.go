@@ -443,6 +443,10 @@ func below(name, dir string) bool {
 	return len(name) > len(dir) && name[len(dir)] == '/' && strings.HasPrefix(name, dir)
 }
 
+// sortIndex is the sort of checkConflicts, behind a variable so that a test can
+// count its comparisons: their number does not depend on the machine's load.
+var sortIndex = slices.SortFunc[[]int32, int32]
+
 // checkConflicts refuses two commands for the same ref and two commands whose
 // refs are a file and a directory ("refs/heads/a" and "refs/heads/a/b"). It
 // sorts an index of the commands (4 bytes each, charged with the command) and
@@ -453,7 +457,7 @@ func checkConflicts(cmds []Command, deadline time.Time) error {
 	for i := range idx {
 		idx[i] = int32(i)
 	}
-	slices.SortFunc(idx, func(a, b int32) int { return cmpRef(cmds[a].Ref, cmds[b].Ref) })
+	sortIndex(idx, func(a, b int32) int { return cmpRef(cmds[a].Ref, cmds[b].Ref) })
 	if overdue(deadline) {
 		return errRequestTime
 	}
