@@ -52,7 +52,7 @@ func TestWalkEndsAtTheBase(t *testing.T) {
 	p, _ := chainPack(3)
 	p.install(t, dir)
 	s := mustOpen(t, dir, Limits{})
-	pk := (*s.packs.Load())[0]
+	pk := s.packs.Load().list[0]
 	for from := 0; from <= 3; from++ {
 		c, err := s.walk(context.Background(), &lease{}, pk, p.offs[from], nil)
 		if err != nil {

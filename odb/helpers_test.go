@@ -216,7 +216,13 @@ func installRaw(t testing.TB, objects string, pk, ix []byte) {
 	if err := os.WriteFile(name+".pack", pk, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(name+".idx", ix, 0o644); err != nil {
+	// Renamed into place, as git does: a store that scans meanwhile never sees
+	// an idx that is not whole.
+	tmp := filepath.Join(dir, "tmp_idx_"+itoa(packSeq))
+	if err := os.WriteFile(tmp, ix, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmp, name+".idx"); err != nil {
 		t.Fatal(err)
 	}
 }

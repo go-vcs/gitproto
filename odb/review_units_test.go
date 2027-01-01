@@ -138,13 +138,13 @@ func TestRescanSharing(t *testing.T) {
 	if err := s.rescan(context.Background(), s.started.Load()-1); err != nil {
 		t.Fatal(err)
 	}
-	if n := len(*s.packs.Load()); n != 0 {
+	if n := len(s.packs.Load().list); n != 0 {
 		t.Fatalf("a shared scan listed the directory: %d packs", n)
 	}
 	if err := s.rescan(context.Background(), s.started.Load()); err != nil {
 		t.Fatal(err)
 	}
-	if n := len(*s.packs.Load()); n != 1 {
+	if n := len(s.packs.Load().list); n != 1 {
 		t.Fatalf("a scan after the miss found %d packs, want 1", n)
 	}
 	s.Close()

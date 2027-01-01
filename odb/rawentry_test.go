@@ -353,7 +353,7 @@ func TestRevIndexEqualsGitRev(t *testing.T) {
 		t.Fatalf("git wrote %d .rev files", len(revs))
 	}
 	s := mustOpen(t, objDir(repo), Limits{})
-	p := (*s.packs.Load())[0]
+	p := s.packs.Load().list[0]
 	want := readRevTable(t, revs[0], p.idx.n)
 	built, err := buildRev(p.idx)
 	must(t, err)
@@ -368,7 +368,7 @@ func TestRevIndexEqualsGitRev(t *testing.T) {
 	// and without a .rev, a store derives the same order
 	must(t, os.Remove(revs[0]))
 	s2 := mustOpen(t, objDir(repo), Limits{})
-	r, err := s2.revIndex(context.Background(), (*s2.packs.Load())[0])
+	r, err := s2.revIndex(context.Background(), s2.packs.Load().list[0])
 	if err != nil || !equalU32(r.order, want) {
 		t.Fatalf("revIndex without .rev: %v", err)
 	}
@@ -401,7 +401,7 @@ func TestRevFileRefusals(t *testing.T) {
 	dir, ids, _ := handPack(t)
 	name := lastPack + ".rev"
 	probe := mustOpen(t, dir, Limits{})
-	p := (*probe.packs.Load())[0]
+	p := probe.packs.Load().list[0]
 	good, err := buildRev(p.idx)
 	must(t, err)
 	sum := p.idx.packSum

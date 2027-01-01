@@ -59,7 +59,7 @@ func TestPrunedPackIsNotAnAnswer(t *testing.T) {
 					t.Fatalf("Read(%s) answered from a pack that is gone", o.id)
 				}
 			}
-			if n := len(*s.packs.Load()); n != 0 {
+			if n := len(s.packs.Load().list); n != 0 {
 				t.Fatalf("%d packs still listed", n)
 			}
 		})
@@ -77,7 +77,7 @@ func TestPackReplacedUnderTheSameName(t *testing.T) {
 	s := mustOpen(t, objDir(repo), Limits{})
 	compareAll(t, s, objs)
 	pack, _ := onlyPackOf(t, repo)
-	old := (*s.packs.Load())[0]
+	old := s.packs.Load().list[0]
 
 	data, err := os.ReadFile(pack)
 	must(t, err)
@@ -86,7 +86,7 @@ func TestPackReplacedUnderTheSameName(t *testing.T) {
 	must(t, os.Rename(tmp, pack))
 
 	must(t, s.rescan(context.Background(), forceScan))
-	ps := *s.packs.Load()
+	ps := s.packs.Load().list
 	if len(ps) != 1 || ps[0] == old {
 		t.Fatalf("the replaced pack was not loaded again (%d packs, same pack %v)", len(ps), len(ps) == 1 && ps[0] == old)
 	}

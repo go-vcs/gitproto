@@ -40,7 +40,7 @@ func TestOpenContextStopsTheLoad(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	if n := len(*s.packs.Load()); n != 1 {
+	if n := len(s.packs.Load().list); n != 1 {
 		t.Fatalf("%d packs", n)
 	}
 }
@@ -60,7 +60,7 @@ func TestStoppedScanLeavesAConsistentStore(t *testing.T) {
 		ctx.left.Store(int64(n))
 		err := s.rescan(ctx, forceScan)
 		s.mu.Lock()
-		held, listed := len(s.known), len(*s.packs.Load())
+		held, listed := len(s.known), len(s.packs.Load().list)
 		s.mu.Unlock()
 		if held != listed {
 			t.Fatalf("n=%d: %d packs known, %d published (err %v)", n, held, listed, err)
@@ -75,7 +75,7 @@ func TestStoppedScanLeavesAConsistentStore(t *testing.T) {
 		if err := s.rescan(context.Background(), s.started.Load()-1); err != nil {
 			t.Fatalf("n=%d: %v", n, err)
 		}
-		if got := len(*s.packs.Load()); got != 2 {
+		if got := len(s.packs.Load().list); got != 2 {
 			t.Fatalf("n=%d: %d packs after the full scan, want 2", n, got)
 		}
 		s.Close()

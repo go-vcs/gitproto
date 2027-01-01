@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"sync/atomic"
+	"time"
 
 	"github.com/go-vcs/gitproto/packfile"
 )
@@ -54,7 +55,16 @@ func (p *pack) unref() error {
 
 // lease is the packs one call holds open. A call takes a pack through
 // findPacked and releases them all when it returns.
-type lease struct{ held []*pack }
+type lease struct {
+	held []*pack
+	// gone: a pack that lists the object looked up, or a delta base of it, was
+	// deleted or replaced, or the set of packs searched was partial. A repack put
+	// the object in another pack first, so the lookup has not shown that it is
+	// absent.
+	gone bool
+	// again is packSet.again of the partial set that was searched.
+	again time.Time
+}
 
 func (l *lease) take(p *pack) bool {
 	for _, h := range l.held {

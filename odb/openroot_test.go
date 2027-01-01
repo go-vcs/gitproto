@@ -34,7 +34,7 @@ func TestOpenRootEquivalentToOpen(t *testing.T) {
 		byRoot, _ := mustOpenRoot(t, objDir(repo), Limits{})
 		compareAll(t, byPath, objs)
 		compareAll(t, byRoot, objs)
-		if a, b := len(*byPath.packs.Load()), len(*byRoot.packs.Load()); a != b {
+		if a, b := len(byPath.packs.Load().list), len(byRoot.packs.Load().list); a != b {
 			t.Fatalf("Open holds %d packs, OpenRoot %d", a, b)
 		}
 		absent := packfile.ID{0xde, 0xad}
