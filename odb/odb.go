@@ -657,9 +657,6 @@ func (s *Store) scan(ctx context.Context) error {
 			} else {
 				skipped, err = s.packsMoved(ctx, dfi, settled, names)
 			}
-			if skipped {
-				sig = dirSig{}
-			}
 		}
 	}
 	s.sig = dirSig{}
@@ -802,9 +799,7 @@ func (s *Store) scan(ctx context.Context) error {
 	// listing, and the pack that replaces it is then not in names. Asked once, not for
 	// each: it can cost a listing.
 	if lone && !skipped && stopped == nil {
-		if skipped, stopped = s.packsMoved(ctx, dfi, settled, names); skipped {
-			sig = dirSig{}
-		}
+		skipped, stopped = s.packsMoved(ctx, dfi, settled, names)
 	}
 	// A scan that was stopped or failed says so to its own caller. Partial says it to
 	// the others, whose own scan was good and whose lookup reads this set.
@@ -824,8 +819,10 @@ func (s *Store) scan(ctx context.Context) error {
 	// A directory removed while its packs were opened made each of them look not
 	// there yet, and they were skipped without an error: that says nothing of a
 	// directory that shows this stat again. A failed Stat gives no FileInfo, which
-	// is no match either.
-	if now, _ := s.root.Stat("pack"); !sameStat(dfi, now) {
+	// is no match either. Nor is a signature kept by a scan that saw packs move: the
+	// directory can have its old time back by now.
+	beforeKeep()
+	if now, _ := s.root.Stat("pack"); skipped || !sameStat(dfi, now) {
 		sig = dirSig{}
 	}
 	// A remembered bad pack or a limit does not keep the directory from
@@ -997,6 +994,10 @@ var afterMiss = func() {}
 // afterNoPack is a test seam, called when a scan found no pack file for a listed
 // idx, before it looks at that idx.
 var afterNoPack = func() {}
+
+// beforeKeep is a test seam, called before a scan looks at objects/pack for the last
+// time, to decide whether its signature is kept.
+var beforeKeep = func() {}
 
 // missRescan rescans after a lookup missed (or found a REF_DELTA base in
 // neither a pack nor a loose file): a pack installed since the last scan, by a

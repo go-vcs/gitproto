@@ -265,6 +265,75 @@ func TestLookupSurvivesAListedPackDeletedFirst(t *testing.T) {
 	}
 }
 
+// A scan saw a pack move, and the directory has its old time back before the scan ends.
+// Its stat is then that of a settled directory, but the listing is not what it holds.
+func TestScanThatSawAMoveKeepsNoSignature(t *testing.T) {
+	for _, l := range lookups {
+		t.Run(l.name, func(t *testing.T) {
+			dir := newObjects(t)
+			s := mustOpen(t, dir, Limits{})
+			p, id := blobPack("installed after the listing")
+			p.install(t, dir)
+			if err := os.Remove(lastPack + ".pack"); err != nil { // the lone idx
+				t.Fatal(err)
+			}
+			p.install(t, dir)
+			repl := lastPack
+			exts := []string{".pack", ".idx"}
+			for _, ext := range exts {
+				if err := os.Rename(repl+ext, repl+ext+".away"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			age(t, dir)
+			old := packStat(t, dir)
+			moved := false
+			hook(t, &afterNoPack, func() {
+				if moved {
+					return
+				}
+				moved = true
+				for _, ext := range exts {
+					if err := os.Rename(repl+ext+".away", repl+ext); err != nil {
+						t.Fatal(err)
+					}
+				}
+			})
+			hook(t, &beforeKeep, func() {
+				stamp(t, dir, old.ModTime())
+				if !sameStat(old, packStat(t, dir)) {
+					t.Skip("this file system shows the move in the stat")
+				}
+			})
+			if ok, err := l.call(s, context.Background(), id); !ok || err != nil {
+				t.Fatalf("found %v, %v", ok, err)
+			}
+			if !moved {
+				t.Fatal("the scan saw no lone idx")
+			}
+		})
+	}
+}
+
+// objects/pack that cannot be opened for the second listing has moved, and nothing is
+// read from it.
+func TestPackDirectoryGoneBeforeTheSecondListing(t *testing.T) {
+	dir := newObjects(t)
+	s := mustOpen(t, dir, Limits{})
+	pack := filepath.Join(dir, "pack")
+	if err := os.RemoveAll(pack); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(pack, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	n := hookReadDir(t, func(int) bool { return false })
+	moved, err := s.packsMoved(context.Background(), packStat(t, dir), false, nil)
+	if !moved || err != nil || *n != 0 {
+		t.Fatalf("moved %v, %v, after %d reads, want true, nil, 0", moved, err, *n)
+	}
+}
+
 // Many lone idx files cost one more listing of a recent directory, not one each.
 func TestLoneIdxFilesCostOneListing(t *testing.T) {
 	dir := newObjects(t)
