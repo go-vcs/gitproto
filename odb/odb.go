@@ -221,6 +221,7 @@ type Store struct {
 	started atomic.Uint64 // scans begun, counted under mu
 	packs   atomic.Pointer[[]*pack]
 	stale   atomic.Bool // a lookup found its object in a pack whose file is gone or replaced
+	skipped atomic.Bool // the last scan listed a pack that moved before it was loaded
 	bases   *baseCache  // nil with NoDeltaCache; its lock is taken after mu, never before
 
 	mu       sync.Mutex // serializes scans and guards what follows
@@ -578,6 +579,7 @@ func (s *Store) scan(ctx context.Context) error {
 		// later mtime at the next scan, never as a missed one.
 		listedAt := time.Now()
 		names, err = s.listPacks(ctx, d)
+		afterList()
 		// A directory removed while it is listed reads as "not exist" on Linux
 		// and as an empty one on macOS. Neither says what a directory with this
 		// stat holds, so the signature needs a listing that ended or reached a
@@ -629,6 +631,10 @@ func (s *Store) scan(ctx context.Context) error {
 	}
 	sort.Strings(names)
 	var first, stopped error
+	// skipped: a listed pack moved or went away before it was loaded. What a repack
+	// put in its place may be missing from the listing, so a lookup that misses
+	// after this scan says nothing yet.
+	skipped := false
 	onlyBad := true // every error so far is a remembered bad pack, unchanged, or a limit
 	note := func(err error) {
 		if first == nil {
@@ -660,11 +666,13 @@ func (s *Store) scan(ctx context.Context) error {
 			// with the directory's stat as it was.
 			if _, err := s.root.Lstat("pack/" + name + ".idx"); err != nil {
 				sig = dirSig{}
+				skipped = true
 			}
 			// They can be back already, between the two calls above: the idx is
 			// there, and so is the pack. Only a pack still absent makes a lone idx.
 			if _, err := s.root.Lstat("pack/" + name + ".pack"); !errors.Is(err, fs.ErrNotExist) {
 				sig = dirSig{}
+				skipped = true
 			}
 			continue
 		}
@@ -674,6 +682,7 @@ func (s *Store) scan(ctx context.Context) error {
 				note(err)
 			}
 			sig = dirSig{} // listed a moment ago and gone: something moved, as above
+			skipped = true
 			continue
 		}
 		if b, ok := s.bad[name]; ok && sameStat(b.pack, pi) && sameStat(b.idx, ii) {
@@ -691,6 +700,7 @@ func (s *Store) scan(ctx context.Context) error {
 			sig.held = s.idxTotal // only grows during a scan, so the last refusal covers the earlier ones
 			continue
 		}
+		beforeLoad()
 		p, err := s.openPack(name)
 		if err != nil {
 			if errors.Is(err, fs.ErrNotExist) {
@@ -698,6 +708,7 @@ func (s *Store) scan(ctx context.Context) error {
 				// directory renamed away and back shows the same stat again:
 				// only this says that the pack was skipped unread.
 				sig = dirSig{}
+				skipped = true
 				continue
 			}
 			if errors.Is(err, packfile.ErrCorrupt) || errors.Is(err, packfile.ErrLimit) || errors.Is(err, ErrUnsupported) {
@@ -725,6 +736,9 @@ func (s *Store) scan(ctx context.Context) error {
 		sort.Slice(next, func(i, j int) bool { return next[i].name < next[j].name })
 		s.packs.Store(&next)
 	}
+	// After the packs are published: who reads false here sees what a listing that
+	// missed nothing found.
+	s.skipped.Store(skipped)
 	if stopped != nil {
 		return stopped
 	}
@@ -870,10 +884,27 @@ func (s *Store) findPacked(l *lease, id packfile.ID) (*pack, int64, bool) {
 		if i, ok := p.idx.lookup(id); ok && s.packCurrent(p) && l.take(p) {
 			return p, p.idx.offset(i), true
 		} else if ok {
+			l.gone = true
 			s.stale.Store(true) // or a scan has just dropped p: then one listing too many
 		}
 	}
 	return nil, 0, false
+}
+
+// afterList and beforeLoad are test seams: a scan calls the first once it has
+// listed objects/pack, the second between its look at a pack's two files and their
+// opening.
+var afterList, beforeLoad = func() {}, func() {}
+
+// maxMoves is how many more times a lookup lists objects/pack because a pack was
+// deleted under it. Each time takes another gc or repack that ends between a scan
+// and the lookup after it.
+const maxMoves = 16
+
+// moving is the answer when maxMoves was not enough. The object may well exist, so
+// it is not packfile.ErrNotFound.
+func moving(id packfile.ID) error {
+	return fmt.Errorf("odb: objects/pack kept changing while %s was looked up", id)
 }
 
 // afterMiss is a test seam, called between a lookup that missed and the scan.
@@ -891,8 +922,13 @@ func (s *Store) missRescan(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return s.rescan(ctx, s.started.Load())
+	err := s.rescan(ctx, s.started.Load())
+	afterRescan()
+	return err
 }
+
+// afterRescan is a test seam, called between that scan and the lookup after it.
+var afterRescan = func() {}
 
 // checkAbsent is asked once the last lookup has missed, before the object is
 // declared absent. An alternate added since Open may hold it, so the store
@@ -937,10 +973,19 @@ func (s *Store) typeOf(ctx context.Context, id packfile.ID) (packfile.Type, bool
 	if ok || !retry(err) {
 		return t, ok, err
 	}
-	if err := s.missRescan(ctx); err != nil {
-		return 0, false, err
+	for n := 0; ; n++ {
+		if err := s.missRescan(ctx); err != nil {
+			return 0, false, err
+		}
+		l.gone = s.skipped.Load()
+		t, ok, err = s.lookupType(ctx, l, id)
+		if ok || !l.gone || !retry(err) {
+			break
+		}
+		if n == maxMoves {
+			return 0, false, moving(id)
+		}
 	}
-	t, ok, err = s.lookupType(ctx, l, id)
 	if err != nil || ok {
 		return t, ok, err
 	}
@@ -1000,10 +1045,19 @@ func (s *Store) read(ctx context.Context, id packfile.ID, max int, work *int64) 
 	if ok || !retry(err) {
 		return t, d, err
 	}
-	if err := s.missRescan(ctx); err != nil {
-		return 0, nil, err
+	for n := 0; ; n++ {
+		if err := s.missRescan(ctx); err != nil {
+			return 0, nil, err
+		}
+		l.gone = s.skipped.Load()
+		t, d, ok, err = s.lookupRead(ctx, l, id, max, work)
+		if ok || !l.gone || !retry(err) {
+			break
+		}
+		if n == maxMoves {
+			return 0, nil, moving(id)
+		}
 	}
-	t, d, ok, err = s.lookupRead(ctx, l, id, max, work)
 	if err != nil || ok {
 		return t, d, err
 	}

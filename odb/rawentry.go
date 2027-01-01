@@ -189,14 +189,25 @@ func (s *Store) locate(ctx context.Context, id packfile.ID) (*Entry, error) {
 	if s.closed.Load() {
 		return nil, ErrClosed
 	}
-	e, ok, err := s.lookupLocate(ctx, id)
+	l := &lease{}
+	defer l.release()
+	e, ok, err := s.lookupLocate(ctx, l, id)
 	if ok || !retry(err) {
 		return e, err
 	}
-	if err := s.missRescan(ctx); err != nil {
-		return nil, err
+	for n := 0; ; n++ {
+		if err := s.missRescan(ctx); err != nil {
+			return nil, err
+		}
+		l.gone = s.skipped.Load()
+		e, ok, err = s.lookupLocate(ctx, l, id)
+		if ok || !l.gone || !retry(err) {
+			break
+		}
+		if n == maxMoves {
+			return nil, moving(id)
+		}
 	}
-	e, ok, err = s.lookupLocate(ctx, id)
 	if err != nil || ok {
 		return e, err
 	}
@@ -206,12 +217,10 @@ func (s *Store) locate(ctx context.Context, id packfile.ID) (*Entry, error) {
 	return nil, wrapf(packfile.ErrNotFound, "%s", id)
 }
 
-func (s *Store) lookupLocate(ctx context.Context, id packfile.ID) (*Entry, bool, error) {
+func (s *Store) lookupLocate(ctx context.Context, l *lease, id packfile.ID) (*Entry, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, false, err
 	}
-	l := &lease{}
-	defer l.release()
 	if p, off, ok := s.findPacked(l, id); ok {
 		e, err := s.packedEntry(ctx, p, off, id)
 		return e, err == nil, err

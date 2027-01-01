@@ -54,7 +54,13 @@ func (p *pack) unref() error {
 
 // lease is the packs one call holds open. A call takes a pack through
 // findPacked and releases them all when it returns.
-type lease struct{ held []*pack }
+type lease struct {
+	held []*pack
+	// gone: a pack that lists the object looked up, or a delta base of it, was
+	// deleted or replaced. A repack put the object in another pack first, so the
+	// lookup has not shown that it is absent.
+	gone bool
+}
 
 func (l *lease) take(p *pack) bool {
 	for _, h := range l.held {
