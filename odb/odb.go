@@ -32,9 +32,11 @@
 // pack, an idx, an alternates file or a loose object is refused (a FIFO would
 // block forever), without waiting on it. A symlinked directory below the
 // objects directory (objects/xx, objects/pack) is followed only while it
-// stays inside the objects directory (os.Root), and refused when it leaves it.
-// The repository config, which is outside the objects directory, is read after
-// following a symlink, but only if it is a regular file.
+// stays inside the objects directory (os.Root), and refused when it leaves it:
+// nothing is opened or read through it. On unix a pack the store opened before
+// objects/pack became such a link stays in use while the link leads to that
+// same file. The repository config, which is outside the objects directory, is
+// read after following a symlink, but only if it is a regular file.
 //
 // Errors carry file-system paths, the content of objects/info/alternates and a
 // few bytes of a corrupt object header: they are for the operator's log, and
@@ -217,12 +219,16 @@ var maxPackDirEntries = 1 << 16
 // listed is a test seam, called at each listing of objects/pack.
 var listed = func() {}
 
+// openProbe is a test seam: a test makes the probe fail to open.
+var openProbe = newDirProbe
+
 // Store is an object store over one objects directory. It is safe for
 // concurrent use.
 type Store struct {
-	dir  string
-	root *os.Root
-	lim  Limits
+	dir   string
+	root  *os.Root
+	probe *dirProbe // on root's directory, for packCurrent
+	lim   Limits
 
 	closed  atomic.Bool
 	started atomic.Uint64 // scans begun, counted under mu
@@ -351,7 +357,12 @@ func openRoot(ctx context.Context, held *os.Root, name string, lim Limits, extra
 			return nil, err
 		}
 	}
-	s := &Store{dir: name, root: root, lim: lim, known: map[string]*pack{}, bad: map[string]badPack{}}
+	probe, err := openProbe(root)
+	if err != nil {
+		root.Close()
+		return nil, err
+	}
+	s := &Store{dir: name, root: root, probe: probe, lim: lim, known: map[string]*pack{}, bad: map[string]badPack{}}
 	if !lim.NoDeltaCache {
 		s.bases = newBaseCache(lim.DeltaCacheBytes)
 	}
@@ -380,6 +391,9 @@ func (s *Store) Close() error {
 	}
 	s.known, s.bad, s.idxTotal, s.sig = map[string]*pack{}, map[string]badPack{}, 0, dirSig{}
 	s.packs.Store(&packSet{})
+	if err := s.probe.close(); err != nil && first == nil {
+		first = err
+	}
 	if err := s.root.Close(); err != nil && first == nil {
 		first = err
 	}
@@ -936,8 +950,7 @@ func (s *Store) openPack(name string) (*pack, error) {
 // The open descriptor keeps a deleted file readable, so without this a store
 // that outlives a gc keeps answering from a pack the repository no longer has.
 func (s *Store) packCurrent(p *pack) bool {
-	fi, err := s.root.Lstat("pack/" + p.name + ".pack")
-	return err == nil && os.SameFile(fi, p.fi)
+	return s.probe.same("pack/"+p.name+".pack", p.fi)
 }
 
 // findPacked finds id in the packs and takes a reference on the pack that
@@ -949,7 +962,7 @@ func (s *Store) packCurrent(p *pack) bool {
 // supplying that answer, as it may have been deleted since the index was
 // loaded!". Its is_pack_valid takes an already open pack as valid (pack_fd !=
 // -1), which suits a process that lives for one request; this store lives as
-// long as the repository, so it stats on every hit (one lstat).
+// long as the repository, so it stats on every hit (see dirProbe).
 //
 // Such a pack also marks the store stale, so that the rescan lists a directory
 // that looks unchanged. Only the ids the old idx lists can do that: a pack of the
