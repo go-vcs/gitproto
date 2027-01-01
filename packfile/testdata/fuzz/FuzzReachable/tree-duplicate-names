@@ -1,0 +1,3 @@
+go test fuzz v1
+[]byte("\x03\x01\x02\x03")
+[]byte("100644 a\x00aaaaaaaaaaaaaaaaaaaa40000 a\x00aaaaaaaaaaaaaaaaaaaa")

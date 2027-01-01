@@ -11,8 +11,8 @@ import (
 )
 
 // ErrConfigRefused is matched (errors.Is) by every refusal of checkConfig: the
-// repository's configuration could make git run a program, so no git process
-// is started for it.
+// repository's configuration could make git run a program, or it names an object
+// format other than sha1, so no git process is started for it.
 var ErrConfigRefused = errors.New("gitproto: repository configuration refused")
 
 // ConfigError says which configuration file and entry caused a refusal.
@@ -62,6 +62,15 @@ var maxScanConfigBytes int64 = 16 << 20
 // verbatim and starts it as a git sub-command (remote.c, transport-helper.c),
 // while the allow list is an exact match on a transport name. So a command
 // that merely lists refs could start a program the repository's config names.
+//
+// It also refuses an extensions.objectFormat other than sha1. Every id this
+// package accepts has 40 hex digits (ValidOID). In a SHA-256 repository git takes
+// one for an abbreviated id, and answers "missing", not an error, when no object
+// has that prefix: without the refusal CommonCommits reports that nothing is in
+// common. Every objectFormat entry must be sha1, in any scanned file and whatever
+// core.repositoryFormatVersion says. That is stricter than git, which keeps the
+// last entry of <common>/config and ignores the key when no version is set.
+// Package repo also wants every entry to be sha1, but in <common>/config only.
 //
 // Scanned: <common>/config, <gitdir>/config.worktree and
 // <common>/config.worktree. Section and key match case-insensitively, the
@@ -131,8 +140,9 @@ func scanConfig(p string) error {
 		in := cfg.Includes[0]
 		return &ConfigError{File: p, Line: in.Line, Name: in.Name(), Reason: "include directives are not followed"}
 	}
-	// Every key below is one git reads to make a repository a promisor or a
-	// partial clone (read at the tags named, in the git source tree):
+	// Every key below but extensions.objectformat is one git reads to make a
+	// repository a promisor or a partial clone (read at the tags named, in the git
+	// source tree):
 	//
 	//	extensions.partialclone         v2.20.0 setup.c:436, v2.44.0 setup.c:560
 	//	                                (names the promisor remote; sha1-file.c:1312 at
@@ -162,6 +172,11 @@ func scanConfig(p string) error {
 			return &ConfigError{File: p, Line: e.Line, Name: e.Name(), Reason: "a partial clone filter is configured"}
 		case e.Section == "extensions" && !e.HasSubsection && e.Key == "partialclone":
 			return &ConfigError{File: p, Line: e.Line, Name: e.Name(), Reason: "a partial clone is configured"}
+		case e.Section == "extensions" && !e.HasSubsection && e.Key == "objectformat" && e.Value != "sha1":
+			// Compared exactly, as git's hash_algo_by_name does (hash.c, v2.98.0
+			// :331, a strcmp). A key without a value has Value "" and is refused:
+			// git refuses it too (setup.c, handle_extension).
+			return &ConfigError{File: p, Line: e.Line, Name: e.Name(), Reason: "the object format is not sha1"}
 		}
 	}
 	return nil

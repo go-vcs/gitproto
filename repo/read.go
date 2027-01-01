@@ -125,7 +125,7 @@ func classify(err error, path string) error {
 // error satisfying fs.ErrNotExist; a non-regular file is ErrNotRepository; a
 // file over max is packfile.ErrLimit, refused from its size before any read.
 func readSmall(root *os.Root, name, shown string, max int64) ([]byte, error) {
-	b, _, err := readSmallOwn(root, name, shown, max, nil)
+	b, _, err := readSmallOwn(root, name, shown, max, nil, nonblock.SwapRetries)
 	return b, err
 }
 
@@ -133,7 +133,12 @@ func readSmall(root *os.Root, name, shown string, max int64) ([]byte, error) {
 // and runs own, when not nil, on the OPENED file and that fstat before a byte is
 // read: an ownership verdict is then about the very file whose content is used,
 // not about a path that could have been swapped between a check and the read.
-func readSmallOwn(root *os.Root, name, shown string, max int64, own func(*os.File, fs.FileInfo) error) ([]byte, fs.FileInfo, error) {
+//
+// A file replaced between the Stat and the open (git updates a ref by renaming
+// a new file over it) is read again from the start, at most retries times: each
+// pass runs every check on what the name has become, and own runs only on the
+// file that passed them.
+func readSmallOwn(root *os.Root, name, shown string, max int64, own func(*os.File, fs.FileInfo) error, retries int) ([]byte, fs.FileInfo, error) {
 	li, err := sys.stat(root, name)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
@@ -161,6 +166,10 @@ func readSmallOwn(root *os.Root, name, shown string, max int64, own func(*os.Fil
 	}
 	if !nonblock.IsRegular(fi) {
 		return nil, nil, fail(ErrNotRepository, shown, "not a regular file (%v)", fi.Mode().Type())
+	}
+	if retries > 0 && !os.SameFile(li, fi) {
+		f.Close() // now, not when the last pass returns
+		return readSmallOwn(root, name, shown, max, own, retries-1)
 	}
 	if !os.SameFile(li, fi) {
 		return nil, nil, fail(ErrNotRepository, shown, "changed while it was opened")

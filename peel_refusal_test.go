@@ -2,7 +2,6 @@ package gitproto
 
 import (
 	"context"
-	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -125,6 +124,7 @@ func TestGitTimeoutBoundsTheOpenOfTheStore(t *testing.T) {
 	defer func() { openStore = old }()
 	openStore = func(ctx context.Context, _ string, _ odb.Limits) (*odb.Store, error) {
 		<-ctx.Done()
+		g.GitTimeout = DefaultGitTimeout // only the open is too slow
 		return nil, ctx.Err()
 	}
 	called := false
@@ -132,8 +132,12 @@ func TestGitTimeoutBoundsTheOpenOfTheStore(t *testing.T) {
 		called = true
 		return true
 	})
-	if done || called || !errors.Is(err, context.DeadlineExceeded) {
+	// No error: git is asked instead (TestOpenSlowerThanGitTimeoutIsAnsweredByGit).
+	if done || called || err != nil {
 		t.Errorf("done=%v called=%v err=%v", done, called, err)
+	}
+	if g.nativeStore().slowUntil.IsZero() {
+		t.Error("the slow open was not remembered")
 	}
 	if g.nativeStore().refused != nil {
 		t.Error("an open the deadline stopped was remembered as a refusal")

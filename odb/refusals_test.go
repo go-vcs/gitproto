@@ -328,6 +328,7 @@ func TestOpenPackFailures(t *testing.T) {
 	fresh := func() string {
 		dir := newObjects(t)
 		installRaw(t, dir, pk, ix)
+		age(t, dir) // listed once, so that the calls counted below are those of the pack
 		return dir
 	}
 	open := func(dir string, l Limits) error {
@@ -448,7 +449,7 @@ func TestPackInternals(t *testing.T) {
 	p, _ := chainPack(3)
 	p.install(t, dir)
 	s := mustOpen(t, dir, Limits{})
-	pk := (*s.packs.Load())[0]
+	pk := s.packs.Load().list[0]
 	_, err = pk.readHeader(pk.end())
 	wantMsg(t, "header at the end", err, packfile.ErrCorrupt, "outside the pack")
 	_, err = pk.readHeader(pk.end() + 5)
@@ -456,7 +457,7 @@ func TestPackInternals(t *testing.T) {
 	if _, err := pk.readHeader(packHeader); err != nil {
 		t.Fatal(err)
 	}
-	_, err = s.walk(context.Background(), &lease{}, pk, pk.end())
+	_, err = s.walk(context.Background(), &lease{}, pk, pk.end(), nil)
 	wantMsg(t, "walk from the end", err, packfile.ErrCorrupt)
 
 	// short reads
@@ -493,7 +494,7 @@ func TestPackInternals(t *testing.T) {
 	if !ok {
 		t.Fatal("A not found")
 	}
-	c, err := cs.walk(context.Background(), cl, cp, off)
+	c, err := cs.walk(context.Background(), cl, cp, off, nil)
 	wantMsg(t, "cycle", err, packfile.ErrCorrupt, "loops back")
 	if len(c.steps) != 2 {
 		t.Errorf("cycle seen after %d steps, want 2", len(c.steps))
@@ -600,8 +601,27 @@ func TestCancelAtEveryCheck(t *testing.T) {
 	p.ref(packfile.Blob, lid, len(body), []byte("loose base!"))
 	rid := p.ids[len(p.ids)-1]
 	p.install(t, dir)
-	s := mustOpen(t, dir, Limits{})
 	_ = contents
+	// How often a recent directory is listed, and so the context asked, changes with
+	// its age. TestCancelledInTheSecondListing has that case.
+	age(t, dir)
+	// A call must make the same checks each time it is repeated here. One that
+	// fills the delta base cache would not, so the chain is read once with no
+	// cache, down to its base, and once from a cache that already holds it.
+	t.Run("no cache", func(t *testing.T) {
+		cancelAtEveryCheck(t, mustOpen(t, dir, Limits{NoDeltaCache: true}), p, lid, rid)
+	})
+	t.Run("warm cache", func(t *testing.T) {
+		s := mustOpen(t, dir, Limits{})
+		if _, _, err := s.Read(context.Background(), p.ids[4], 1<<20); err != nil {
+			t.Fatal(err)
+		}
+		cancelAtEveryCheck(t, s, p, lid, rid)
+	})
+}
+
+// cancelAtEveryCheck cancels each call at every check it makes of its context.
+func cancelAtEveryCheck(t *testing.T, s *Store, p *pb, lid, rid packfile.ID) {
 	absent := packfile.ID{0xab}
 
 	type call func(ctx context.Context) error

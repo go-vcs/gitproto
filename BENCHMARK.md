@@ -202,14 +202,120 @@ git pays at this point of a push too.
 was written (limit 8), so the run is deferred, not skipped silently; the
 numbers go here when it is run.
 
+## `CheckReachable` against git 2.98's `transfer.connectivityCheck`
+
+Harness: `GITPROTO_BENCH=1 GITPROTO_GIT298=<git 2.98> go test -run
+TestBenchReachableAgainstGit -v ./packfile`, one core (`GOMAXPROCS=1`), a
+history of 3000 commits over 2000 files, pushes of 1, 10 and 100 commits,
+medians of 14 ABBA rounds. Measured 2026-12-26 at commit `63aa244` with
+`offload bench` on one 32-core Linux host (1-min load 4.47), git 2.98.0 built
+from source. One run, no A/A control.
+
+| push | 1 commit | 10 | 100 |
+|---|---:|---:|---:|
+| `CheckConnectivity` (links only, the check before this one) | 21 µs | 117 µs | 858 µs |
+| `CheckReachable` full | 0.56 ms | 1.28 ms | 7.86 ms |
+| `CheckReachable` incremental | 0.19 ms | 1.08 ms | 8.76 ms |
+| `git rev-list` full | 2.71 ms | 3.57 ms | 9.03 ms |
+| `git rev-list` incremental | 1.72 ms | 2.65 ms | 10.42 ms |
+| `git rev-list` auto | 1.89 ms | 3.12 ms | 12.34 ms |
+| `Index` + `CheckReachable` full | 79 ms | 175 ms | 276 ms |
+| `Index` + `CheckReachable` incremental | 65 ms | 130 ms | 318 ms |
+| `git receive-pack` full | 7.4 ms | 16.5 ms | 236 ms |
+| `git receive-pack` incremental | 6.3 ms | 15.6 ms | 156 ms |
+| `git receive-pack` auto | 6.1 ms | 15.5 ms | 204 ms |
+
+| allocations / bytes | 1 commit | 10 | 100 |
+|---|---:|---:|---:|
+| `CheckConnectivity` | 14 / 5968 | 18 / 24464 | 34 / 196768 |
+| `CheckReachable` full | 230 / 268096 | 903 / 407685 | 7473 / 1746754 |
+| `CheckReachable` incremental | 221 / 95048 | 983 / 349789 | 7977 / 2279864 |
+
+What this does and does not show:
+
+- `CheckReachable` costs more than `CheckConnectivity`: it is an added
+  guarantee (no hole under an object no ref reaches), not a speed-up.
+- The check alone is not comparable one to one: the `gitproto` store is in
+  memory, which favours it, and git's figures include starting the process.
+- Incremental is slower than full at 100 commits, as with `git rev-list` here.
+- **End to end, `Index` plus the check is slower than `git receive-pack`** (up
+  to 10 times), but at 1 and 10 commits the two do not do the same work: `Index`
+  syncs a pack and its idx to disk, and git, under `receive.unpackLimit` (100
+  objects), writes loose objects, which it does not sync by default. The next
+  section separates the syncs from the rest.
+- git's allocations are not measured.
+
+### Where the time of `Index` goes
+
+Harness: `GITPROTO_BENCH=1 GITPROTO_GIT298=<git 2.98> go test -run
+TestBenchIndexPhases -v ./packfile`, one core (`GOMAXPROCS=1`), the same pushes
+(4, 40 and 400 objects), medians of 14 interleaved rounds, each subject there
+twice (A / B). Measured 2026-12-27 at `v0.15.0` with `offload bench` on a shared
+32-core Linux host (1-min load 6.01 at the start). `Index` alone, without the
+connectivity check. git's figure includes starting the process and its own check
+(`incremental`).
+
+| push | 1 commit | 10 | 100 |
+|---|---:|---:|---:|
+| `Index` | 165 / 78 ms | 289 / 216 ms | 1362 / 752 ms |
+| of which in `Sync` | 165 / 78 ms | 288 / 215 ms | 1355 / 744 ms |
+| `Index`, garbage collected before the clock | 98 / 389 ms | 421 / 265 ms | 1368 / 2199 ms |
+| `Index` without `Sync` (measurement only) | 0.22 / 0.26 ms | 0.85 / 0.88 ms | 7.60 / 7.38 ms |
+| `git receive-pack`, forced to loose objects (not synced) | 6.85 / 6.56 ms | 17.0 / 17.1 ms | 100 / 103 ms |
+| `git receive-pack`, forced to a pack (synced) | 323 / 709 ms | 2195 / 1206 ms | 2090 / 1615 ms |
+
+- About 99 % of `Index` is the two syncs. The garbage collector is not the cause:
+  no collection ran during the 1 and 10 commit pushes.
+- Two copies of the same subject differ by up to 4 times when they sync: that is
+  the disk of a shared host. The rows that sync do not rank `Index` and git.
+- The rows that do not sync repeat within 20 %. There `Index` takes 13 to 32
+  times less than git, but the two do not do the same work: git's figure also
+  holds the process start, the check, compressing and creating the loose files,
+  reading bases from disk (`Index` has them in memory) and the ref update.
+- The row without `Sync` also has its garbage collected before the clock.
+- `Index` keeps its syncs: both files are synced before it returns, so before a
+  caller moves a ref to them.
+
 ## `odb` read of every object against `git cat-file --batch-all-objects --batch`
 
 Harness: `GITPROTO_BENCH_REPO=<clone of go-fleettools/fleettools> go test -run
 '^$' -bench ReadAll -benchtime 20x -count 3 ./odb/` (`odb/bench_test.go`), one
 core, every object of the 8.4 MB-pack reference repository read once per
-iteration; the git side is one `cat-file --batch` process fed the same ids.
+iteration; the git side is one `cat-file --batch` process that lists the same
+objects itself. Not measured on that repository yet.
 
-2026-12-03: not measured. The 1-min load of the host was 34 to 43 when the
-harness was written (limit 8), so the run is deferred, not skipped silently;
-the numbers go here when it is run. If odb is slower than git, that is an open
-defect.
+### Deep delta chains, and the delta base cache (2026-12-31)
+
+`go test -run '^$' -bench 'ReadDeepChains|BaseCacheRetire' -benchtime 4x -count 6
+./odb/`, one core of an AMD EPYC 7702 (linux/amd64). The benchmark makes its repository: 1000
+revisions of one 64 KiB file, 3000 objects, repacked with `--window=2` and one
+pack thread so that the chains reach the stated depth. The sides take turns in
+every iteration, and each Go pass opens a new store, so its cache starts empty
+as git's does. Ranges over the six runs, in ms for one pass over all objects:
+
+| deepest chain | odb, no cache | odb | odb, `TrustPackIndex` | git | odb / git |
+|---|---|---|---|---|---|
+| 50  | 1380-1393 | 124-127 | 72-83 | 89-90 | 1.38-1.41 |
+| 250 | 2698-2717 | 118-121 | 77-82 | 97-99 | 1.20-1.24 |
+
+- The cache makes the pass about 11 times faster at depth 50 and 22 to 23 times
+  at 250.
+- The spread between sessions is wider than these ranges. Another session that day,
+  on an earlier commit of the same change, gave 132-159 ms (1.28 to 1.55 times git)
+  at depth 50 and 146-149 ms (1.31 to 1.39 times git) at depth 250. A third, run
+  with `-count 2` by the reviewer of the change, gave 1.53 to 1.68 times git at
+  depth 50 and 1.12 to 1.16 at depth 250. The cause is not known.
+- A read stops at the first base the cache holds, so with the cache the pass takes
+  no longer at depth 250 than at 50.
+- odb is still slower than git, which is an open defect. The check that each
+  object hashes to its id takes about 41 to 51 ms (depth 50) and 37 to 42 ms
+  (depth 250). With `TrustPackIndex`, which turns it off, odb takes less time than
+  git.
+- When packs are deleted, one pass over the cache drops all their bases. With
+  100000 cached bases that takes 1 to 4 ms, whether 1, 100 or 1000 packs go
+  (`BenchmarkBaseCacheRetire`). The time grows with the number of bases the
+  deleted packs own.
+- The reviewer of the change timed a synthetic worst case once, on another machine
+  (a Mac, load not recorded): 370000 tiny bases, all owned by one of 1000 deleted
+  packs. The whole lookup miss that followed took 58 ms. Do not compare it with the
+  1 to 4 ms above, which time only the pass over the cache, on the EPYC.

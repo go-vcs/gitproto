@@ -178,7 +178,8 @@ func (x *idx) crc(i int) uint32 {
 }
 
 // Locate says how id is stored. A missing object wraps packfile.ErrNotFound; a
-// miss rescans objects/pack first, as Read does. The caller closes the Entry.
+// miss rescans objects/pack first, and is ErrUnsupported once the repository has
+// an alternate, as for Read. The caller closes the Entry.
 func (s *Store) Locate(ctx context.Context, id packfile.ID) (*Entry, error) {
 	e, err := s.locate(ctx, id)
 	return e, s.mapClosed(err)
@@ -188,32 +189,73 @@ func (s *Store) locate(ctx context.Context, id packfile.ID) (*Entry, error) {
 	if s.closed.Load() {
 		return nil, ErrClosed
 	}
-	e, ok, err := s.lookupLocate(ctx, id)
+	l := &lease{}
+	defer l.release()
+	e, ok, err := s.lookupLocate(ctx, l, id)
 	if ok || !retry(err) {
 		return e, err
 	}
-	if err := s.missRescan(ctx); err != nil {
-		return nil, err
+	for n := 0; ; n++ {
+		if err := s.missRescan(ctx, l); err != nil {
+			return nil, err
+		}
+		l.gone = false
+		e, ok, err = s.lookupLocate(ctx, l, id)
+		if ok || !l.gone || !retry(err) {
+			break
+		}
+		if n == maxMoves {
+			return nil, moving(id)
+		}
 	}
-	e, ok, err = s.lookupLocate(ctx, id)
 	if err != nil || ok {
 		return e, err
+	}
+	if err := s.checkAbsent(); err != nil {
+		return nil, err
 	}
 	return nil, wrapf(packfile.ErrNotFound, "%s", id)
 }
 
-func (s *Store) lookupLocate(ctx context.Context, id packfile.ID) (*Entry, bool, error) {
+func (s *Store) lookupLocate(ctx context.Context, l *lease, id packfile.ID) (*Entry, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, false, err
 	}
-	l := &lease{}
-	defer l.release()
 	if p, off, ok := s.findPacked(l, id); ok {
 		e, err := s.packedEntry(ctx, p, off, id)
 		return e, err == nil, err
 	}
 	e, ok, err := s.looseEntry(ctx, id)
 	return e, ok && err == nil, err
+}
+
+// Base is the entry that Read goes to next when it resolves the delta e, an
+// Entry of this store. For an OFS_DELTA that is the copy of BaseID in the same
+// pack, which is not always the one Locate(BaseID) gives: several packs may hold
+// the object, each stored its own way. For a REF_DELTA it is the one Locate
+// gives. It is an error if e is closed (ErrClosed) or is not a delta. The caller
+// closes the Entry returned; e stays open.
+func (s *Store) Base(ctx context.Context, e *Entry) (*Entry, error) {
+	b, err := s.base(ctx, e)
+	return b, s.mapClosed(err)
+}
+
+func (s *Store) base(ctx context.Context, e *Entry) (*Entry, error) {
+	if e.Kind != kindOfsDelta && e.Kind != kindRefDelta {
+		return nil, fmt.Errorf("odb: object %s is not stored as a delta", e.ID)
+	}
+	p := e.held()
+	if s.closed.Load() || p == nil || !p.acquire() {
+		return nil, ErrClosed
+	}
+	defer p.unref()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if e.Kind == kindRefDelta {
+		return s.locate(ctx, e.BaseID)
+	}
+	return s.packedEntry(ctx, p, e.BaseOffset, e.BaseID)
 }
 
 // looseEntry reads the header of a loose object.
@@ -360,7 +402,7 @@ func (s *Store) ObjectAt(ctx context.Context, packName string, offset int64) (pa
 		return zero, ErrClosed
 	}
 	var p *pack
-	for _, c := range *s.packs.Load() {
+	for _, c := range s.packs.Load().list {
 		if c.name == packName && c.acquire() {
 			p = c
 			break

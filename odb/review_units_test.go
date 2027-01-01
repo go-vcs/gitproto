@@ -138,13 +138,13 @@ func TestRescanSharing(t *testing.T) {
 	if err := s.rescan(context.Background(), s.started.Load()-1); err != nil {
 		t.Fatal(err)
 	}
-	if n := len(*s.packs.Load()); n != 0 {
+	if n := len(s.packs.Load().list); n != 0 {
 		t.Fatalf("a shared scan listed the directory: %d packs", n)
 	}
 	if err := s.rescan(context.Background(), s.started.Load()); err != nil {
 		t.Fatal(err)
 	}
-	if n := len(*s.packs.Load()); n != 1 {
+	if n := len(s.packs.Load().list); n != 1 {
 		t.Fatalf("a scan after the miss found %d packs, want 1", n)
 	}
 	s.Close()
@@ -423,6 +423,37 @@ func TestBadPackFilesAreEachWatched(t *testing.T) {
 				t.Errorf("%s: %d listings after the change, want %d", c.name, *lists-before, 1)
 			}
 		})
+	}
+}
+
+// A bad pack whose pack file is deleted leaves a lone idx. The store forgets the
+// pair: remembered, it would bring the listing back at every miss.
+func TestBadPackDeletedLetsTheDirectorySettle(t *testing.T) {
+	s, bad, lists := settledWithBadPack(t)
+	dir := filepath.Dir(filepath.Dir(bad))
+	pack, err := os.ReadFile(bad + ".pack")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(bad + ".pack"); err != nil {
+		t.Fatal(err)
+	}
+	settle(t, dir)
+	before := *lists
+	for i := byte(0); i < 5; i++ {
+		if _, _, err := s.Read(context.Background(), packfile.ID{0xc3, i}, 10); !errors.Is(err, packfile.ErrNotFound) {
+			t.Fatalf("a miss once the bad pack is deleted: %v, want ErrNotFound", err)
+		}
+	}
+	if got := *lists - before; got != 1 {
+		t.Errorf("listed %d times after the bad pack was deleted, want 1", got)
+	}
+	// Forgotten is not trusted: the same bytes put back are refused again.
+	if err := os.WriteFile(bad+".pack", pack, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.Read(context.Background(), packfile.ID{0xc4}, 10); !errors.Is(err, packfile.ErrCorrupt) {
+		t.Errorf("a miss once the bad pack is back: %v, want ErrCorrupt", err)
 	}
 }
 

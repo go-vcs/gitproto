@@ -94,7 +94,13 @@ func TestR5OracleStreamSafe(t *testing.T) {
 
 // Random canonically equivalent pairs: adjacent non-starters of different
 // classes swapped, ASCII case flipped.
+//
+// This test and the three others that call t.Parallel only compute: they
+// measure neither allocations nor time and replace no package variable. Go runs
+// them once every sequential test is done, so they cannot disturb the tests
+// that count allocations (allocOf reads a counter of the whole process).
 func TestR5RandomEquivalentPairs(t *testing.T) {
+	t.Parallel()
 	alphabet := []rune{'a', 'E', 'x', 0x301, 0x301, 0x323, 0x323, 0x308, 0x345, 0x327, 0x200d, 0x34f, 0xad,
 		0x1161, 0x11a8, 0xff9e, 0xac01, 0xe9, 0x1f82, 0x344, 0x9be, 0xa8, 0x3b1, 0xfe0f}
 	quirk := map[rune]bool{0x1161: true, 0x11a8: true, 0xff9e: true, 0xac01: true, 0x9be: true, 0xa8: true, 0x1f82: true}
@@ -166,6 +172,7 @@ func slicesClone(s []rune) []rune { return append([]rune(nil), s...) }
 // not? Observed, not read from the tables: 29 copies of r, then acute+below
 // against below+acute.
 func TestR5WhichStartersCount(t *testing.T) {
+	t.Parallel()
 	var found []rune
 	refused := 0
 	for r := rune(0x80); r <= 0x1ffff; r++ {
@@ -199,6 +206,7 @@ func TestR5WhichStartersCount(t *testing.T) {
 // Does the pipeline ever leave more non-starters than NFD had, and is every
 // default-ignorable a starter?
 func TestR5PipelineNonStarterCounts(t *testing.T) {
+	t.Parallel()
 	f := newFolder()
 	count := func(s string) (n int) {
 		for _, r := range s {
@@ -273,6 +281,7 @@ func TestR5OracleIgnorables(t *testing.T) {
 
 // FoldKey refuses nothing: it must not panic either.
 func TestR5FoldKeyDoesNotPanic(t *testing.T) {
+	t.Parallel()
 	alphabet := []rune{'a', '/', '.', ' ', 0x301, 0x323, 0x345, 0x1161, 0x11a8, 0xac01, 0xff9e, 0x344, 0x1f82, 0x34f, 0xccb, 0xfdfa, 0x1d160, 0xfffd, 0x10ffff}
 	rng := rand.New(rand.NewSource(7))
 	for i := 0; i < 200000; i++ {

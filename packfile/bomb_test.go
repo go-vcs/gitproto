@@ -13,9 +13,9 @@ import (
 )
 
 // Bomb tests run in a child process of this test binary under GOMEMLIMIT and,
-// on Linux, RLIMIT_AS (bomb_linux_test.go): a refusal that needed the memory
-// it was meant to protect would be killed or fail to allocate there, instead
-// of passing against the host's whole memory.
+// on Linux without the race detector, RLIMIT_AS (bomb_linux_test.go): a refusal
+// that needed the memory it was meant to protect would be killed or fail to
+// allocate there, instead of passing against the host's whole memory.
 const bombChild = "GITPROTO_BOMB_CHILD"
 
 func inBombChild(t *testing.T) bool {

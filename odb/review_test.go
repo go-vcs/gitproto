@@ -135,7 +135,7 @@ func TestDeletedPacksAreDroppedAndClosed(t *testing.T) {
 				t.Fatalf("generation %d: the deleted pack is still open", gen)
 			}
 		}
-		ps := *s.packs.Load()
+		ps := s.packs.Load().list
 		if len(ps) != 1 {
 			t.Fatalf("generation %d: %d packs held", gen, len(ps))
 		}
@@ -181,7 +181,7 @@ func TestClosedStoreRefuses(t *testing.T) {
 	if _, _, err := s.Read(context.Background(), packfile.ID{1}, 100); !errors.Is(err, ErrClosed) {
 		t.Errorf("Read of a miss: %v", err)
 	}
-	if n := len(*s.packs.Load()); n != 0 {
+	if n := len(s.packs.Load().list); n != 0 {
 		t.Errorf("%d packs still published", n)
 	}
 }

@@ -65,19 +65,75 @@ calls and goroutines (the pack indexes are read once, and rescanned when a
 lookup misses, as git's `reprepare_packed_git` does, so a pack a push adds is
 seen); call `GitRepo.Close` to release it. `GitRepo.GitTimeout` bounds these
 native reads as it bounds the git processes (see the
-bibliography). When the native read answers, `Refs` (with loose tags to peel) and
+bibliography). The open of the store has the same bound, counted apart: when it
+takes longer, `git` answers that call and those of the next ten minutes, then
+the open is tried again. A call that finds another one opening the store waits
+at most that long too, then asks `git`; every wait also ends with the caller's
+context. A caller whose own deadline is shorter than the open gets that deadline
+as its error, and the next call opens the store again. When the native read answers, `Refs` (with loose tags to peel) and
 `CommonCommits` start no process (one `cat-file` each before); on a 30 000-object
 pack the first call allocates about 865 632 B (the idx load), later calls about
 4 792 B. Time against git is not measured yet (#57). `git` still answers for:
-reftable (`for-each-ref`, `symbolic-ref`), alternates, a non-SHA-1 object
-format or anything else `odb` refuses, a tag over 1 MiB, a corrupt object, a tag
+reftable (`for-each-ref`, `symbolic-ref`), alternates or anything else `odb`
+refuses, a tag over 1 MiB, a corrupt object, a tag
 chain deeper than 64, and a tag git would refuse (one `cat-file` for the refs
-concerned). Packs come from `pack-objects --revs --stdout`. Every command line is fixed in
+concerned). A SHA-256 repository is not supported, even with `git` present,
+because object ids are 40 hex digits here: from v0.16.0 `Refs`, `CommonCommits`
+and `WritePack` refuse it with `ErrConfigRefused`. Before, `CommonCommits`
+found nothing in common, without an error.
+Packs come from `pack-objects --revs --stdout`. Every command line is fixed in
 `gitrepo.go`; no wire input reaches argv (object ids are validated as 40
 lowercase hex digits and written to stdin), no shell is involved, and git runs
 with a minimal environment (`GIT_DIR`, no user or system config, no replace
 objects). A pure-Go object store is a later decision, to be taken from
 measurements; it only has to implement `Repository`.
+
+## Security: a repository names no program to run
+
+A repository's configuration and files can name programs that `git` runs:
+`core.fsmonitor`, hooks, filters, diff and merge drivers, credential helpers,
+aliases and more ([git-config](https://git-scm.com/docs/git-config),
+[githooks](https://git-scm.com/docs/githooks)). gitproto runs `git` itself (see
+above), and is tested to run nothing the repository names. The tests
+(`noexec_unix_test.go`) plant a marker program, hand the hostile repository to
+gitproto and assert the marker was never written. gitproto serves it, except
+with `include.path` and `includeIf`, where it refuses to start `git`
+(`ErrConfigRefused`). For each case below real `git` then runs the marker, as
+the positive control:
+
+- `core.fsmonitor`, `core.hooksPath`, `.git/hooks`, `hook.<name>.command`
+  (control needs git 2.54);
+- filters (`filter.<d>.clean`, `.smudge`, `.process`), also through `attr.tree`;
+- `diff.external`, `diff.<d>.textconv` and `.command`, `difftool.<t>.cmd`,
+  `interactive.diffFilter`, `mergetool.<t>.cmd`, `merge.<d>.driver`;
+- `trailer.<a>.command` and `.cmd`, `tar.<format>.command`,
+  `gc.recentObjectsHook`;
+- `credential.helper`, `core.askPass`, `core.sshCommand`, `core.gitProxy`,
+  `core.editor`, `sequence.editor`, `core.pager`;
+- `gpg.program`, `gpg.openpgp.program`, `gpg.x509.program`, `gpg.ssh.program`,
+  `gpg.ssh.defaultKeyCommand`;
+- `uploadpack.packObjectsHook` (git reads it from protected configuration only,
+  so the control sets it in the global file);
+- `remote.<n>.uploadpack` and `.receivepack`, `ext::` URLs,
+  `core.alternateRefsCommand`, `submodule.<n>.update` (the configuration value;
+  the `.gitmodules` one has no control), `alias`, `include.path`, `includeIf`.
+
+Not tested, because no control runs them unattended: `pager.<command>`,
+`browser.<tool>.cmd`, `man.<tool>.cmd`, the `*.path` keys of `mergetool`,
+`difftool`, `man` and `browser`, `guitool.<name>.cmd`, `sendemail.*`,
+`imap.tunnel` and the `receive-report` hook.
+
+`noexec_static_test.go` reads this module's non-test source, except `testdata`
+and `internal/ci`, under every build tag. It pins the files importing `os/exec`,
+the one `exec.CommandContext` call, every git subcommand passed to it, and every
+symbol taken from `syscall` and `golang.org/x/sys`; `os.StartProcess`, cgo,
+`plugin` and assembly files are refused. It does not see processes started by a
+dependency or another standard package, by `go:linkname` or through reflection.
+The attack tests are Unix only; this is what the tests cover, not a sandbox.
+
+Discovery follows a `.git` file and `commondir` as `git` does, which can lead to
+another repository. A caller serving untrusted directories sets
+`repo.Options.Confine`.
 
 ## What is supported, what is refused
 
@@ -145,7 +201,7 @@ empty.
 
 Every resource has a bound, defaults in `DefaultLimits`, each refused with an
 error wrapping `ErrLimit` and proved by a test that runs in a child process
-under `GOMEMLIMIT` and, on Linux, `RLIMIT_AS`: object count (a header
+under `GOMEMLIMIT` and, on Linux without `-race`, `RLIMIT_AS`: object count (a header
 announcing 2^32-1), one object's size (declared 1 GiB, 5 bytes shipped), total
 inflated bytes, delta result size, delta chain depth, a fan-out of deltas on one
 base, live memory while resolving, tree/commit links, the pack stream length
@@ -172,7 +228,7 @@ count recomputed so the inflate and delta code is reached),
 bytes are a program that builds entries with the real zlib writer: types,
 delta bases and announced sizes are steered, so refusals deep in the reader
 are reached), all with committed corpora. Bomb tests (`TestBomb*`) run in a
-child process under `GOMEMLIMIT` and, on Linux, `ulimit -v`; the
+child process under `GOMEMLIMIT` and, on Linux without `-race`, `RLIMIT_AS`; the
 `TestBombDefault*` ones use `DefaultLimits` for the object count and size, the
 numbers an unconfigured server runs with; the delta-depth and delta-fan-out
 ones run the same code at scaled values (depth 256 instead of 4095, a total of
@@ -208,6 +264,42 @@ and refuses the push with "bad tree object"; this check accepts a push that
 links to it. A store that keeps unreachable objects it did not verify must
 verify them itself or not report them; walking the whole store on every push
 is not done. `TestConnectivityTrustsADanglingStoreObject` holds both sides.
+
+`packfile.CheckReachable(ctx, res, store, refs, tips, opt)` closes that case. It
+runs `CheckConnectivity` first, so it never accepts a push the latter refuses,
+then does what git does: it walks from the tips down to what `refs` (the values
+of the visible refs, peeled or not) reach, and verifies the trees of the commits
+it finds. It is a port of git 2.98's `transfer.connectivityCheck`:
+
+- `ReachFull` (the default, and git's) verifies every tree of every new commit;
+- `ReachIncremental` compares each new commit's trees with its parents' trees and
+  descends only into what differs (git's `tree-verify.c`);
+- `ReachAuto` is incremental for up to 1000 new commits (`AutoCommits`), full
+  beyond.
+
+`ParseReachMode` reads the value of the git setting (`full`, `incremental`,
+`auto`, `auto=<n>`). The work and the live memory of the walk are bounded
+(`MaxWorkBytes`, `MaxLiveBytes`), and a tree deeper than 2048 is refused. With
+no ref in the repository the check is full.
+
+The known differences with git 2.98, each held by a test:
+
+- a tree entry with a blob mode that names a tree or a commit is refused in
+  every mode; git's full check does not read what a blob entry names, and
+  accepts it unless it read that object elsewhere in the walk, as its
+  incremental check does under a pushed tag;
+- a tree entry of a mode git does not know (`0`, `644`, `10000`, `170000`) that
+  names an absent object is refused; git takes the entry for a gitlink;
+- a tag whose `object` line is in upper case is refused; git reads it;
+- when what the refs already name gives an object a type it does not have, or
+  two different types (a ref to a tag of a commit that says `type blob`), git
+  can refuse every later push; here the push itself is still judged. A ref to
+  such a tag excludes nothing from the walk; a ref to a commit whose parent has
+  the wrong type still excludes that commit and its tree.
+
+The verdicts are tested against git 2.98's `receive-pack` in all modes
+(`GITPROTO_GIT298`), on adversarial and random pushes. `FuzzReachable` checks
+that the modes agree. Timings are in [BENCHMARK.md](BENCHMARK.md).
 
 `packfile.CheckReferenced` is the other
 direction: it refuses with `ErrUnreferenced` a pack carrying an object that no
@@ -347,9 +439,22 @@ indexed itself. A pack that appears after `Open` (a `git gc`, a push) is found
 by a rescan on a miss, and a pack that was deleted is dropped (its descriptor
 closes once no call reads it); a malformed pack is an error, never "absent",
 and an unchanged malformed pack is not read again by every miss. An unchanged
-`objects/pack` directory that is older than two seconds is not listed again
+`objects/pack` directory that is older than two seconds is not listed again,
+also when a bound below refused some of its packs or its listing
 (a file system whose clock disagrees with the host, NFS, can defeat that:
 `Close` and `Open` again). `Close` makes every later call fail with `ErrClosed`.
+
+The bases of the delta chains read last stay in memory, so reading many objects
+of one chain does not start from its base each time. `Limits.DeltaCacheBytes`
+bounds them in bytes (96 MiB by default, as git's `core.deltaBaseCacheLimit`),
+the least recently used goes first, and `Limits.NoDeltaCache` turns the cache
+off. A base goes away with its pack. A read that finds one is charged for the
+whole chain, so it meets the same limits as a read from the pack, and what it
+returns is hashed as well, unless `TrustPackIndex` turns that check off. It does
+not read the pack below that base:
+damage done there since then goes unseen until the base leaves the cache. The
+bound counts the bytes of the bases and a fixed overhead for each; with what the
+allocator rounds up, the memory in use can be about a quarter more.
 
 Bounds, each refused with `packfile.ErrLimit` and tested: one object
 (`MaxObjectBytes`, 64 MiB), the bytes inflated by one call (`MaxInflateBytes`),
@@ -366,7 +471,9 @@ inside the objects directory (`os.Root`).
 
 Refused or ignored, and said so: SHA-256 repositories and a non-sha1
 `extensions.objectformat` (`ErrUnsupported`), `objects/info/alternates` with
-entries (refused), idx version 1 (refused), multi-pack-index and commit-graph
+entries (refused by `Open`, and checked again before an object is declared
+absent: with an entry added since, that call fails with `ErrUnsupported`, and
+`GitRepo` asks git), idx version 1 (refused), multi-pack-index and commit-graph
 (ignored, they only speed up lookups), http-alternates (not read).
 
 Tests: git is the oracle (`cat-file --batch-all-objects --batch`) on loose, gc'd,
@@ -381,12 +488,13 @@ returns an `*odb.Entry` (kind `Kind*`, sizes, pack name, offset, header and data
 length, the delta base offset and id, the idx CRC32 and the pack checksum), and
 `s.ObjectAt(ctx, pack, offset)` finds the object that starts there. `e.Raw()` /
 `e.RawEntry()` read the compressed data / the whole entry in place, and
-`e.VerifyCRC(ctx)` checks the entry against the idx CRC32 (`ErrNoCRC` when the
-idx carries none). An `Entry` holds its pack open: call `e.Close()`. Entry ends
+`e.VerifyCRC(ctx)` checks the entry against the idx CRC32. An `Entry` holds its pack open: call `e.Close()`. Entry ends
 come from the pack's `.rev` file when present (refused when wrong, never
 silently ignored) or from a reverse index built from the idx (one allocation,
 4 bytes per object); both count against `Limits.MaxIdxTotalBytes`. Loose
-objects are located too (`Entry.Loose`); they have no raw entry.
+objects are located too, but they have no raw entry: check `e.Loose` first, as
+`e.Raw()` is then empty (copying it writes nothing, without an error) and
+`e.VerifyCRC` answers `ErrNoCRC`.
 
 `odb.OpenRoot(root *os.Root, lim)` opens the store on a handle of the objects
 directory that the caller has already checked, so nothing is resolved by path
@@ -439,7 +547,10 @@ carries `GitDir`, `CommonDir`, `WorkTree`, `ObjectsDir`, `Bare`, `Linked` and
 the format; `Path` is `git rev-parse --git-path`, and `ReadFile`, `ReadDir` and
 `Lstat` read through the validated handles (open, fstat the handle, bounded
 read), so a FIFO swapped in for a file is refused at once, never waited on.
-That holds wherever the open can pass `O_NONBLOCK` (every unix). On wasip1 Go's
+A file replaced by another regular file between the check and the open, as git
+does for every ref update, is read again from the start, at most three more
+times, each with every check; the object store opens its files the same way.
+That a FIFO never blocks holds wherever the open can pass `O_NONBLOCK` (every unix). On wasip1 Go's
 open cannot ask for a non-blocking open, so the file reads of `Open` (the
 config, `HEAD`, a gitfile, the alternates file) and of `ReadFile` stat the path
 first and open it only when its WASI file type is a regular file (a FIFO is
@@ -537,6 +648,12 @@ remote or a partial clone are therefore refused with `ErrConfigRefused`. This
 is the layer that holds on every git: before git 2.45 a config that names a
 helper through `remote.<name>.vcs` makes git start that helper as a
 sub-command, and nothing in the environment prevents it.
+
+From v0.16.0 the same check refuses an `extensions.objectFormat` whose value is
+not exactly `sha1`, because every object id here has 40 hex digits. Every such
+entry must be `sha1`, in each of the files above and whatever
+`core.repositoryFormatVersion` says. git is laxer: it keeps the last entry of
+the common `config`, and ignores the key when no version is set.
 
 The check reads the configuration before git does, so a repository changed
 between the two reads is outside the guarantee; the window is inherent to

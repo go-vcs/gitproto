@@ -150,7 +150,7 @@ func TestOracleLoose(t *testing.T) {
 		t.Fatalf("only %d objects", len(objs))
 	}
 	s := mustOpen(t, objDir(repo), Limits{})
-	if n := len(*s.packs.Load()); n != 0 {
+	if n := len(s.packs.Load().list); n != 0 {
 		t.Fatalf("%d packs in a loose repo", n)
 	}
 	compareAll(t, s, objs)
@@ -160,9 +160,9 @@ func TestOracleLoose(t *testing.T) {
 // number of REF_DELTA and OFS_DELTA entries met.
 func chainStats(t testing.TB, s *Store) (depth, refs, ofs int) {
 	t.Helper()
-	for _, p := range *s.packs.Load() {
+	for _, p := range s.packs.Load().list {
 		for i := 0; i < p.idx.n; i++ {
-			c, err := s.walk(context.Background(), &lease{}, p, p.idx.offset(i))
+			c, err := s.walk(context.Background(), &lease{}, p, p.idx.offset(i), nil)
 			must(t, err)
 			if d := len(c.steps) - 1; d > depth {
 				depth = d
@@ -185,7 +185,7 @@ func TestOraclePackedDeepChains(t *testing.T) {
 	git(t, repo, "repack", "-adf", "--depth=50", "--window=100")
 	objs := allObjects(t, repo)
 	s := mustOpen(t, objDir(repo), Limits{})
-	if len(*s.packs.Load()) == 0 {
+	if len(s.packs.Load().list) == 0 {
 		t.Fatal("no pack")
 	}
 	depth, _, ofs := chainStats(t, s)
@@ -224,11 +224,11 @@ func TestPackAddedAfterOpen(t *testing.T) {
 	commits(t, repo, 100, 5)
 	git(t, repo, "repack", "-adf")
 	git(t, repo, "prune-packed")
-	if n := len(*s.packs.Load()); n != 0 {
+	if n := len(s.packs.Load().list); n != 0 {
 		t.Fatalf("%d packs before the rescan", n)
 	}
 	compareAll(t, s, allObjects(t, repo))
-	if n := len(*s.packs.Load()); n != 1 {
+	if n := len(s.packs.Load().list); n != 1 {
 		t.Fatalf("%d packs after the rescan", n)
 	}
 }

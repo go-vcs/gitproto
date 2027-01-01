@@ -41,7 +41,7 @@ func hookRevOpen(t *testing.T, f func()) {
 func goodRev(t *testing.T, dir string) []byte {
 	t.Helper()
 	s := mustOpen(t, dir, Limits{})
-	p := (*s.packs.Load())[0]
+	p := s.packs.Load().list[0]
 	order, err := buildRev(p.idx)
 	must(t, err)
 	return revFile(order, p.idx.packSum)
@@ -135,7 +135,7 @@ func TestRefusedRevIsReadOnce(t *testing.T) {
 	unsupported := bytes.Clone(good)
 	unsupported[7] = 9 // version
 	s := mustOpen(t, dir, Limits{})
-	p := (*s.packs.Load())[0]
+	p := s.packs.Load().list[0]
 	before := s.idxTotal
 	var opens int
 	hookRevOpen(t, func() { opens++ })
@@ -182,7 +182,7 @@ func TestRefusedRevRemoved(t *testing.T) {
 	dir, _, _ := handPack(t)
 	must(t, os.WriteFile(lastPack+".rev", badRev(t, dir), 0o644))
 	s := mustOpen(t, dir, Limits{})
-	p := (*s.packs.Load())[0]
+	p := s.packs.Load().list[0]
 	if _, err := s.ObjectAt(ctx, p.name, 12); !errors.Is(err, packfile.ErrCorrupt) {
 		t.Fatalf("a bad .rev: %v", err)
 	}
@@ -198,7 +198,7 @@ func TestRefusedRevRemoved(t *testing.T) {
 	pk.offs = append(pk.offs, a)
 	installTrusted(t, dup, pk)
 	ds := mustOpen(t, dup, trusted())
-	dp := (*ds.packs.Load())[0]
+	dp := ds.packs.Load().list[0]
 	_, first := ds.revIndex(ctx, dp)
 	_, second := ds.revIndex(ctx, dp)
 	if !errors.Is(first, packfile.ErrCorrupt) || first != second {
@@ -211,7 +211,7 @@ func TestRevFailureNotRemembered(t *testing.T) {
 	dir, _, _ := handPack(t)
 	must(t, os.WriteFile(lastPack+".rev", goodRev(t, dir), 0o644))
 	s := mustOpen(t, dir, Limits{})
-	p := (*s.packs.Load())[0]
+	p := s.packs.Load().list[0]
 	before := s.idxTotal
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -259,7 +259,7 @@ func TestRevIsMadeOnceForConcurrentCalls(t *testing.T) {
 	probe := mustOpen(t, dir, Limits{})
 	budget := probe.idxTotal + revBytes(4) // room for one reverse index
 	s := mustOpen(t, dir, Limits{MaxIdxTotalBytes: budget})
-	p := (*s.packs.Load())[0]
+	p := s.packs.Load().list[0]
 	opens, first, release := blockedRev(t, s, p, context.Background())
 	defer release()
 
@@ -293,7 +293,7 @@ func TestRevWaiterTakesOver(t *testing.T) {
 	dir, _, _ := handPack(t)
 	must(t, os.WriteFile(lastPack+".rev", goodRev(t, dir), 0o644))
 	s := mustOpen(t, dir, Limits{})
-	p := (*s.packs.Load())[0]
+	p := s.packs.Load().list[0]
 	ctx, cancel := context.WithCancel(context.Background())
 	opens, first, release := blockedRev(t, s, p, ctx)
 	defer release()
@@ -321,7 +321,7 @@ func TestRevMadeWhilePackGoes(t *testing.T) {
 		}
 		must(t, os.WriteFile(lastPack+".rev", data, 0o644))
 		s := mustOpen(t, dir, Limits{})
-		p := (*s.packs.Load())[0]
+		p := s.packs.Load().list[0]
 		if !p.acquire() {
 			t.Fatal("acquire")
 		}
@@ -360,7 +360,7 @@ func TestRevMadeWhilePackGoes(t *testing.T) {
 func TestRevOnClosedRoot(t *testing.T) {
 	dir, _, _ := handPack(t)
 	s := mustOpen(t, dir, Limits{})
-	p := (*s.packs.Load())[0]
+	p := s.packs.Load().list[0]
 	must(t, s.Close())
 	opened := false
 	hookRevOpen(t, func() { opened = true })
@@ -388,7 +388,7 @@ func TestRevSymlinkRefused(t *testing.T) {
 		t.Skip(err)
 	}
 	s := mustOpen(t, dir, Limits{})
-	if _, err := s.ObjectAt(context.Background(), (*s.packs.Load())[0].name, 12); err == nil {
+	if _, err := s.ObjectAt(context.Background(), s.packs.Load().list[0].name, 12); err == nil {
 		t.Fatal("a .rev that is a symbolic link was followed")
 	}
 }
@@ -398,7 +398,7 @@ func TestEntryCopySharesReference(t *testing.T) {
 	ctx := context.Background()
 	dir, ids, _ := handPack(t)
 	s := mustOpen(t, dir, Limits{})
-	p := (*s.packs.Load())[0]
+	p := s.packs.Load().list[0]
 	r0 := p.refs.Load()
 	e, err := s.Locate(ctx, ids[0])
 	must(t, err)
@@ -427,7 +427,7 @@ func TestEntryConcurrentClose(t *testing.T) {
 	ctx := context.Background()
 	dir, ids, _ := handPack(t)
 	s := mustOpen(t, dir, Limits{})
-	p := (*s.packs.Load())[0]
+	p := s.packs.Load().list[0]
 	r0 := p.refs.Load()
 	for i := range 2000 {
 		e, err := s.Locate(ctx, ids[0])
@@ -467,7 +467,7 @@ func TestEntriesAgainstStoreClose(t *testing.T) {
 		dir, ids, _ := handPack(t)
 		s, err := Open(dir, Limits{})
 		must(t, err)
-		p := (*s.packs.Load())[0]
+		p := s.packs.Load().list[0]
 		var wg sync.WaitGroup
 		for g := range 4 {
 			wg.Go(func() {

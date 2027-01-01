@@ -30,6 +30,11 @@ func (r *Result) Walk(ctx context.Context, fn func(id ID, t Type, data []byte) e
 		return err
 	}
 	defer release()
+	return r.replayLocked(ctx, fn)
+}
+
+// replayLocked is Walk on a Result already taken.
+func (r *Result) replayLocked(ctx context.Context, fn func(id ID, t Type, data []byte) error) error {
 	f, err := openPack(r.PackPath)
 	if err != nil {
 		return err
@@ -40,9 +45,10 @@ func (r *Result) Walk(ctx context.Context, fn func(id ID, t Type, data []byte) e
 	if err := v.replay(fn); err != nil {
 		return err
 	}
-	// A deadline that passed while the last object was being delivered (or
-	// before a walk of no object began) is an error, never a late success: the
-	// checks between objects do not see it.
+	// The checks between objects do not see a deadline that passed while the
+	// last object was being delivered, or before a walk of no object began:
+	// this one reports it. It asks the context, whose timer can fire a little
+	// after the deadline, so a walk that ends in that gap still returns nil.
 	return v.aliveCheck()
 }
 

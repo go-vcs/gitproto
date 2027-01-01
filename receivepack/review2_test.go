@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/bits"
 	"net"
 	"runtime"
 	"strings"
@@ -150,18 +151,36 @@ func TestParseChargesBytesBeforeAllocating(t *testing.T) {
 
 func TestParseTimeIsThatOfASort(t *testing.T) {
 	// Names with a 700-byte common prefix: a comparison costs the prefix.
-	var refs []string
-	prefix := "refs/heads/" + strings.Repeat("a", 700)
-	for i := 0; i < 9000; i++ {
-		refs = append(refs, fmt.Sprintf("%s/%06d/x", prefix, (i*7919)%9000))
+	request := func(n int) []byte {
+		var refs []string
+		prefix := "refs/heads/" + strings.Repeat("a", 700)
+		for i := 0; i < n; i++ {
+			refs = append(refs, fmt.Sprintf("%s/%06d/x", prefix, (i*7919)%n))
+		}
+		return pktCommands(refs)
 	}
-	in := pktCommands(refs)
-	start := time.Now()
-	if _, err := Parse(pktline.NewReader(bytes.NewReader(in)), Limits{MaxRefNameBytes: 1024, MaxRequestBytes: int64(len(in)) + 1}); err != nil {
-		t.Fatal(err)
+	// The comparisons, not the time: on a loaded CI runner four times the refs
+	// took 17.5 times the time with this sort, and an insertion sort takes 16.9
+	// times on a quiet machine, so no bound on the time tells them apart.
+	var compared int
+	old := sortIndex
+	t.Cleanup(func() { sortIndex = old })
+	sortIndex = func(idx []int32, order func(a, b int32) int) {
+		old(idx, func(a, b int32) int { compared++; return order(a, b) })
 	}
-	if el := time.Since(start); el > 3*time.Second {
-		t.Fatalf("%v for %d refs", el, len(refs))
+	for _, n := range []int{2250, 9000} {
+		in := request(n)
+		compared = 0
+		if _, err := Parse(pktline.NewReader(bytes.NewReader(in)), Limits{MaxRefNameBytes: 1024, MaxRequestBytes: int64(len(in)) + 1}); err != nil {
+			t.Fatal(err)
+		}
+		// Twice n*log2(n); an insertion sort needs about n*n/4. Under n-1 the
+		// names were not sorted through sortIndex, and nothing was measured.
+		bound := 2 * n * bits.Len(uint(n))
+		t.Logf("%d refs: %d comparisons (bound %d)", n, compared, bound)
+		if compared < n-1 || compared > bound {
+			t.Errorf("%d comparisons for %d refs, want %d to %d", compared, n, n-1, bound)
+		}
 	}
 }
 
