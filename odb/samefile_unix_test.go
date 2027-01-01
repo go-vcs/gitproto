@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"syscall"
 	"testing"
 
@@ -95,12 +96,50 @@ func TestDirProbeWithoutAConnection(t *testing.T) {
 	}
 }
 
-// A store that cannot check its packs does not open.
+// The kernel follows a pack directory that has become a symlink out of the
+// objects directory: the answer is still about the file, not about the way to it.
+func TestDirProbeThroughALinkOutside(t *testing.T) {
+	dir, d, _, fi := probeDir(t)
+	pack, out := filepath.Join(dir, "pack"), filepath.Join(t.TempDir(), "pack")
+	must(t, os.Rename(pack, out))
+	must(t, os.Symlink(out, pack))
+	if !d.same("pack/a.pack", fi) {
+		t.Error("same = false for the open file behind the link")
+	}
+	file := filepath.Join(out, "a.pack")
+	must(t, os.WriteFile(file+".new", []byte("a"), 0o644))
+	must(t, os.Rename(file+".new", file))
+	if d.same("pack/a.pack", fi) {
+		t.Error("same = true for a copy behind the link")
+	}
+}
+
+// Close gives back the probe's descriptor.
+func TestCloseClosesTheProbe(t *testing.T) {
+	root, err := os.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	s, err := openRoot(context.Background(), root, "objects", Limits{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.probe.f.Stat(); !errors.Is(err, os.ErrClosed) {
+		t.Errorf("the probe was left open: Stat = %v, want %v", err, os.ErrClosed)
+	}
+}
+
+// A store that cannot check its packs does not open, and closes its root.
 func TestOpenWithoutAProbe(t *testing.T) {
 	want := errors.New("no descriptor left")
 	prev := openProbe
 	t.Cleanup(func() { openProbe = prev })
-	openProbe = func(*os.Root) (*dirProbe, error) { return nil, want }
+	var held *os.Root
+	openProbe = func(r *os.Root) (*dirProbe, error) { held = r; return nil, want }
 	root, err := os.OpenRoot(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -108,5 +147,8 @@ func TestOpenWithoutAProbe(t *testing.T) {
 	defer root.Close()
 	if s, err := openRoot(context.Background(), root, "objects", Limits{}, nil); !errors.Is(err, want) {
 		t.Fatalf("openRoot = %v, %v, want %v", s, err, want)
+	}
+	if f, err := held.Open("."); !errors.Is(err, os.ErrClosed) {
+		t.Errorf("the root was left open: Open = %v, %v, want %v", f, err, os.ErrClosed)
 	}
 }

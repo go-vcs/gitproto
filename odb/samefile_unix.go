@@ -43,8 +43,9 @@ func newDirProbe(root *os.Root) (*dirProbe, error) {
 }
 
 // same reports whether name, not followed if it is a symlink, is the file fi
-// describes. The caller holds that file open, so its inode number cannot have
-// been given to another one. Control holds the descriptor for the call: a Close
+// describes. While the store holds that file open, its inode number cannot be
+// given to another one; if a scan has just dropped the pack and closed it, a yes
+// means nothing, and the lease refuses the pack. Control holds the descriptor for the call: a Close
 // in another goroutine cannot have it reused meanwhile, and after one the answer
 // is no.
 func (d *dirProbe) same(name string, fi fs.FileInfo) bool {

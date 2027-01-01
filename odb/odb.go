@@ -32,9 +32,11 @@
 // pack, an idx, an alternates file or a loose object is refused (a FIFO would
 // block forever), without waiting on it. A symlinked directory below the
 // objects directory (objects/xx, objects/pack) is followed only while it
-// stays inside the objects directory (os.Root), and refused when it leaves it.
-// The repository config, which is outside the objects directory, is read after
-// following a symlink, but only if it is a regular file.
+// stays inside the objects directory (os.Root), and refused when it leaves it:
+// nothing is opened or read through it. On unix a pack the store opened before
+// objects/pack became such a link stays in use while the link leads to that
+// same file. The repository config, which is outside the objects directory, is
+// read after following a symlink, but only if it is a regular file.
 //
 // Errors carry file-system paths, the content of objects/info/alternates and a
 // few bytes of a corrupt object header: they are for the operator's log, and
@@ -870,7 +872,7 @@ func (s *Store) packCurrent(p *pack) bool {
 // supplying that answer, as it may have been deleted since the index was
 // loaded!". Its is_pack_valid takes an already open pack as valid (pack_fd !=
 // -1), which suits a process that lives for one request; this store lives as
-// long as the repository, so it stats on every hit (one lstat).
+// long as the repository, so it stats on every hit (see dirProbe).
 //
 // Such a pack also marks the store stale, so that the rescan lists a directory
 // that looks unchanged. Only the ids the old idx lists can do that: a pack of the
