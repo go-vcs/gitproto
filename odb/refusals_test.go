@@ -328,6 +328,7 @@ func TestOpenPackFailures(t *testing.T) {
 	fresh := func() string {
 		dir := newObjects(t)
 		installRaw(t, dir, pk, ix)
+		age(t, dir) // listed once, so that the calls counted below are those of the pack
 		return dir
 	}
 	open := func(dir string, l Limits) error {
@@ -448,7 +449,7 @@ func TestPackInternals(t *testing.T) {
 	p, _ := chainPack(3)
 	p.install(t, dir)
 	s := mustOpen(t, dir, Limits{})
-	pk := (*s.packs.Load())[0]
+	pk := s.packs.Load().list[0]
 	_, err = pk.readHeader(pk.end())
 	wantMsg(t, "header at the end", err, packfile.ErrCorrupt, "outside the pack")
 	_, err = pk.readHeader(pk.end() + 5)
@@ -601,6 +602,9 @@ func TestCancelAtEveryCheck(t *testing.T) {
 	rid := p.ids[len(p.ids)-1]
 	p.install(t, dir)
 	_ = contents
+	// How often a recent directory is listed, and so the context asked, changes with
+	// its age. TestCancelledInTheSecondListing has that case.
+	age(t, dir)
 	// A call must make the same checks each time it is repeated here. One that
 	// fills the delta base cache would not, so the chain is read once with no
 	// cache, down to its base, and once from a cache that already holds it.

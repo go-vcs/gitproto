@@ -196,10 +196,10 @@ func (s *Store) locate(ctx context.Context, id packfile.ID) (*Entry, error) {
 		return e, err
 	}
 	for n := 0; ; n++ {
-		if err := s.missRescan(ctx); err != nil {
+		if err := s.missRescan(ctx, l); err != nil {
 			return nil, err
 		}
-		l.gone = s.skipped.Load()
+		l.gone = false
 		e, ok, err = s.lookupLocate(ctx, l, id)
 		if ok || !l.gone || !retry(err) {
 			break
@@ -402,7 +402,7 @@ func (s *Store) ObjectAt(ctx context.Context, packName string, offset int64) (pa
 		return zero, ErrClosed
 	}
 	var p *pack
-	for _, c := range *s.packs.Load() {
+	for _, c := range s.packs.Load().list {
 		if c.name == packName && c.acquire() {
 			p = c
 			break

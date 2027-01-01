@@ -58,6 +58,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -203,6 +204,12 @@ const (
 	settleWindow = 2 * time.Second
 )
 
+// mtimeTick is longer than the step of the clock that stamps a directory: up to
+// 10 ms on Linux, 15.6 ms on Windows. Two changes within a step leave the same
+// mtime, so the stat of a directory that changed less than this before it was
+// listed cannot show that it stood still. A variable so a test can change it.
+var mtimeTick = 20 * time.Millisecond
+
 // maxPackDirEntries bounds the entries read from objects/pack. A variable so a
 // test can lower it.
 var maxPackDirEntries = 1 << 16
@@ -219,9 +226,8 @@ type Store struct {
 
 	closed  atomic.Bool
 	started atomic.Uint64 // scans begun, counted under mu
-	packs   atomic.Pointer[[]*pack]
+	packs   atomic.Pointer[packSet]
 	stale   atomic.Bool // a lookup found its object in a pack whose file is gone or replaced
-	skipped atomic.Bool // the last scan listed a pack that moved before it was loaded
 	bases   *baseCache  // nil with NoDeltaCache; its lock is taken after mu, never before
 
 	mu       sync.Mutex // serializes scans and guards what follows
@@ -230,6 +236,20 @@ type Store struct {
 	idxTotal int64
 	sig      dirSig
 	lastErr  error
+}
+
+// packSet is what a scan publishes. The list and partial are one value, because a
+// lookup can run between the scans of two other calls: read apart, they could come
+// from different scans.
+type packSet struct {
+	list []*pack // sorted by name
+	// partial: the scan may have missed a pack. Packs moved while it listed or
+	// loaded them, or it was stopped, or it failed. An object that is not in list
+	// is not known to be absent.
+	partial bool
+	// again is when a new scan can tell more, if the directory had changed less than
+	// mtimeTick before this one.
+	again time.Time
 }
 
 // badPack remembers a pack that failed to load, with the stat of both files, so
@@ -335,8 +355,7 @@ func openRoot(ctx context.Context, held *os.Root, name string, lim Limits, extra
 	if !lim.NoDeltaCache {
 		s.bases = newBaseCache(lim.DeltaCacheBytes)
 	}
-	empty := []*pack{}
-	s.packs.Store(&empty)
+	s.packs.Store(&packSet{})
 	if err := s.rescan(ctx, forceScan); err != nil {
 		s.Close()
 		return nil, err
@@ -360,8 +379,7 @@ func (s *Store) Close() error {
 		}
 	}
 	s.known, s.bad, s.idxTotal, s.sig = map[string]*pack{}, map[string]badPack{}, 0, dirSig{}
-	empty := []*pack{}
-	s.packs.Store(&empty)
+	s.packs.Store(&packSet{})
 	if err := s.root.Close(); err != nil && first == nil {
 		first = err
 	}
@@ -536,16 +554,19 @@ func sameStat(a, b fs.FileInfo) bool {
 	return a != nil && b != nil && os.SameFile(a, b) && a.Size() == b.Size() && a.ModTime().Equal(b.ModTime())
 }
 
-// listPacks returns the base names (pack-xxx) of the idx files in objects/pack.
+// readDir is a test seam: one read of a listing of objects/pack.
+var readDir = (*os.File).ReadDir
+
+// listPacks returns the base names (pack-xxx) of the idx files in objects/pack,
+// sorted.
 func (s *Store) listPacks(ctx context.Context, d *os.File) ([]string, error) {
-	listed()
 	var names []string
 	total := 0
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		ents, err := d.ReadDir(1024)
+		ents, err := readDir(d, 1024)
 		for _, e := range ents {
 			if total++; total > maxPackDirEntries {
 				return nil, limitf("objects/pack holds more than %d entries", maxPackDirEntries)
@@ -555,6 +576,7 @@ func (s *Store) listPacks(ctx context.Context, d *os.File) ([]string, error) {
 			}
 		}
 		if err == io.EOF {
+			sort.Strings(names)
 			return names, nil
 		}
 		if err != nil {
@@ -563,10 +585,45 @@ func (s *Store) listPacks(ctx context.Context, d *os.File) ([]string, error) {
 	}
 }
 
+// packsMoved reports whether objects/pack may have changed since it had the stat
+// fi and was listed as names. A listing takes several reads, and a repack between
+// two of them can put the new pack where the listing has been and delete the old
+// one before the listing comes to it: names then holds neither.
+//
+// The stat tells, if the directory had not changed for mtimeTick when it was listed.
+// Some file systems keep coarser times, up to the 2 s of settleWindow: a directory
+// that is not settled is listed again, and its stat read after that.
+//
+// The error is that of ctx, and only that.
+func (s *Store) packsMoved(ctx context.Context, fi fs.FileInfo, settled bool, names []string) (bool, error) {
+	if now, _ := s.root.Stat("pack"); !sameStat(fi, now) {
+		return true, nil
+	}
+	if settled {
+		return false, nil
+	}
+	d, _, err := openDir(s.root, "pack", "objects/pack")
+	if err != nil {
+		return true, nil
+	}
+	defer d.Close()
+	again, err := s.listPacks(ctx, d)
+	if isCtxErr(err) {
+		return true, err
+	}
+	now, _ := s.root.Stat("pack")
+	return err != nil || !slices.Equal(names, again) || !sameStat(fi, now), nil
+}
+
 func (s *Store) scan(ctx context.Context) error {
 	d, dfi, err := openDir(s.root, "pack", "objects/pack")
 	var names []string
 	var sig dirSig
+	// skipped: a pack moved or went away before it was listed or loaded. What a
+	// repack put in its place may be missing from the listing, so a lookup that
+	// misses after this scan says nothing yet.
+	skipped, settled := false, false
+	var again time.Time
 	if err == nil {
 		defer d.Close()
 		if sameStat(s.sig.fi, dfi) && s.sig.settled && s.badUnchanged() {
@@ -578,6 +635,9 @@ func (s *Store) scan(ctx context.Context) error {
 		// dfi was read before the listing: a change in between shows as a
 		// later mtime at the next scan, never as a missed one.
 		listedAt := time.Now()
+		still := listedAt.Sub(dfi.ModTime())
+		settled = still > settleWindow
+		listed()
 		names, err = s.listPacks(ctx, d)
 		afterList()
 		// A directory removed while it is listed reads as "not exist" on Linux
@@ -586,7 +646,20 @@ func (s *Store) scan(ctx context.Context) error {
 		// limit, and objects/pack still being the directory that was listed.
 		now, statErr := s.root.Stat("pack")
 		if (err == nil || errors.Is(err, packfile.ErrLimit)) && statErr == nil && sameStat(dfi, now) {
-			sig = dirSig{fi: dfi, settled: listedAt.Sub(dfi.ModTime()) > settleWindow, err: err, cut: err != nil}
+			sig = dirSig{fi: dfi, settled: settled, err: err, cut: err != nil}
+		}
+		if err == nil {
+			// An mtime ahead of the clock is no sign of a recent change, and
+			// waiting would not make it older.
+			if still >= 0 && still < mtimeTick {
+				again = listedAt.Add(mtimeTick - still)
+				skipped = true
+			} else {
+				skipped, err = s.packsMoved(ctx, dfi, settled, names)
+			}
+			if skipped {
+				sig = dirSig{}
+			}
 		}
 	}
 	s.sig = dirSig{}
@@ -629,12 +702,8 @@ func (s *Store) scan(ctx context.Context) error {
 			delete(s.bad, name)
 		}
 	}
-	sort.Strings(names)
 	var first, stopped error
-	// skipped: a listed pack moved or went away before it was loaded. What a repack
-	// put in its place may be missing from the listing, so a lookup that misses
-	// after this scan says nothing yet.
-	skipped := false
+	lone := false   // an idx was listed whose pack is not there
 	onlyBad := true // every error so far is a remembered bad pack, unchanged, or a limit
 	note := func(err error) {
 		if first == nil {
@@ -674,6 +743,7 @@ func (s *Store) scan(ctx context.Context) error {
 				sig = dirSig{}
 				skipped = true
 			}
+			lone = true
 			continue
 		}
 		ii, err := s.root.Lstat("pack/" + name + ".idx")
@@ -728,17 +798,26 @@ func (s *Store) scan(ctx context.Context) error {
 		s.idxTotal += p.idxBytes
 		changed = true
 	}
+	// A lone idx can also be what is left of a pack whose .pack was deleted since the
+	// listing, and the pack that replaces it is then not in names. Asked once, not for
+	// each: it can cost a listing.
+	if lone && !skipped && stopped == nil {
+		if skipped, stopped = s.packsMoved(ctx, dfi, settled, names); skipped {
+			sig = dirSig{}
+		}
+	}
+	// A scan that was stopped or failed says so to its own caller. Partial says it to
+	// the others, whose own scan was good and whose lookup reads this set.
+	set := &packSet{list: s.packs.Load().list, partial: skipped || stopped != nil || first != nil, again: again}
 	if changed {
 		next := make([]*pack, 0, len(s.known))
 		for _, p := range s.known {
 			next = append(next, p)
 		}
 		sort.Slice(next, func(i, j int) bool { return next[i].name < next[j].name })
-		s.packs.Store(&next)
+		set.list = next
 	}
-	// After the packs are published: who reads false here sees what a listing that
-	// missed nothing found.
-	s.skipped.Store(skipped)
+	s.packs.Store(set)
 	if stopped != nil {
 		return stopped
 	}
@@ -880,13 +959,18 @@ func (s *Store) packCurrent(p *pack) bool {
 // same name with other objects goes unseen until the directory's stat changes. git
 // names a pack after its content, so it does not write one.
 func (s *Store) findPacked(l *lease, id packfile.ID) (*pack, int64, bool) {
-	for _, p := range *s.packs.Load() {
+	set := s.packs.Load()
+	for _, p := range set.list {
 		if i, ok := p.idx.lookup(id); ok && s.packCurrent(p) && l.take(p) {
 			return p, p.idx.offset(i), true
 		} else if ok {
 			l.gone = true
 			s.stale.Store(true) // or a scan has just dropped p: then one listing too many
 		}
+	}
+	if set.partial {
+		l.gone = true
+		l.again = set.again
 	}
 	return nil, 0, false
 }
@@ -917,8 +1001,19 @@ var afterNoPack = func() {}
 // missRescan rescans after a lookup missed (or found a REF_DELTA base in
 // neither a pack nor a loose file): a pack installed since the last scan, by a
 // gc or a push, may hold the object.
-func (s *Store) missRescan(ctx context.Context) error {
+//
+// It first waits, at most mtimeTick, until a scan can tell more than the one the
+// lookup used. Only a lookup that missed pays for that, and it holds no lock.
+func (s *Store) missRescan(ctx context.Context, l *lease) error {
 	afterMiss()
+	if d := time.Until(l.again); d > 0 {
+		t := time.NewTimer(d)
+		defer t.Stop()
+		select {
+		case <-ctx.Done():
+		case <-t.C:
+		}
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -974,10 +1069,10 @@ func (s *Store) typeOf(ctx context.Context, id packfile.ID) (packfile.Type, bool
 		return t, ok, err
 	}
 	for n := 0; ; n++ {
-		if err := s.missRescan(ctx); err != nil {
+		if err := s.missRescan(ctx, l); err != nil {
 			return 0, false, err
 		}
-		l.gone = s.skipped.Load()
+		l.gone = false
 		t, ok, err = s.lookupType(ctx, l, id)
 		if ok || !l.gone || !retry(err) {
 			break
@@ -1008,7 +1103,10 @@ func (s *Store) lookupType(ctx context.Context, l *lease, id packfile.ID) (packf
 // missing object wraps packfile.ErrNotFound. A miss always rescans
 // objects/pack before it answers, so packs installed after Open (by a gc, a
 // push) are found. If the repository gained an alternate since Open, a miss is
-// ErrUnsupported instead: the alternate may hold the object.
+// ErrUnsupported instead: the alternate may hold the object. Packs that keep
+// moving during the call make it look again, a bounded number of times; after
+// that it fails with an error that does not wrap packfile.ErrNotFound. Type and
+// Locate do the same.
 func (s *Store) Read(ctx context.Context, id packfile.ID, max int) (packfile.Type, []byte, error) {
 	return s.ReadWithin(ctx, id, max, nil)
 }
@@ -1021,7 +1119,8 @@ func (s *Store) Read(ctx context.Context, id packfile.ID, max int) (packfile.Typ
 // fails, for that or any other reason, keeps what it had charged, which depends
 // on what the delta base cache held; what a call needs does not. The charge is
 // for the chain this call goes through, which a pack installed since the object
-// was located can change. A nil work is no bound but the store's own limits,
+// was located can change. A call that looks again because packs moved is charged
+// for each attempt. A nil work is no bound but the store's own limits,
 // which apply to each call in every case. Calls must not share work at the same
 // time.
 func (s *Store) ReadWithin(ctx context.Context, id packfile.ID, max int, work *int64) (packfile.Type, []byte, error) {
@@ -1046,10 +1145,10 @@ func (s *Store) read(ctx context.Context, id packfile.ID, max int, work *int64) 
 		return t, d, err
 	}
 	for n := 0; ; n++ {
-		if err := s.missRescan(ctx); err != nil {
+		if err := s.missRescan(ctx, l); err != nil {
 			return 0, nil, err
 		}
-		l.gone = s.skipped.Load()
+		l.gone = false
 		t, d, ok, err = s.lookupRead(ctx, l, id, max, work)
 		if ok || !l.gone || !retry(err) {
 			break

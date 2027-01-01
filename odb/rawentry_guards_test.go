@@ -65,7 +65,7 @@ func TestEntryBasics(t *testing.T) {
 
 	dir, _, _ := handPack(t) // no .rev
 	s := mustOpen(t, dir, Limits{})
-	p := (*s.packs.Load())[0]
+	p := s.packs.Load().list[0]
 	ctx, cancel := context.WithTimeout(context.Background(), waitMax)
 	defer cancel()
 	noPanic(t, "reverse index without a .rev", func() {
@@ -170,7 +170,7 @@ func TestLocateRescanSeam(t *testing.T) {
 
 	dir, ids, _ := handPack(t)
 	s := mustOpen(t, dir, Limits{})
-	p := (*s.packs.Load())[0]
+	p := s.packs.Load().list[0]
 	r0 := p.refs.Load()
 	e, err := s.Locate(ctx, ids[0])
 	must(t, err)
@@ -281,7 +281,7 @@ func TestPackedEntryGuards(t *testing.T) {
 	ctx := context.Background()
 	dir, ids, _ := handPack(t)
 	s := mustOpen(t, dir, Limits{})
-	p := (*s.packs.Load())[0]
+	p := s.packs.Load().list[0]
 	for _, c := range []struct {
 		name string
 		id   packfile.ID
@@ -303,7 +303,7 @@ func TestPackedEntryGuards(t *testing.T) {
 
 	// a reverse index that does not hold the offset is refused, not trusted
 	s2 := mustOpen(t, dir, Limits{})
-	p2 := (*s2.packs.Load())[0]
+	p2 := s2.packs.Load().list[0]
 	p2.rev.Store(&revIndex{})
 	noPanic(t, "empty reverse index", func() {
 		_, err := s2.packedEntry(ctx, p2, 12, ids[0])
@@ -530,7 +530,7 @@ func TestRevIndexBuildAndLoadErrors(t *testing.T) {
 	pk.offs = append(pk.offs, a)
 	installTrusted(t, dir, pk)
 	s := mustOpen(t, dir, trusted())
-	p := (*s.packs.Load())[0]
+	p := s.packs.Load().list[0]
 	if _, err := buildRev(p.idx); !errors.Is(err, packfile.ErrCorrupt) || !strings.Contains(err.Error(), "two objects at offset") {
 		t.Fatalf("buildRev over duplicate offsets: %v", err)
 	}
@@ -562,7 +562,7 @@ func TestRevIndexBuildAndLoadErrors(t *testing.T) {
 		if _, err := bs.Locate(ctx, bids[0]); !errors.Is(err, packfile.ErrLimit) {
 			t.Errorf("Locate over budget with a garbage .rev = %v, want ErrLimit", err)
 		}
-		bp := (*bs.packs.Load())[0]
+		bp := bs.packs.Load().list[0]
 		if _, err := bs.ObjectAt(ctx, bp.name, 12); !errors.Is(err, packfile.ErrLimit) {
 			t.Errorf("ObjectAt over budget = %v, want ErrLimit", err)
 		}
@@ -576,7 +576,7 @@ func TestRevTurn(t *testing.T) {
 	cost := revBytes(4)
 
 	s := mustOpen(t, dir, Limits{MaxIdxTotalBytes: budget + cost})
-	p := (*s.packs.Load())[0]
+	p := s.packs.Load().list[0]
 	turn, err := s.takeRevTurn(p) // fits exactly
 	if err != nil || turn.wait != nil || turn.charged != cost || s.idxTotal != budget+cost || p.idxBytes != budget+cost {
 		t.Fatalf("first turn: %+v %v idxTotal %d idxBytes %d (budget %d)", turn, err, s.idxTotal, p.idxBytes, budget+cost)
@@ -613,7 +613,7 @@ func TestRevTurn(t *testing.T) {
 	}
 
 	full := mustOpen(t, dir, Limits{MaxIdxTotalBytes: budget + cost - 1})
-	fp := (*full.packs.Load())[0]
+	fp := full.packs.Load().list[0]
 	if _, err := full.takeRevTurn(fp); !errors.Is(err, packfile.ErrLimit) {
 		t.Fatalf("turn past the budget: %v", err)
 	}
@@ -651,7 +651,7 @@ func (f *flakyReader) Read(p []byte) (int, error) {
 func TestParseRev(t *testing.T) {
 	dir, _, _ := handPack(t)
 	probe := mustOpen(t, dir, Limits{})
-	p := (*probe.packs.Load())[0]
+	p := probe.packs.Load().list[0]
 	good, err := buildRev(p.idx)
 	must(t, err)
 	sum := p.idx.packSum
@@ -734,7 +734,7 @@ func TestRevIndexCached(t *testing.T) {
 	dir, _, _ := handPack(t)
 	probe := mustOpen(t, dir, Limits{})
 	s := mustOpen(t, dir, Limits{MaxIdxTotalBytes: probe.idxTotal + revBytes(4)})
-	p := (*s.packs.Load())[0]
+	p := s.packs.Load().list[0]
 	first, err := s.revIndex(context.Background(), p)
 	must(t, err)
 	ctx, cancel := context.WithCancel(context.Background())
