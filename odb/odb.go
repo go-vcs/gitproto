@@ -213,9 +213,10 @@ var listed = func() {}
 // Store is an object store over one objects directory. It is safe for
 // concurrent use.
 type Store struct {
-	dir  string
-	root *os.Root
-	lim  Limits
+	dir   string
+	root  *os.Root
+	probe *dirProbe // on root's directory, for packCurrent
+	lim   Limits
 
 	closed  atomic.Bool
 	started atomic.Uint64 // scans begun, counted under mu
@@ -330,7 +331,12 @@ func openRoot(ctx context.Context, held *os.Root, name string, lim Limits, extra
 			return nil, err
 		}
 	}
-	s := &Store{dir: name, root: root, lim: lim, known: map[string]*pack{}, bad: map[string]badPack{}}
+	probe, err := newDirProbe(root)
+	if err != nil {
+		root.Close()
+		return nil, err
+	}
+	s := &Store{dir: name, root: root, probe: probe, lim: lim, known: map[string]*pack{}, bad: map[string]badPack{}}
 	if !lim.NoDeltaCache {
 		s.bases = newBaseCache(lim.DeltaCacheBytes)
 	}
@@ -361,6 +367,9 @@ func (s *Store) Close() error {
 	s.known, s.bad, s.idxTotal, s.sig = map[string]*pack{}, map[string]badPack{}, 0, dirSig{}
 	empty := []*pack{}
 	s.packs.Store(&empty)
+	if err := s.probe.close(); err != nil && first == nil {
+		first = err
+	}
 	if err := s.root.Close(); err != nil && first == nil {
 		first = err
 	}
@@ -846,8 +855,7 @@ func (s *Store) openPack(name string) (*pack, error) {
 // The open descriptor keeps a deleted file readable, so without this a store
 // that outlives a gc keeps answering from a pack the repository no longer has.
 func (s *Store) packCurrent(p *pack) bool {
-	fi, err := s.root.Lstat("pack/" + p.name + ".pack")
-	return err == nil && os.SameFile(fi, p.fi)
+	return s.probe.same("pack/"+p.name+".pack", p.fi)
 }
 
 // findPacked finds id in the packs and takes a reference on the pack that

@@ -29,8 +29,8 @@ var gitCalls = []string{
 // golang.org/x/sys. None starts a process or loads code; look at what a new one
 // can do before adding it.
 var systemSymbols = map[string]string{
-	"syscall": "FILETYPE_REGULAR_FILE Kill O_NONBLOCK SIGKILL SIGSTOP Signal Stat_t SysProcAttr",
-	"golang.org/x/sys/unix": "AT_SYMLINK_NOFOLLOW ELOOP ENOTDIR Fstatat O_CLOEXEC O_DIRECTORY " +
+	"syscall": "FILETYPE_REGULAR_FILE Kill O_NONBLOCK RawConn SIGKILL SIGSTOP Signal Stat_t SysProcAttr",
+	"golang.org/x/sys/unix": "AT_SYMLINK_NOFOLLOW EINTR ELOOP ENOTDIR Fstatat O_CLOEXEC O_DIRECTORY " +
 		"O_NOFOLLOW O_RDONLY Open Openat S_IFLNK S_IFMT Stat_t",
 	"golang.org/x/sys/windows": "ByHandleFileInformation CloseHandle CreateFile CreateWellKnownSid " +
 		"ERROR_NONE_MAPPED FILE_ATTRIBUTE_DIRECTORY FILE_ATTRIBUTE_REPARSE_POINT " +
