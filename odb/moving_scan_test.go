@@ -393,6 +393,8 @@ func TestLookupReadsAnotherCallsPartialScan(t *testing.T) {
 			if err := os.WriteFile(pack, []byte("not a pack"), 0o444); err != nil {
 				t.Fatal(err)
 			}
+			// Not recent, or that alone would make the set partial.
+			age(t, filepath.Dir(filepath.Dir(lastPack)))
 			if err := s.rescan(context.Background(), forceScan); !errors.Is(err, packfile.ErrCorrupt) {
 				t.Fatalf("the other scan: %v", err)
 			}
