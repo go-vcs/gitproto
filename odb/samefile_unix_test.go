@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io/fs"
 	"os"
+	"syscall"
 	"testing"
 
 	"golang.org/x/sys/unix"
@@ -69,8 +70,28 @@ func TestDirProbeOnAClosedRoot(t *testing.T) {
 	if d, err := newDirProbe(root); !errors.Is(err, os.ErrClosed) {
 		t.Fatalf("newDirProbe = %v, %v, want %v", d, err, os.ErrClosed)
 	}
-	if d, err := probeOn(nil); !errors.Is(err, os.ErrInvalid) {
-		t.Fatalf("probeOn(nil) = %v, %v, want %v", d, err, os.ErrInvalid)
+}
+
+// A probe that gets no connection fails, and closes the directory it opened.
+func TestDirProbeWithoutAConnection(t *testing.T) {
+	root, err := os.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	want := errors.New("no connection")
+	var opened *os.File
+	prev := rawConn
+	t.Cleanup(func() { rawConn = prev })
+	rawConn = func(f *os.File) (syscall.RawConn, error) {
+		opened = f
+		return nil, want
+	}
+	if d, err := newDirProbe(root); !errors.Is(err, want) {
+		t.Fatalf("newDirProbe = %v, %v, want %v", d, err, want)
+	}
+	if err := opened.Close(); !errors.Is(err, os.ErrClosed) {
+		t.Errorf("the directory was left open: Close = %v", err)
 	}
 }
 

@@ -23,20 +23,18 @@ type dirProbe struct {
 	c syscall.RawConn
 }
 
-// fstatat is a test seam: a test makes a signal interrupt the call.
-var fstatat = unix.Fstatat
+// Test seams: a test makes a signal interrupt fstatat, and rawConn fail.
+var (
+	fstatat = unix.Fstatat
+	rawConn = (*os.File).SyscallConn
+)
 
 func newDirProbe(root *os.Root) (*dirProbe, error) {
 	f, err := root.Open(".")
 	if err != nil {
 		return nil, err
 	}
-	return probeOn(f)
-}
-
-// probeOn returns a probe that owns f, a directory; f is closed on an error.
-func probeOn(f *os.File) (*dirProbe, error) {
-	c, err := f.SyscallConn()
+	c, err := rawConn(f)
 	if err != nil {
 		f.Close()
 		return nil, err
