@@ -421,11 +421,6 @@ func TestWorktreeGitfileRefusalsAreNamed(t *testing.T) {
 				return gitfileInfo{fi, fs.ModeNamedPipe, 10}, nil
 			})
 		}},
-		{"stat fails", func(t *testing.T, wt string) {
-			judgeGitfile(t, func(fi fs.FileInfo) (fs.FileInfo, error) {
-				return nil, errors.New("stat refused")
-			})
-		}},
 		{"grows after the stat", func(t *testing.T, wt string) {
 			gitfile := filepath.Join(wt, "sub", ".git")
 			b, err := os.ReadFile(gitfile)
@@ -450,6 +445,19 @@ func TestWorktreeGitfileRefusalsAreNamed(t *testing.T) {
 			wantErr(t, err, usable)
 		})
 	}
+}
+
+// A gitfile whose handle cannot be stated is refused with the reason the system
+// gives, not as a file of the wrong size.
+func TestWorktreeGitfileStatErrorIsReported(t *testing.T) {
+	wt, _ := separateTop(t)
+	errStat := errors.New("stat refused")
+	judgeGitfile(t, func(fs.FileInfo) (fs.FileInfo, error) { return nil, errStat })
+	_, err := wtCheck(t, wt, gitproto.WorktreeOptions{})
+	if !errors.Is(err, repo.ErrConfined) {
+		t.Fatalf("the confinement error is lost: %v", err)
+	}
+	wantErr(t, err, "its gitfile: stat refused")
 }
 
 // A gitfile that cannot be read is an error carrying the reason.

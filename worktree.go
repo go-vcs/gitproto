@@ -1126,7 +1126,10 @@ func (c *wtCheck) gitfileTarget(sroot *os.Root, dir string) (string, error) {
 	}
 	defer f.Close()
 	fi, err := wtSeam.statFile(f)
-	if err != nil || !nonblock.IsRegular(fi) || fi.Size() > maxGitfile {
+	if err != nil {
+		return "", err
+	}
+	if !nonblock.IsRegular(fi) || fi.Size() > maxGitfile {
 		return "", errors.New("not a gitfile of a usable size")
 	}
 	b, err := io.ReadAll(io.LimitReader(wtSeam.body(f), maxGitfile+1))
