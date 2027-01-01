@@ -557,8 +557,7 @@ func sameStat(a, b fs.FileInfo) bool {
 // readDir is a test seam: one read of a listing of objects/pack.
 var readDir = (*os.File).ReadDir
 
-// listPacks returns the base names (pack-xxx) of the idx files in objects/pack,
-// sorted.
+// listPacks returns the base names (pack-xxx) of the idx files in objects/pack.
 func (s *Store) listPacks(ctx context.Context, d *os.File) ([]string, error) {
 	var names []string
 	total := 0
@@ -576,7 +575,6 @@ func (s *Store) listPacks(ctx context.Context, d *os.File) ([]string, error) {
 			}
 		}
 		if err == io.EOF {
-			sort.Strings(names)
 			return names, nil
 		}
 		if err != nil {
@@ -588,7 +586,7 @@ func (s *Store) listPacks(ctx context.Context, d *os.File) ([]string, error) {
 // packsMoved reports whether objects/pack may have changed since it had the stat
 // fi and was listed as names. A listing takes several reads, and a repack between
 // two of them can put the new pack where the listing has been and delete the old
-// one before the listing comes to it: names then holds neither.
+// one before the listing comes to it: names then holds neither. names is sorted.
 //
 // The stat tells, if the directory had not changed for mtimeTick when it was listed.
 // Some file systems keep coarser times, up to the 2 s of settleWindow: a directory
@@ -611,6 +609,7 @@ func (s *Store) packsMoved(ctx context.Context, fi fs.FileInfo, settled bool, na
 	if isCtxErr(err) {
 		return true, err
 	}
+	sort.Strings(again)
 	now, _ := s.root.Stat("pack")
 	return err != nil || !slices.Equal(names, again) || !sameStat(fi, now), nil
 }
@@ -639,6 +638,7 @@ func (s *Store) scan(ctx context.Context) error {
 		settled = still > settleWindow
 		listed()
 		names, err = s.listPacks(ctx, d)
+		sort.Strings(names)
 		afterList()
 		// A directory removed while it is listed reads as "not exist" on Linux
 		// and as an empty one on macOS. Neither says what a directory with this
